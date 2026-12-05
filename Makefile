@@ -59,7 +59,7 @@ bench/loadgen: bench/loadgen.c
 SAN_CFLAGS = -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE -I c -I c/generated -include c/shim.h -g -fno-omit-frame-pointer -fsanitize=address,undefined
 SAN_LDFLAGS = -fsanitize=address,undefined
 
-all: c/muro-httpd c/muro-hello c/muro-stream c/muro-json c/muro-static c/muro-static-tls c/test_classify c/test_conn c/test_sess c/test_render c/test_e2e c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_scan_cache c/test_step_slice c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_static c/test_pull_end c/test_pull_end_ref
+all: c/muro-httpd c/muro-hello c/muro-stream c/muro-json c/muro-static c/muro-static-tls c/test_classify c/test_conn c/test_sess c/test_render c/test_e2e c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_scan_cache c/test_step_slice c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_static c/test_pull_end c/test_pull_end_ref
 
 c/%.o: c/%.c
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
@@ -174,7 +174,7 @@ c/json.o: examples/json/json.c examples/json/json_arena.h c/muro_http.h
 CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o
 # HTTP/2 books plus the connection engine. No OpenSSL in these objects.
 H2OBJS = c/host_h2.o c/h2.o c/hpack.o c/h2sem.o
-HOST_COMMON = c/host.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/h2c.o c/host_gzip.o c/render.o $(H2OBJS) $(CORE)
+HOST_COMMON = c/host.o c/host_poll.o c/host_timer.o c/host_render.o c/host_date.o c/host_stream.o c/h2c.o c/host_gzip.o c/render.o $(H2OBJS) $(CORE)
 
 c/host_gzip.o: c/host_gzip.c c/host_gzip.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/host_gzip.c
@@ -316,6 +316,9 @@ c/test_store: c/test_store.o c/store.o c/json_text.o
 c/test_poll: c/test_poll.o c/host_poll.o
 	$(CC) $(LDFLAGS) -o $@ c/test_poll.o c/host_poll.o
 
+c/test_timer: c/test_timer.o c/host_timer.o
+	$(CC) $(LDFLAGS) -o $@ c/test_timer.o c/host_timer.o
+
 c/test_route: c/test_route.o c/route.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_route.o c/route.o c/shim.o
 
@@ -349,6 +352,12 @@ c/step_book_host.o: c/step_book.c c/step_book.h c/step.h c/host_render.h c/host_
 
 c/test_book_host: c/test_book_host.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/test_book_host.o $(HOST) $(ZLIB_LIBS)
+
+c/test_delay_host: c/test_delay_host.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_delay_host.o $(HOST) $(ZLIB_LIBS)
+
+c/test_delay_host_ref: c/test_delay_host.o $(REF_HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_delay_host.o $(REF_HOST) $(ZLIB_LIBS)
 
 c/test_pull_end: c/test_pull_end.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/test_pull_end.o $(HOST) $(ZLIB_LIBS)
@@ -494,7 +503,7 @@ c-conformance: c/muro-hello c/muro-hello-ref
 c-conformance-ref: c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
 
-c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/muro-arena c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_gzip c/test_ws c/muro-ws-echo c/test_static c/test_pull_end c/test_pull_end_ref
+c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/muro-arena c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_gzip c/test_ws c/muro-ws-echo c/test_static c/test_pull_end c/test_pull_end_ref c/test_delay_host c/test_delay_host_ref
 	./c/test_classify
 	./c/test_h2
 	./c/test_h2c_decide
@@ -512,6 +521,7 @@ c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/tes
 	./c/test_json
 	./c/test_store
 	./c/test_poll
+	./c/test_timer
 	./c/test_route
 	./c/test_tags
 	./c/test_serve
@@ -526,6 +536,8 @@ c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/tes
 	./c/test_static
 	./c/test_pull_end
 	./c/test_pull_end_ref
+	./c/test_delay_host
+	./c/test_delay_host_ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_static.py c/muro-static c/muro-static-tls
 	sh c/check_step_pure.sh book
 	sh c/check_step_pure.sh ref
@@ -541,6 +553,7 @@ c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/tes
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_json_arena.py c/muro-json c/muro-json-tls examples/json/dataset.json
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_arena.py c/muro-arena examples/json/dataset.json
 	sh c/test_h2c_curl.sh c/muro-json examples/json/dataset.json
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_delay.py c/muro-json examples/json/dataset.json
 	$(MAKE) c-ws-check
 
 c-sanitize:
@@ -550,7 +563,7 @@ c-sanitize:
 clean:
 	rm -f c/muro-hello-book c/muro-hello-book-tls
 	rm -rf fuzz/obj
-	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_pull_end c/test_pull_end_ref c/muro-arena bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
+	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_pull_end c/test_pull_end_ref c/muro-arena c/test_delay_host c/test_delay_host_ref bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects stay under fuzz/obj/, not c/,

@@ -44,7 +44,17 @@ int host_poll_supported(const char *name);
 /* Monotonic milliseconds. Shared with the host loop. */
 uint64_t host_poll_now_ms(void);
 
-/* read and write are interests. Both clear removes the fd. */
+/* read and write are interests. Both clear removes the fd. read 2
+   watches only for the peer going away (a FIN or a reset), reported
+   as hangup, not for bytes, so pipelined bytes do not wake the wait.
+   epoll arms EPOLLRDHUP alone. kqueue arms EVFILT_READ with
+   NOTE_LOWAT past any buffer and EV_CLEAR, so it fires on EOF and at
+   most once for a full buffer. poll arms POLLRDHUP alone where the
+   system has it (Linux). Without POLLRDHUP, poll arms POLLIN and
+   uses MSG_PEEK: recv() == 0 is a FIN, and pending bytes drop
+   POLLIN until the caller re-arms a plain read, so the wait does
+   not spin and those bytes are not consumed. A half-close FIN
+   behind unread bytes is then visible only after that re-arm. */
 int host_poll_watch(HostPoll *p, int fd, int read, int write);
 
 int host_poll_arm(HostPoll *p, unsigned ms);
