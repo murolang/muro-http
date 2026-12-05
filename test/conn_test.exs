@@ -158,7 +158,10 @@ defmodule MuroHttp.ConnTraceTest do
     end
   end
 
-  @tag timeout: 300_000
+  # The imported step book is the walk. Refusing this evidence
+  # took 372 seconds, past the old five-minute bound. The tag is
+  # 1_000_000 ms, above 2.5 times that measurement.
+  @tag timeout: 1_000_000
   test "check refuses a span after a 413 close" do
     path = Path.join(File.cwd!(), "priv/muro/http/neg/step_span.muro")
 

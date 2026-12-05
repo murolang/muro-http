@@ -7,8 +7,10 @@ the body, which is what the chunk, expect, and pipeline cases use.
 One worker, --wait epoll. No extra packages.
 
 Limits this server already has, and this file checks on the wire:
-  request line longer than 16384 bytes -> 414, close
-  any other header block past 16384     -> 431, close
+  request line with a SP and no LF in the first 16384 bytes -> 414, close
+  no SP in that window, and every byte a method token      -> 501, close
+  no SP in that window, and a byte that is not a token      -> 400, close
+  any other header block past 16384                         -> 431, close
   Content-Length or chunk size past --max-body -> 413, close
   idle silence longer than --idle-ms    -> close, no status
 
@@ -27,7 +29,8 @@ import time
 
 HOST = "127.0.0.1"
 HELLO = b"hello\n"
-# Book cap. A request line with no LF in this many bytes is 414.
+# Book cap. A request line with a SP and no LF in this many bytes is
+# 414. No SP and all tchar is 501. No SP and a non-tchar is 400.
 # A header block longer than this is 431.
 HDR_CAP = 16384
 
@@ -714,10 +717,286 @@ def run_exchange(srv):
         HELLO,
         False,
     )
+    case(
+        "host-userinfo",
+        "400 close",
+        b"GET / HTTP/1.1\r\nHost: user@t\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "host-path",
+        "400 close",
+        b"GET / HTTP/1.1\r\nHost: t/x\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "host-empty",
+        "400 close",
+        b"GET / HTTP/1.1\r\nHost: \r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "host-empty-abs",
+        "200 keep-alive",
+        b"GET http://t/ HTTP/1.1\r\nHost: \r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "host-comma",
+        "400 close",
+        b"GET / HTTP/1.1\r\nHost: t, other.example\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "host-comma-nospace",
+        "400 close",
+        b"GET / HTTP/1.1\r\nHost: t,other.example\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "host-port",
+        "200 keep-alive",
+        b"GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "host-v6",
+        "200 keep-alive",
+        b"GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "host-pct",
+        "200 keep-alive",
+        b"GET / HTTP/1.1\r\nHost: ex%2Eample.com\r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "options-star",
+        "405 close",
+        b"OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n",
+        405,
+        b"method\n",
+        True,
+    )
+    case(
+        "host-empty-star",
+        "405 close",
+        b"OPTIONS * HTTP/1.1\r\nHost: \r\n\r\n",
+        405,
+        b"method\n",
+        True,
+    )
+    case(
+        "options-slash",
+        "405 close",
+        b"OPTIONS / HTTP/1.1\r\nHost: t\r\n\r\n",
+        405,
+        b"method\n",
+        True,
+    )
+    case(
+        "chunk-bare-semi",
+        "400 close",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;\r\nhello\r\n0\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "chunk-ext-token",
+        "400 close",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;bad[=x\r\nhello\r\n0\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "chunk-ext-nul",
+        "400 close",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;\x00ext\r\nhello\r\n0\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "chunk-ext-value",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=value\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-bws",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5; ext=value\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-quote",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\"\"\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-eq",
+        "400 close",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\r\nhello\r\n0\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "chunk-ext-bws-sp",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;ext=value\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-bws-tab",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\t;ext=value\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-bws-many",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 \t ;ext=value\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-bws-cr",
+        "400 close",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "chunk-ext-bws-digit",
+        "400 close",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 5;x\r\nhello\r\n0\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "chunk-ext-bws-name",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;name\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-bws-bare",
+        "400 close",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;\r\nhello\r\n0\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "chunk-ext-obs",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"\x80\"\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-qpair",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"x\\\"y\"\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-multi",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a;b=c\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-multi-quote",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=1;b=\"2\";c\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "target-nonascii",
+        "400 close",
+        b"GET /caf\xc3\xa9 HTTP/1.1\r\nHost: t\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "target-overlong-raw",
+        "400 close",
+        b"GET /x/\xc0\xaf HTTP/1.1\r\nHost: t\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "target-pct-utf8",
+        "200 keep-alive",
+        b"GET /caf%C3%A9 HTTP/1.1\r\nHost: t\r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "target-overlong-pct",
+        "200 keep-alive",
+        b"GET /x/..%C0%AFecho HTTP/1.1\r\nHost: t\r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
 
     # 11. Sizes that are headers only. Body 413 does not send the body.
     line = b"GET /" + b"a" * 17000 + b" HTTP/1.1\r\nHost: t\r\n\r\n"
     case("line-too-long", "414 close", line, 414, b"uri too long", True)
+    method = b"A" * 17000 + b" / HTTP/1.1\r\nHost: t\r\n\r\n"
+    case("method-too-long", "501 close", method, 501, b"unimplemented", True)
+    bad_method = b"(" * 17000 + b" / HTTP/1.1\r\nHost: t\r\n\r\n"
+    case("method-too-long-bad", "400 close", bad_method, 400, b"malformed", True)
     headers = b"GET / HTTP/1.1\r\nHost: t\r\nX-Pad: " + b"b" * 17000 + b"\r\n\r\n"
     case("headers-too-long", "431 close", headers, 431, b"header fields", True)
     pad = b"GET / HTTP/1.1\r\nHost: t\r\nX-Pad: " + b"c" * 1000 + b"\r\n\r\n"

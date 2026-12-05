@@ -33,7 +33,9 @@ The host decodes a finished chunked message, or streams one that
 does not finish inside 16384 bytes. The receive buffer is 65536.
 
 `Transfer-Encoding: chunked` is the only coding the host reads.
-Extensions on a chunk size are skipped. A trailer line needs a colon;
+A chunk extension is checked against the `chunk-ext` grammar and
+then ignored. A bare semicolon, a token that is not tchar, or a
+control character there is `status-malformed`. A trailer line needs a colon;
 the host drops the trailers. A transfer-coding with a parameter is
 `status-malformed`. RFC 9112 7.1 says chunked defines no parameters
 and their presence SHOULD be an error. RFC 9112 7.2 says the same
@@ -84,6 +86,12 @@ lines end in CRLF (RFC 9112 2.2). A bare LF there is
 that has not reached a blank line. `headerEnd` returns only the CRLF
 block end, so `headersDone` is false, `streamTake` is 0, and the
 host does not copy a prefix of that buffer. `OPTIONS *` is a request-target.
+A `Host` value is one host: userinfo, a path, a raw comma, or any
+other byte outside the host grammar is `status-malformed`. An empty
+`Host` on an HTTP/1.1 origin-form request is `status-malformed`.
+An empty `Host` on asterisk-form, absolute-form, or HTTP/1.0 is
+not. The request line rejects bytes at or above 128. A
+percent-encoded octet in the target stays, including `%C0%AF`.
 `GET  HTTP/1.1` is not. HTTP/1.1 with the headers finished and not
 exactly one `Host` is `status-malformed` (RFC 9112). HTTP/1.0 may
 omit `Host`. A second `Host` is malformed for both. The previous

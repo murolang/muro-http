@@ -145,6 +145,16 @@ int main(void) {
 
   classify_of("host-missing", "GET /health HTTP/1.1\r\n\r\n", ST_BAD, 0, 0);
   classify_of("host-dup", "GET /health HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("host-userinfo", "GET / HTTP/1.1\r\nHost: user@t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("host-path", "GET / HTTP/1.1\r\nHost: t/x\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("host-empty", "GET / HTTP/1.1\r\nHost: \r\n\r\n", ST_BAD, 0, 0);
+  classify_of("host-empty-10", "GET / HTTP/1.0\r\nHost: \r\n\r\n", ST_OK, 1, K_NO);
+  classify_of("host-empty-abs", "GET http://t/ HTTP/1.1\r\nHost: \r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("host-empty-star", "OPTIONS * HTTP/1.1\r\nHost: \r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("host-comma", "GET / HTTP/1.1\r\nHost: t, u\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("host-port", "GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("host-v6", "GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("host-pct", "GET / HTTP/1.1\r\nHost: a%2Cb\r\n\r\n", ST_OK, 1, K_YES);
   classify_of("http10", "GET /health HTTP/1.0\r\n\r\n", ST_OK, 1, K_NO);
   classify_of("http10-dup", "GET /health HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n", ST_BAD, 0, 0);
   classify_of("close", "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", ST_OK, 1,
@@ -355,6 +365,30 @@ int main(void) {
                  0);
     expect_chunk("ck-hi", hi, 1, 0, 2);
     expect_chunk("ck-ext", ext, 1, 0, 5);
+    expect_chunk("ck-bws-sp",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5 ;ext=value\r\nhello\r\n0\r\n\r\n",
+                 1, 0, 5);
+    expect_chunk("ck-bws-cr",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5 \r\nhello\r\n0\r\n\r\n",
+                 0, 1, 0);
+    expect_chunk("ck-bws-digit",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5 5;x\r\nhello\r\n0\r\n\r\n",
+                 0, 1, 0);
+    expect_chunk("ck-obs",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;a=\"\x80\"\r\nhello\r\n0\r\n\r\n",
+                 1, 0, 5);
+    expect_chunk("ck-qpair",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;a=\"x\\\"y\"\r\nhello\r\n0\r\n\r\n",
+                 1, 0, 5);
+    expect_chunk("ck-multi",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;a;b=c\r\nhello\r\n0\r\n\r\n",
+                 1, 0, 5);
     expect_chunk("ck-trail", trail, 1, 0, 2);
     expect_chunk("ck-bad-size",
                  "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\nz\r\n", 0, 1, 0);

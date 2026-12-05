@@ -1134,6 +1134,16 @@ static int cap_buf(int which, char **out, const char **word, uint64_t *code) {
     memcpy(req + 5 + 17000, tail, tail_n + 1);
     *word = "uri too long";
     *code = 414;
+  } else if (which == 2) {
+    memset(req, 'A', 17000);
+    memcpy(req + 17000, tail, tail_n + 1);
+    *word = "unimplemented";
+    *code = 501;
+  } else if (which == 0) {
+    memset(req, '(', 17000);
+    memcpy(req + 17000, tail, tail_n + 1);
+    *word = "malformed";
+    *code = 400;
   } else {
     memcpy(req, head, head_n);
     memset(req + head_n, 'b', 17000);
@@ -1178,8 +1188,9 @@ static int cap_span(int which, const char *name) {
     end = http_step_headerEnd(sl);
     cap = http_step_capCode(sl);
     /* Both scripted caps close the header block, so headersDone is
-       true and headerEnd is past 16384. capCode splits them: no LF in
-       the first 16384 bytes is 414, a line that fit is 431. */
+       true and headerEnd is past 16384. capCode splits a window with
+       no LF: a SP is 414, tchar with no SP is 501, any other byte is
+       400. A request line that fit is 431. */
     if (!done || end <= 16384 || cap != code) {
       fprintf(stderr, "%s: headersDone %d headerEnd %llu cap %llu code %llu\n", name, done,
               (unsigned long long)end, (unsigned long long)cap, (unsigned long long)code);
@@ -1228,6 +1239,106 @@ static int cap_span(int which, const char *name) {
   box_free(&b);
   free(req);
   return 0;
+}
+
+/* Precedence inside one 16384-byte window, matching limit_which:
+   LF anywhere is 431, else SP is 414, else a non-tchar is 400,
+   else 501. These windows are 16385 bytes and do not close the
+   header block, so the owed status is capCode with zero framing. */
+static int cap_prec_one(const char *name, char *req, uint64_t code, const char *word) {
+  muro__slice sl;
+  uint64_t cap;
+  const char *lf;
+  if (strlen(req) != 16385) {
+    fprintf(stderr, "%s: len %zu\n", name, strlen(req));
+    return -1;
+  }
+  if (strstr(req, "\r\n\r\n") != NULL) {
+    fprintf(stderr, "%s: header closed\n", name);
+    return -1;
+  }
+  lf = memchr(req, '\n', 16384);
+  if (code == 431) {
+    if (!lf) {
+      fprintf(stderr, "%s: LF outside the window\n", name);
+      return -1;
+    }
+  } else if (lf) {
+    fprintf(stderr, "%s: unexpected LF\n", name);
+    return -1;
+  }
+  muro_http_reset();
+  sl = sl_of(req);
+  cap = http_step_capCode(sl);
+  if (cap != code || slice_hend(req) != 0) {
+    fprintf(stderr, "%s: cap %llu hend %llu\n", name, (unsigned long long)cap,
+            (unsigned long long)slice_hend(req));
+    return -1;
+  }
+  if (decide(DEC_OWE, MURO_STEP_BYTES, req, 8388608, code, word, 0, 0, 1, name, NULL, NULL,
+             NULL) < 0)
+    return -1;
+  return 0;
+}
+
+static int cap_prec(void) {
+  char *req = malloc(16385 + 1);
+  int rc = 0;
+  if (!req) return fail("cap-prec alloc");
+  /* A bad byte, then SP. SP wins. */
+  memset(req, 'A', 16385);
+  req[0] = '(';
+  req[1] = ' ';
+  req[16385] = 0;
+  if (cap_prec_one("cap-bad-sp", req, 414, "uri too long") < 0) rc = -1;
+  /* SP, then a bad byte. Still 414. */
+  if (rc == 0) {
+    memset(req, 'A', 16385);
+    req[0] = ' ';
+    req[1] = '(';
+    req[16385] = 0;
+    if (cap_prec_one("cap-sp-bad", req, 414, "uri too long") < 0) rc = -1;
+  }
+  /* All tchar, no SP, no LF. */
+  if (rc == 0) {
+    memset(req, 'A', 16385);
+    req[16385] = 0;
+    if (cap_prec_one("cap-tchar", req, 501, "unimplemented") < 0) rc = -1;
+  }
+  /* LF inside the window, no SP, and no blank line. */
+  if (rc == 0) {
+    memset(req, 'A', 16385);
+    req[16379] = '\r';
+    req[16380] = '\n';
+    memcpy(req + 16381, "X:YZ", 4);
+    req[16385] = 0;
+    if (memchr(req, ' ', 16384) != NULL) {
+      fprintf(stderr, "cap-lf-late: SP in the window\n");
+      rc = -1;
+    } else if (cap_prec_one("cap-lf-late", req, 431, "header fields") < 0) {
+      rc = -1;
+    }
+  }
+  /* An earlier SP loses to an LF later in the same window. */
+  if (rc == 0) {
+    memset(req, 'a', 16385);
+    memcpy(req, "GET /", 5);
+    req[16379] = '\r';
+    req[16380] = '\n';
+    memcpy(req + 16381, "X:YZ", 4);
+    req[16385] = 0;
+    if (cap_prec_one("cap-lf-sp", req, 431, "header fields") < 0) rc = -1;
+  }
+  /* LF on the last byte of the window beats a bad byte at index 0. */
+  if (rc == 0) {
+    memset(req, 'A', 16385);
+    req[0] = '(';
+    req[16383] = '\n';
+    req[16385] = 0;
+    if (cap_prec_one("cap-lf-last", req, 431, "header fields") < 0) rc = -1;
+  }
+  free(req);
+  return rc < 0 ? -1 : 0;
 }
 
 /* prepare_in drops a pending interim when the recv buffer was empty.
@@ -3854,7 +3965,10 @@ int main(void) {
   if (owe_short(BAD, 10, 400, "malformed", "400-short") < 0) return 1;
   if (owe_edges(BAD, 10, 400, "malformed", "400-edges") < 0) return 1;
   if (cap_span(6, "cap-414") < 0) return 1;
+  if (cap_span(2, "cap-501") < 0) return 1;
+  if (cap_span(0, "cap-400") < 0) return 1;
   if (cap_span(7, "cap-431") < 0) return 1;
+  if (cap_prec() < 0) return 1;
 
   if (keep_alive() < 0) return 1;
   if (admit_agrees() < 0) return 1;
