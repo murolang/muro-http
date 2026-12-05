@@ -165,8 +165,11 @@ c/test_static.o: c/test_static.c examples/static/static_http.h
 c/test_static: c/test_static.o c/static_http.o
 	$(CC) $(LDFLAGS) -o $@ c/test_static.o c/static_http.o
 
-c/json.o: examples/json/json.c c/muro_http.h
-	$(CC) $(ALL_CFLAGS) -c -o $@ examples/json/json.c
+c/json_arena.o: examples/json/json_arena.c examples/json/json_arena.h c/muro_http.h
+	$(CC) $(ALL_CFLAGS) -I examples/json -c -o $@ examples/json/json_arena.c
+
+c/json.o: examples/json/json.c examples/json/json_arena.h c/muro_http.h
+	$(CC) $(ALL_CFLAGS) -I examples/json -c -o $@ examples/json/json.c
 
 CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o
 # HTTP/2 books plus the connection engine. No OpenSSL in these objects.
@@ -356,8 +359,8 @@ c/test_pull_end_ref: c/test_pull_end.o $(REF_HOST)
 c/muro-stream: c/stream.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/stream.o $(HOST) $(ZLIB_LIBS)
 
-c/muro-json: c/json.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/json.o $(HOST) $(ZLIB_LIBS)
+c/muro-json: c/json.o c/json_arena.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/json.o c/json_arena.o $(HOST) $(ZLIB_LIBS)
 
 c/test_http11: c/test_http11.o
 	$(CC) $(LDFLAGS) -o $@ c/test_http11.o
@@ -408,11 +411,11 @@ c/host_tls.o: c/host_tls.c c/host_tls.h c/muro_http.h
 c/hello_tls.o: examples/hello/hello.c c/host_tls.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/hello/hello.c
 
-c/json_tls.o: examples/json/json.c c/host_tls.h c/muro_http.h
-	$(CC) $(ALL_CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/json/json.c
+c/json_tls.o: examples/json/json.c examples/json/json_arena.h c/host_tls.h c/muro_http.h
+	$(CC) $(ALL_CFLAGS) -I examples/json -DMURO_HTTP_TLS -c -o $@ examples/json/json.c
 
-c/muro-json-tls: c/json_tls.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/json_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+c/muro-json-tls: c/json_tls.o c/json_arena.o c/host_tls.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/json_tls.o c/json_arena.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-hello-tls: c/hello_tls.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
@@ -432,17 +435,20 @@ c/count_tls.o: examples/count/count.c c/host_tls.h c/muro_http.h
 c/muro-count-tls: c/count_tls.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
-c/static.o: examples/static/static.c examples/static/static_http.h c/muro_http.h
+c/static_serve.o: examples/static/static_serve.c examples/static/static_serve.h examples/static/static_http.h c/muro_http.h
+	$(CC) $(ALL_CFLAGS) -I examples/static -c -o $@ examples/static/static_serve.c
+
+c/static.o: examples/static/static.c examples/static/static_serve.h examples/static/static_http.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) -I examples/static -c -o $@ examples/static/static.c
 
-c/static_tls.o: examples/static/static.c examples/static/static_http.h c/muro_http.h c/host_tls.h
+c/static_tls.o: examples/static/static.c examples/static/static_serve.h examples/static/static_http.h c/muro_http.h c/host_tls.h
 	$(CC) $(ALL_CFLAGS) -I examples/static -DMURO_HTTP_TLS -c -o $@ examples/static/static.c
 
-c/muro-static: c/static.o c/static_http.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/static.o c/static_http.o $(HOST) $(ZLIB_LIBS)
+c/muro-static: c/static.o c/static_serve.o c/static_http.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/static.o c/static_serve.o c/static_http.o $(HOST) $(ZLIB_LIBS)
 
-c/muro-static-tls: c/static_tls.o c/static_http.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/static_tls.o c/static_http.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+c/muro-static-tls: c/static_tls.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/static_tls.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-count-ref-tls: c/count_tls.o c/host_tls.o $(REF_HOST)
 	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
