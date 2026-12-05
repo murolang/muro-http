@@ -1,0 +1,917 @@
+/* One process for every HttpArena profile muro-http can serve.
+   Four listeners, each its own muro_http_serve process group.
+   8080 and 8082 are cleartext (HTTP/1.1 and HTTP/2 prior knowledge)
+   with gzip. 8081 is TLS with ALPN http/1.1 only and gzip off.
+   8443 is TLS with ALPN h2 then http/1.1 and gzip on. */
+
+#include "json_arena.h"
+#include "static_serve.h"
+#include "host_tls.h"
+#include "muro_http.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/prctl.h>
+#endif
+
+#define NAME "muro-arena"
+#define PORT_H1_DEFAULT 8080
+#define PORT_TLS_DEFAULT 8081
+#define PORT_H2C_DEFAULT 8082
+#define PORT_H2_DEFAULT 8443
+#define CERT_DEFAULT "/certs/server.crt"
+#define KEY_DEFAULT "/certs/server.key"
+#define DATASET_DEFAULT "/data/dataset.json"
+#define STATIC_DEFAULT "/data/static"
+#define WORKER_CAP 64
+#define ECHO_SLOTS 1024
+/* An inline body has to fit in the host write buffer (69632) with
+   the status line and headers. Larger bodies are pulled from a copy. */
+#define ECHO_INLINE_MAX 65536
+#define SUM_SLOTS 256
+
+static const char TEXT[] = "Content-Type: text/plain\r\n";
+static const char OCTET[] = "Content-Type: application/octet-stream\r\n";
+
+static const char ALLOW_BASE[] = "Content-Type: text/plain\r\nAllow: GET, HEAD, POST\r\n";
+static const char ALLOW_PIPE[] = "Content-Type: text/plain\r\nAllow: GET\r\n";
+static const char ALLOW_ECHO[] = "Content-Type: text/plain\r\nAllow: POST\r\n";
+static const char ALLOW_SPEC[] =
+    "Content-Type: text/plain\r\nAllow: GET, HEAD, POST, OPTIONS\r\n";
+static const char ALLOW_SPEC_HDR[] = "Content-Type: text/plain\r\nAllow: GET, POST\r\n";
+static const char ALLOW_SPEC_ONLY[] = "Allow: GET, HEAD, POST, OPTIONS\r\n";
+
+/* Lenient decimal sum, the previous HttpArena entry. A missing or
+   non-numeric query value counts as 0. examples/json /baseline2 is
+   stricter (400 on bad input) and is not used here: the validator
+   sends valid input, and some profiles POST a body. The digit string
+   lives in a 256-slot ring because the host reads the body after the
+   handler returns and HTTP/2 can have several responses in flight. */
+static char g_sum[SUM_SLOTS][32];
+static unsigned g_sum_at;
+
+static char *g_spec;
+static size_t g_spec_cap;
+
+typedef struct EchoSlot {
+  uint8_t *buf;
+  size_t n;
+  size_t off;
+  int live;
+} EchoSlot;
+
+static EchoSlot g_echo[ECHO_SLOTS];
+
+static int g_ports[4];
+static const int g_gzip[4] = {1, 0, 1, 1};
+static const int g_tls[4] = {0, 1, 0, 2};
+static int g_child_index;
+static int g_wake[2] = {-1, -1};
+static sigset_t g_oldmask;
+static volatile sig_atomic_t g_sig;
+
+static void usage(FILE *out) {
+  fputs("muro-arena: one process group per HttpArena profile\n"
+        "\n"
+        "  --bind HOST            IPv4 address. default 0.0.0.0\n"
+        "  --base-port N          ports N, N+1, N+2, N+3\n"
+        "  --port-h1 N            plaintext HTTP/1.1 and h2c. default 8080\n"
+        "  --port-tls N           TLS, ALPN http/1.1 only, gzip off. default 8081\n"
+        "  --port-h2c N           plaintext HTTP/1.1 and h2c. default 8082\n"
+        "  --port-h2 N            TLS, ALPN h2 then http/1.1. default 8443\n"
+        "  --cert PEM             certificate chain. default /certs/server.crt\n"
+        "  --key PEM              private key. default /certs/server.key\n"
+        "  --dataset PATH         50-item JSON dataset. default /data/dataset.json\n"
+        "  --static-dir PATH      files for /static/. default /data/static\n"
+        "  --idle-ms N            idle tick. default 5000\n"
+        "  --max-connections N    accept cap per worker. default 1024\n"
+        "  --max-body N           body cap in bytes. default 8388608\n"
+        "  --drain-ms N           SIGINT/SIGTERM drain. default 1000\n"
+        "  --workers N            processes per listener. default one per CPU, max 64\n"
+        "  --h2-max-streams N     HTTP/2 concurrent streams. default 100, max 256\n"
+        "  --wait NAME            poll, kqueue, or epoll. default is native\n"
+        "  --tls-cert PEM         same as --cert\n"
+        "  --tls-key PEM          same as --key\n"
+        "  --gzip-min-bytes N     smallest body to gzip. default 256\n"
+        "  --gzip-level N         zlib level, 1 through 9. default 1\n"
+        "\n"
+        "The same names work as MURO_HTTP_BASE_PORT, MURO_HTTP_PORT_H1,\n"
+        "MURO_HTTP_PORT_TLS, MURO_HTTP_PORT_H2C, MURO_HTTP_PORT_H2,\n"
+        "MURO_HTTP_DATASET, MURO_HTTP_STATIC_DIR, MURO_HTTP_TLS_CERT, and\n"
+        "MURO_HTTP_TLS_KEY. --port is not used.\n"
+        "Gzip is on for the plaintext ports and the HTTP/2 TLS port, and\n"
+        "off for the HTTP/1.1 TLS port. --gzip does not change that.\n"
+        "Workers default to the CPU count in the affinity mask, then\n"
+        "MURO_HTTP_WORKERS or --workers, and never above 64.\n"
+        "Each port is its own process group. SIGINT and SIGTERM stop every\n"
+        "group. If one listener exits on its own, the others are stopped\n"
+        "and this process exits non-zero.\n"
+        "\n"
+        "Routes on every port: GET, HEAD, and POST /baseline11 and\n"
+        "/baseline2 (lenient decimal a+b, plus a POST body integer),\n"
+        "GET /pipeline, POST /echo, GET /json/{count}?m=, GET and HEAD\n"
+        "/static/<name>, /spec, and /spec/headers. This is the binary an\n"
+        "HttpArena entry runs.\n",
+        out);
+}
+
+static int reply(MuroHttpResponse *resp, int status, const char *reason, const char *headers,
+                 const char *body) {
+  resp->status = status;
+  resp->reason = reason;
+  resp->reason_len = strlen(reason);
+  resp->headers = headers;
+  resp->headers_len = headers ? strlen(headers) : 0;
+  resp->body = body ? (const uint8_t *)body : NULL;
+  resp->body_len = body ? strlen(body) : 0;
+  return 0;
+}
+
+static int path_is(const MuroHttpSlice *p, const char *lit) {
+  size_t n = strlen(lit);
+  return p->p && p->n == n && memcmp(p->p, lit, n) == 0;
+}
+
+static int method_is(const MuroHttpSlice *m, const char *lit) {
+  size_t n = strlen(lit);
+  return m->p && m->n == n && memcmp(m->p, lit, n) == 0;
+}
+
+static int static_path(const MuroHttpSlice *p) {
+  if (!p->p || p->n < 7 || memcmp(p->p, "/static", 7) != 0) return 0;
+  return p->n == 7 || p->p[7] == '/';
+}
+
+/* Whole token, signed decimal. Leading zeros are numeric. '+' and any
+   other non-digit is 0. Overflow is 0. */
+static int64_t parse_full(const uint8_t *s, size_t n) {
+  size_t i = 0;
+  int neg = 0;
+  int any = 0;
+  uint64_t v = 0;
+  if (!s || n == 0) return 0;
+  if (s[0] == '-') {
+    neg = 1;
+    i = 1;
+  }
+  for (; i < n; i++) {
+    unsigned d;
+    if (s[i] < '0' || s[i] > '9') return 0;
+    any = 1;
+    d = (unsigned)(s[i] - '0');
+    if (v > (UINT64_MAX - d) / 10u) return 0;
+    v = v * 10u + d;
+  }
+  if (!any) return 0;
+  if (!neg) {
+    if (v > (uint64_t)INT64_MAX) return 0;
+    return (int64_t)v;
+  }
+  if (v > (uint64_t)INT64_MAX + 1u) return 0;
+  if (v == (uint64_t)INT64_MAX + 1u) return INT64_MIN;
+  return -(int64_t)v;
+}
+
+/* First matching one-letter key. Absent is 0. */
+static int64_t query_int(const MuroHttpSlice *q, char key) {
+  const uint8_t *p;
+  size_t n;
+  size_t i = 0;
+  int got = 0;
+  int64_t v = 0;
+  if (!q || !q->p || q->n == 0) return 0;
+  p = q->p;
+  n = q->n;
+  while (i < n) {
+    size_t start = i;
+    size_t eq;
+    size_t end;
+    while (i < n && p[i] != '&') i++;
+    end = i;
+    if (i < n && p[i] == '&') i++;
+    if (end == start) continue;
+    eq = start;
+    while (eq < end && p[eq] != '=') eq++;
+    if (eq != start + 1 || p[start] != (uint8_t)key) continue;
+    if (got) continue;
+    v = parse_full(eq + 1 < end ? p + eq + 1 : p + end, eq == end ? 0 : end - (eq + 1));
+    got = 1;
+  }
+  return v;
+}
+
+/* Skip leading space, optional '-', then digits. Trailing junk is
+   ignored. Overflow is 0. */
+static int64_t body_int(const uint8_t *s, size_t n) {
+  size_t i = 0;
+  int neg = 0;
+  int any = 0;
+  uint64_t v = 0;
+  if (!s) return 0;
+  while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+  if (i < n && s[i] == '-') {
+    neg = 1;
+    i++;
+  }
+  for (; i < n; i++) {
+    unsigned d;
+    if (s[i] < '0' || s[i] > '9') break;
+    any = 1;
+    d = (unsigned)(s[i] - '0');
+    if (v > (UINT64_MAX - d) / 10u) return 0;
+    v = v * 10u + d;
+  }
+  if (!any) return 0;
+  if (!neg) {
+    if (v > (uint64_t)INT64_MAX) return 0;
+    return (int64_t)v;
+  }
+  if (v > (uint64_t)INT64_MAX + 1u) return 0;
+  if (v == (uint64_t)INT64_MAX + 1u) return INT64_MIN;
+  return -(int64_t)v;
+}
+
+/* 0 ok, -1 a read or allocation failure. A buffered body is not read
+   again through body_in: that cursor is the same bytes. */
+static int body_bytes(const MuroHttpRequest *req, uint8_t **out, size_t *out_n) {
+  uint8_t *buf = NULL;
+  size_t n = 0;
+  size_t cap = 0;
+  *out = NULL;
+  *out_n = 0;
+  if (req->body.n > 0) {
+    if (!req->body.p) return -1;
+    buf = malloc(req->body.n);
+    if (!buf) return -1;
+    memcpy(buf, req->body.p, req->body.n);
+    *out = buf;
+    *out_n = req->body.n;
+    return 0;
+  }
+  if (!req->body_in) return 0;
+  for (;;) {
+    uint8_t tmp[8192];
+    int r = muro_http_body_read(req->body_in, tmp, sizeof tmp);
+    size_t nc;
+    uint8_t *np;
+    if (r < 0) {
+      free(buf);
+      return -1;
+    }
+    if (r == 0) break;
+    if (n > SIZE_MAX - (size_t)r) {
+      free(buf);
+      return -1;
+    }
+    if (n + (size_t)r > cap) {
+      nc = cap ? cap : 8192;
+      while (nc < n + (size_t)r) {
+        if (nc > SIZE_MAX / 2) {
+          free(buf);
+          return -1;
+        }
+        nc *= 2;
+      }
+      np = realloc(buf, nc);
+      if (!np) {
+        free(buf);
+        return -1;
+      }
+      buf = np;
+      cap = nc;
+    }
+    memcpy(buf + n, tmp, (size_t)r);
+    n += (size_t)r;
+  }
+  *out = buf;
+  *out_n = n;
+  return 0;
+}
+
+static int drain_body(const MuroHttpRequest *req) {
+  if (req->body.n > 0 || !req->body_in) return 0;
+  for (;;) {
+    uint8_t tmp[8192];
+    int r = muro_http_body_read(req->body_in, tmp, sizeof tmp);
+    if (r < 0) return -1;
+    if (r == 0) return 0;
+  }
+}
+
+static int put_sum(MuroHttpResponse *resp, int64_t total) {
+  char *slot = g_sum[g_sum_at++ % SUM_SLOTS];
+  int n = snprintf(slot, 32, "%" PRId64, total);
+  if (n < 0 || n >= 32) return reply(resp, 500, "Internal Server Error", TEXT, "error\n");
+  resp->status = 200;
+  resp->reason = "OK";
+  resp->reason_len = 2;
+  resp->headers = TEXT;
+  resp->headers_len = sizeof TEXT - 1;
+  resp->body = (const uint8_t *)slot;
+  resp->body_len = (size_t)n;
+  return 0;
+}
+
+static int baseline(const MuroHttpRequest *req, MuroHttpResponse *resp) {
+  int64_t a;
+  int64_t b;
+  int64_t total;
+  int post = method_is(&req->method, "POST");
+  if (!method_is(&req->method, "GET") && !method_is(&req->method, "HEAD") && !post)
+    return reply(resp, 405, "Method Not Allowed", ALLOW_BASE, "method\n");
+  a = query_int(&req->query, 'a');
+  b = query_int(&req->query, 'b');
+  if (__builtin_add_overflow(a, b, &total))
+    return reply(resp, 400, "Bad Request", TEXT, "bad\n");
+  if (post) {
+    uint8_t *buf = NULL;
+    size_t n = 0;
+    int64_t extra;
+    if (body_bytes(req, &buf, &n) < 0) return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
+    extra = body_int(buf, n);
+    free(buf);
+    if (__builtin_add_overflow(total, extra, &total))
+      return reply(resp, 400, "Bad Request", TEXT, "bad\n");
+  }
+  return put_sum(resp, total);
+}
+
+static EchoSlot *echo_slot(void) {
+  int i;
+  for (i = 0; i < ECHO_SLOTS; i++) {
+    if (!g_echo[i].live) {
+      g_echo[i].live = 1;
+      g_echo[i].buf = NULL;
+      g_echo[i].n = 0;
+      g_echo[i].off = 0;
+      return &g_echo[i];
+    }
+  }
+  return NULL;
+}
+
+static void echo_end(void *user) {
+  EchoSlot *s = user;
+  if (!s || !s->live) return;
+  free(s->buf);
+  s->buf = NULL;
+  s->n = 0;
+  s->off = 0;
+  s->live = 0;
+}
+
+static int echo_pull(uint8_t *dst, size_t cap, void *user) {
+  EchoSlot *s = user;
+  size_t n;
+  if (!s || !s->live || !s->buf) return -1;
+  if (s->off >= s->n) return 0;
+  if (cap == 0) return -1;
+  n = s->n - s->off;
+  if (n > cap) n = cap;
+  if (n > 1048576u) n = 1048576u;
+  memcpy(dst, s->buf + s->off, n);
+  s->off += n;
+  return (int)n;
+}
+
+static void echo_shutdown(void) {
+  int i;
+  for (i = 0; i < ECHO_SLOTS; i++) {
+    if (!g_echo[i].live) continue;
+    free(g_echo[i].buf);
+    g_echo[i].buf = NULL;
+    g_echo[i].live = 0;
+  }
+}
+
+/* 0 ok, -1 allocation, -2 no slot, -3 read. */
+static int echo_load(const MuroHttpRequest *req, EchoSlot **out) {
+  EchoSlot *s = echo_slot();
+  uint8_t *buf = NULL;
+  size_t n = 0;
+  if (!s) return -2;
+  if (body_bytes(req, &buf, &n) < 0) {
+    s->live = 0;
+    return req->body.n > 0 ? -1 : -3;
+  }
+  s->buf = buf;
+  s->n = n;
+  *out = s;
+  return 0;
+}
+
+static int echo_body(const MuroHttpRequest *req, MuroHttpResponse *resp) {
+  EchoSlot *s = NULL;
+  int rc = echo_load(req, &s);
+  if (rc == -2) return reply(resp, 503, "Service Unavailable", TEXT, "busy\n");
+  if (rc == -3) return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
+  if (rc < 0) return reply(resp, 500, "Internal Server Error", TEXT, "error\n");
+  resp->status = 200;
+  resp->reason = "OK";
+  resp->reason_len = 2;
+  resp->headers = OCTET;
+  resp->headers_len = sizeof OCTET - 1;
+  resp->pull_user = s;
+  resp->pull_end = echo_end;
+  if (s->n > ECHO_INLINE_MAX) {
+    resp->pull = echo_pull;
+    resp->has_length = 1;
+    resp->content_length = s->n;
+    return 0;
+  }
+  resp->body = s->buf;
+  resp->body_len = s->n;
+  return 0;
+}
+
+static int spec_headers(const MuroHttpRequest *req, MuroHttpResponse *resp) {
+  size_t count = muro_http_header_count(req);
+  size_t need = 1;
+  size_t n = 0;
+  size_t i;
+  if (!method_is(&req->method, "GET") && !method_is(&req->method, "POST"))
+    return reply(resp, 405, "Method Not Allowed", ALLOW_SPEC_HDR, "method\n");
+  if (drain_body(req) < 0) return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
+  for (i = 0; i < count; i++) {
+    MuroHttpSlice name;
+    MuroHttpSlice value;
+    if (!muro_http_header_at(req, i, &name, &value)) continue;
+    if (need > SIZE_MAX - name.n - value.n - 3)
+      return reply(resp, 500, "Internal Server Error", TEXT, "error\n");
+    need += name.n + value.n + 3;
+  }
+  if (need > g_spec_cap) {
+    char *np = realloc(g_spec, need);
+    if (!np) return reply(resp, 500, "Internal Server Error", TEXT, "error\n");
+    g_spec = np;
+    g_spec_cap = need;
+  }
+  for (i = 0; i < count; i++) {
+    MuroHttpSlice name;
+    MuroHttpSlice value;
+    if (!muro_http_header_at(req, i, &name, &value)) continue;
+    if (name.n && name.p) {
+      memcpy(g_spec + n, name.p, name.n);
+      n += name.n;
+    }
+    g_spec[n++] = ':';
+    g_spec[n++] = ' ';
+    if (value.n && value.p) {
+      memcpy(g_spec + n, value.p, value.n);
+      n += value.n;
+    }
+    g_spec[n++] = '\n';
+  }
+  g_spec[n] = 0;
+  resp->status = 200;
+  resp->reason = "OK";
+  resp->reason_len = 2;
+  resp->headers = TEXT;
+  resp->headers_len = sizeof TEXT - 1;
+  resp->body = (const uint8_t *)g_spec;
+  resp->body_len = n;
+  return 0;
+}
+
+static int spec(const MuroHttpRequest *req, MuroHttpResponse *resp) {
+  if (method_is(&req->method, "GET") || method_is(&req->method, "HEAD"))
+    return reply(resp, 200, "OK", TEXT, "spec ok");
+  if (method_is(&req->method, "POST")) return echo_body(req, resp);
+  if (method_is(&req->method, "OPTIONS")) return reply(resp, 200, "OK", ALLOW_SPEC_ONLY, NULL);
+  return reply(resp, 405, "Method Not Allowed", ALLOW_SPEC, "method\n");
+}
+
+static int pipeline(const MuroHttpRequest *req, MuroHttpResponse *resp) {
+  if (!method_is(&req->method, "GET"))
+    return reply(resp, 405, "Method Not Allowed", ALLOW_PIPE, "method\n");
+  return reply(resp, 200, "OK", TEXT, "ok");
+}
+
+static int echo_route(const MuroHttpRequest *req, MuroHttpResponse *resp) {
+  if (!method_is(&req->method, "POST"))
+    return reply(resp, 405, "Method Not Allowed", ALLOW_ECHO, "method\n");
+  return echo_body(req, resp);
+}
+
+static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)user;
+  if (!req->target.p || req->target.n == 0 || req->target.p[0] != '/')
+    return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
+  if (path_is(&req->path, "/baseline11") || path_is(&req->path, "/baseline2"))
+    return baseline(req, resp);
+  if (path_is(&req->path, "/pipeline")) return pipeline(req, resp);
+  if (path_is(&req->path, "/echo")) return echo_route(req, resp);
+  if (path_is(&req->path, "/spec")) return spec(req, resp);
+  if (path_is(&req->path, "/spec/headers")) return spec_headers(req, resp);
+  if (json_arena_dispatch(req, resp)) return 0;
+  if (static_path(&req->path)) return static_serve_on_req(req, resp, NULL);
+  return reply(resp, 404, "Not Found", TEXT, "not found\n");
+}
+
+static int parse_port(const char *s, int *out) {
+  char *end = NULL;
+  long v;
+  if (!s || !s[0]) return -1;
+  errno = 0;
+  v = strtol(s, &end, 10);
+  if (errno || !end || *end || v < 1 || v > 65535) return -1;
+  *out = (int)v;
+  return 0;
+}
+
+static int apply_base(int base) {
+  int i;
+  if (base < 1 || base > 65535 - 3) return -1;
+  for (i = 0; i < 4; i++) g_ports[i] = base + i;
+  return 0;
+}
+
+static int ports_ok(void) {
+  int i;
+  int j;
+  for (i = 0; i < 4; i++) {
+    if (g_ports[i] < 1 || g_ports[i] > 65535) return -1;
+    for (j = 0; j < i; j++) {
+      if (g_ports[i] == g_ports[j]) return -1;
+    }
+  }
+  return 0;
+}
+
+static int env_port(const char *name, int *slot) {
+  const char *v = getenv(name);
+  if (!v) return 0;
+  if (parse_port(v, slot) < 0) {
+    fprintf(stderr, "%s: bad %s\n", NAME, name);
+    return -1;
+  }
+  return 0;
+}
+
+static int take_path(int *index, int argc, char **argv, const char *flag, const char **dst) {
+  if (*index + 1 >= argc || !argv[*index + 1] || !argv[*index + 1][0]) {
+    fprintf(stderr, "%s: %s needs a value\n", NAME, flag);
+    return -1;
+  }
+  *dst = argv[++*index];
+  return 0;
+}
+
+static int wake_open(int fds[2]) {
+#if defined(__linux__)
+  return pipe2(fds, O_CLOEXEC | O_NONBLOCK);
+#else
+  int fl;
+  if (pipe(fds) < 0) return -1;
+  if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0) return -1;
+  fl = fcntl(fds[0], F_GETFL);
+  if (fl < 0 || fcntl(fds[0], F_SETFL, fl | O_NONBLOCK) < 0) return -1;
+  fl = fcntl(fds[1], F_GETFL);
+  if (fl < 0 || fcntl(fds[1], F_SETFL, fl | O_NONBLOCK) < 0) return -1;
+  return 0;
+#endif
+}
+
+static int readable(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) {
+    fprintf(stderr, "%s: cannot open %s: %s\n", NAME, path, strerror(errno));
+    return -1;
+  }
+  fclose(f);
+  return 0;
+}
+
+static int cpu_count(void) {
+  long n;
+#if defined(__linux__)
+  cpu_set_t set;
+  if (sched_getaffinity(0, sizeof set, &set) == 0) {
+    int c = CPU_COUNT(&set);
+    if (c > 0) return c > WORKER_CAP ? WORKER_CAP : c;
+  }
+#endif
+  n = sysconf(_SC_NPROCESSORS_ONLN);
+  if (n < 1) return 1;
+  if (n > WORKER_CAP) return WORKER_CAP;
+  return (int)n;
+}
+
+static void on_parent_signal(int sig) {
+  int saved = errno;
+  unsigned char b = (unsigned char)sig;
+  /* SIGCHLD only wakes the wait loop. SIGINT and SIGTERM request a stop. */
+  if (sig == SIGINT || sig == SIGTERM) g_sig = sig;
+  if (g_wake[1] >= 0) {
+    ssize_t w = write(g_wake[1], &b, 1);
+    (void)w;
+  }
+  errno = saved;
+}
+
+static void stop_kids(const pid_t *kids, int n) {
+  int i;
+  for (i = 0; i < n; i++) {
+    if (kids[i] <= 0) continue;
+    if (kill(-kids[i], SIGTERM) < 0) kill(kids[i], SIGTERM);
+  }
+}
+
+static int child_ok(int status, int user_stop) {
+  if (!user_stop) return 0;
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 1;
+  if (WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM) return 1;
+  return 0;
+}
+
+static void child_cleanup(void) {
+  echo_shutdown();
+  free(g_spec);
+  g_spec = NULL;
+  g_spec_cap = 0;
+  json_arena_free();
+  static_serve_close();
+}
+
+static int run_listener(MuroHttpConfig cfg, int index) {
+  int rc;
+  cfg.port = g_ports[index];
+  cfg.gzip = g_gzip[index];
+  cfg.name = NAME;
+  cfg.transport = NULL;
+  if (g_tls[index] == 0) {
+    cfg.tls_cert = NULL;
+    cfg.tls_key = NULL;
+  } else if (g_tls[index] == 1) {
+    if (muro_http_tls_attach_http11(&cfg) < 0) return 2;
+  } else if (muro_http_tls_attach(&cfg) < 0) {
+    return 2;
+  }
+  rc = muro_http_serve(&cfg, on_req, NULL);
+  child_cleanup();
+  if (rc == -2) return 2;
+  return rc == 0 ? 0 : 1;
+}
+
+static int supervise(pid_t *kids) {
+  int alive[4] = {1, 1, 1, 1};
+  int left = 4;
+  int user_stop = 0;
+  int failed = 0;
+  int i;
+  while (left > 0) {
+    struct pollfd pfd;
+    unsigned char buf[32];
+    if ((g_sig == SIGINT || g_sig == SIGTERM) && !user_stop) {
+      user_stop = 1;
+      stop_kids(kids, 4);
+      g_sig = 0;
+    }
+    for (;;) {
+      int status = 0;
+      pid_t pid = waitpid(-1, &status, WNOHANG);
+      if (pid <= 0) break;
+      for (i = 0; i < 4; i++) {
+        if (kids[i] != pid) continue;
+        kids[i] = 0;
+        if (alive[i]) {
+          alive[i] = 0;
+          left--;
+        }
+        if (!child_ok(status, user_stop)) {
+          failed = 1;
+          if (!user_stop) {
+            user_stop = 1;
+            stop_kids(kids, 4);
+          }
+        }
+        break;
+      }
+    }
+    if (left == 0) break;
+    pfd.fd = g_wake[0];
+    pfd.events = POLLIN;
+    if (poll(&pfd, 1, 1000) < 0 && errno != EINTR) {
+      failed = 1;
+      stop_kids(kids, 4);
+    }
+    while (g_wake[0] >= 0 && read(g_wake[0], buf, sizeof buf) > 0) {
+    }
+  }
+  return failed ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+  MuroHttpConfig cfg;
+  const char *dataset = DATASET_DEFAULT;
+  const char *static_dir = STATIC_DEFAULT;
+  const char *env;
+  pid_t kids[4];
+  sigset_t block;
+  struct sigaction sa;
+  int i;
+  int rc;
+  int saw_workers = 0;
+
+  for (i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+      usage(stdout);
+      return 0;
+    }
+  }
+
+  g_ports[0] = PORT_H1_DEFAULT;
+  g_ports[1] = PORT_TLS_DEFAULT;
+  g_ports[2] = PORT_H2C_DEFAULT;
+  g_ports[3] = PORT_H2_DEFAULT;
+
+  muro_http_config_init(&cfg);
+  cfg.name = NAME;
+  cfg.workers = 0;
+  cfg.max_conn = 1024;
+  if (muro_http_config_env(&cfg) < 0) return 2;
+  if (cfg.workers != 0) saw_workers = 1;
+
+  env = getenv("MURO_HTTP_BASE_PORT");
+  if (env) {
+    int base = 0;
+    if (parse_port(env, &base) < 0 || apply_base(base) < 0) {
+      fprintf(stderr, "%s: bad MURO_HTTP_BASE_PORT\n", NAME);
+      return 2;
+    }
+  }
+  if (env_port("MURO_HTTP_PORT_H1", &g_ports[0]) < 0) return 2;
+  if (env_port("MURO_HTTP_PORT_TLS", &g_ports[1]) < 0) return 2;
+  if (env_port("MURO_HTTP_PORT_H2C", &g_ports[2]) < 0) return 2;
+  if (env_port("MURO_HTTP_PORT_H2", &g_ports[3]) < 0) return 2;
+
+  env = getenv("MURO_HTTP_DATASET");
+  if (env) {
+    if (!env[0]) {
+      fprintf(stderr, "%s: bad MURO_HTTP_DATASET\n", NAME);
+      return 2;
+    }
+    dataset = env;
+  }
+  env = getenv("MURO_HTTP_STATIC_DIR");
+  if (env && env[0]) static_dir = env;
+
+  for (i = 1; i < argc; i++) {
+    const char *a = argv[i];
+    if (strcmp(a, "--port") == 0) {
+      fprintf(stderr, "%s: --port is not used; pass --base-port or --port-h1\n", NAME);
+      return 2;
+    }
+    if (strcmp(a, "--dataset") == 0) {
+      if (take_path(&i, argc, argv, a, &dataset) < 0) return 2;
+      continue;
+    }
+    if (strcmp(a, "--static-dir") == 0) {
+      if (take_path(&i, argc, argv, a, &static_dir) < 0) return 2;
+      continue;
+    }
+    if (strcmp(a, "--cert") == 0) {
+      if (take_path(&i, argc, argv, a, &cfg.tls_cert) < 0) return 2;
+      continue;
+    }
+    if (strcmp(a, "--key") == 0) {
+      if (take_path(&i, argc, argv, a, &cfg.tls_key) < 0) return 2;
+      continue;
+    }
+    if (strcmp(a, "--base-port") == 0) {
+      int base = 0;
+      if (i + 1 >= argc || parse_port(argv[i + 1], &base) < 0 || apply_base(base) < 0) {
+        fprintf(stderr, "%s: bad --base-port\n", NAME);
+        return 2;
+      }
+      i++;
+      continue;
+    }
+    if (strcmp(a, "--port-h1") == 0 || strcmp(a, "--port-tls") == 0 ||
+        strcmp(a, "--port-h2c") == 0 || strcmp(a, "--port-h2") == 0) {
+      int slot = 3;
+      int port = 0;
+      if (strcmp(a, "--port-h1") == 0) slot = 0;
+      else if (strcmp(a, "--port-tls") == 0) slot = 1;
+      else if (strcmp(a, "--port-h2c") == 0) slot = 2;
+      if (i + 1 >= argc || parse_port(argv[i + 1], &port) < 0) {
+        fprintf(stderr, "%s: bad %s\n", NAME, a);
+        return 2;
+      }
+      g_ports[slot] = port;
+      i++;
+      continue;
+    }
+    rc = muro_http_config_arg(&cfg, &i, argc, argv);
+    if (rc == 2) {
+      usage(stdout);
+      return 0;
+    }
+    if (rc < 0) return 2;
+    if (rc == 1) {
+      if (strcmp(a, "--workers") == 0) saw_workers = 1;
+      continue;
+    }
+    fprintf(stderr, "%s: unknown argument %s\n", NAME, a);
+    usage(stderr);
+    return 2;
+  }
+
+  if (!saw_workers) cfg.workers = cpu_count();
+  if (cfg.workers < 1) cfg.workers = 1;
+  if (cfg.workers > WORKER_CAP) cfg.workers = WORKER_CAP;
+  if (!cfg.bind_host) cfg.bind_host = "0.0.0.0";
+  if (!cfg.tls_cert) cfg.tls_cert = CERT_DEFAULT;
+  if (!cfg.tls_key) cfg.tls_key = KEY_DEFAULT;
+  if (ports_ok() < 0) {
+    fprintf(stderr, "%s: ports must be distinct and in 1..65535\n", NAME);
+    return 2;
+  }
+  if (json_arena_load(dataset, NAME) < 0) return 2;
+  if (static_serve_open(static_dir, NAME) < 0) {
+    json_arena_free();
+    return 2;
+  }
+  if (readable(cfg.tls_cert) < 0 || readable(cfg.tls_key) < 0) {
+    json_arena_free();
+    static_serve_close();
+    return 2;
+  }
+
+  if (wake_open(g_wake) < 0) {
+    fprintf(stderr, "%s: pipe: %s\n", NAME, strerror(errno));
+    json_arena_free();
+    static_serve_close();
+    return 1;
+  }
+  sigemptyset(&block);
+  sigaddset(&block, SIGINT);
+  sigaddset(&block, SIGTERM);
+  sigaddset(&block, SIGCHLD);
+  if (sigprocmask(SIG_BLOCK, &block, &g_oldmask) < 0) {
+    fprintf(stderr, "%s: sigprocmask: %s\n", NAME, strerror(errno));
+    json_arena_free();
+    static_serve_close();
+    return 1;
+  }
+  signal(SIGPIPE, SIG_IGN);
+  fflush(stdout);
+  fflush(stderr);
+  memset(kids, 0, sizeof kids);
+  for (i = 0; i < 4; i++) {
+    pid_t pid;
+    g_child_index = i;
+    do {
+      pid = fork();
+    } while (pid < 0 && errno == EINTR);
+    if (pid < 0) {
+      fprintf(stderr, "%s: fork: %s\n", NAME, strerror(errno));
+      stop_kids(kids, i);
+      while (waitpid(-1, NULL, 0) > 0) {
+      }
+      json_arena_free();
+      static_serve_close();
+      return 1;
+    }
+    if (pid == 0) {
+      int code;
+      if (g_wake[0] >= 0) close(g_wake[0]);
+      if (g_wake[1] >= 0) close(g_wake[1]);
+      setpgid(0, 0);
+#if defined(__linux__)
+      prctl(PR_SET_PDEATHSIG, SIGTERM);
+      if (getppid() == 1) _exit(1);
+#endif
+      sigprocmask(SIG_SETMASK, &g_oldmask, NULL);
+      code = run_listener(cfg, g_child_index);
+      _exit(code);
+    }
+    kids[i] = pid;
+    setpgid(pid, pid);
+  }
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_parent_signal;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGINT, &sa, NULL);
+  sigaction(SIGTERM, &sa, NULL);
+  sigaction(SIGCHLD, &sa, NULL);
+  sigprocmask(SIG_SETMASK, &g_oldmask, NULL);
+  rc = supervise(kids);
+  json_arena_free();
+  static_serve_close();
+  if (g_wake[0] >= 0) close(g_wake[0]);
+  if (g_wake[1] >= 0) close(g_wake[1]);
+  return rc;
+}

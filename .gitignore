@@ -66,5 +66,6 @@ c/muro-ws-echo
 c/test_static
 c/muro-static
 c/muro-static-tls
+c/muro-arena
 c/test_pull_end
 c/test_pull_end_ref

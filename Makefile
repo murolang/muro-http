@@ -450,6 +450,12 @@ c/muro-static: c/static.o c/static_serve.o c/static_http.o $(HOST)
 c/muro-static-tls: c/static_tls.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/static_tls.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
+c/arena.o: examples/arena/arena.c examples/json/json_arena.h examples/static/static_serve.h c/host_tls.h c/muro_http.h
+	$(CC) $(ALL_CFLAGS) -I examples/json -I examples/static -DMURO_HTTP_TLS -c -o $@ examples/arena/arena.c
+
+c/muro-arena: c/arena.o c/json_arena.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/arena.o c/json_arena.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+
 c/muro-count-ref-tls: c/count_tls.o c/host_tls.o $(REF_HOST)
 	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
@@ -543,7 +549,7 @@ c-sanitize:
 clean:
 	rm -f c/muro-hello-book c/muro-hello-book-tls
 	rm -rf fuzz/obj
-	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_pull_end c/test_pull_end_ref bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
+	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_pull_end c/test_pull_end_ref c/muro-arena bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects stay under fuzz/obj/, not c/,
