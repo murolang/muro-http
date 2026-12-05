@@ -210,6 +210,11 @@ Workers default to one per CPU in the affinity mask, capped at 64.
 turn gzip on for the HTTP/1.1 TLS port. Gzip encodes a buffered
 `/json` body when the client sends `Accept-Encoding: gzip`. A
 response that already has `Content-Encoding` is left as it is.
+`--gzip-level` defaults to 1. That number is a libdeflate level
+when the binary is built with libdeflate, and a zlib level
+otherwise. A container image can install the libdeflate development
+package before `make c/muro-arena`. Without it, gzip still runs
+through zlib.
 
 ## The stream example
 

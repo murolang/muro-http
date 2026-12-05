@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- The JSON handler serializes each response with one capacity check,
+  digit-pair integers, and a per-string escape flag recorded when the
+  dataset is loaded. The JSON text is not cached. A product that does
+  not fit in 64 bits is still 400. Gzip uses libdeflate when
+  `pkg-config --exists libdeflate` succeeds. `LIBDEFLATE_CFLAGS` and
+  `LIBDEFLATE_LIBS` override that result. `LIBDEFLATE=0` keeps the
+  zlib path. `gzip_level` 1..9 is the libdeflate level, or the zlib
+  level on the fallback. The default stays 1. On one sitting of the
+  json-comp mix (512 connections, 4 load threads, 4 workers, 5 seconds,
+  25 requests per connection) libdeflate level 1 had the highest
+  requests/s divided by bytes per response squared. Higher levels
+  wrote a smaller body and a lower score.
+
+  | compressor | level | requests/s | bytes/response | score |
+  | --- | --- | --- | --- | --- |
+  | zlib, previous serializer | 1 | 24599 | 1682 | 8.69e-3 |
+  | libdeflate | 1 | 61094 | 1561 | 2.51e-2 |
+  | libdeflate | 2 | 42629 | 1546 | 1.78e-2 |
+  | libdeflate | 3 | 41738 | 1508 | 1.84e-2 |
+  | libdeflate | 4 | 43662 | 1486 | 1.98e-2 |
+  | libdeflate | 5 | 38853 | 1418 | 1.93e-2 |
+  | libdeflate | 6 | 36728 | 1409 | 1.85e-2 |
+  | libdeflate | 7 | 36107 | 1402 | 1.84e-2 |
+  | libdeflate | 8 | 33328 | 1395 | 1.71e-2 |
+  | libdeflate | 9 | 32828 | 1395 | 1.69e-2 |
+
+  A later sitting of the same mix, three runs back to back at level 1:
+  muro-json median 29048 requests/s at 1682 bytes/response before this
+  change, and 70367 requests/s at 1561 bytes/response after.
+  muro-arena median 29053 requests/s at 1682 bytes/response before,
+  and 68218 requests/s at 1561 after. Serializer time was 24326 ns
+  per call before and 2862 ns per call after.
+
 - `c/muro-arena` (`examples/arena/arena.c`) is the one binary an
   HttpArena entry builds. It listens on 8080 (plaintext, gzip),
   8081 (TLS, ALPN `http/1.1` only, gzip off), 8082 (plaintext, gzip),

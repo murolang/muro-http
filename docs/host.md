@@ -14,7 +14,7 @@ It does not carry a database path or a JWT key.
 `muro_http_config_init` sets port 8080, 5000 ms, 128 connections,
 a max body of 8388608, a drain of 1000 ms, 1 worker, an HTTP/2
 concurrent stream limit of 100, gzip off, a gzip minimum of 256
-bytes, and zlib level 1.
+bytes, and gzip level 1.
 `muro_http_config_env` reads `MURO_HTTP_BIND`, `MURO_HTTP_PORT`,
 `MURO_HTTP_IDLE_MS`, `MURO_HTTP_MAX_CONNECTIONS`,
 `MURO_HTTP_MAX_BODY`, `MURO_HTTP_DRAIN_MS`, `MURO_HTTP_WORKERS`,
@@ -541,9 +541,13 @@ Gzip is a host feature on any handler's buffered response. It is
 off unless `--gzip` or `MURO_HTTP_GZIP=1`. `MURO_HTTP_GZIP` is only
 `0` or `1`. `--gzip-min-bytes` (`MURO_HTTP_GZIP_MIN_BYTES`, default
 256) is the smallest body. `--gzip-level` (`MURO_HTTP_GZIP_LEVEL`,
-default 1) is the zlib level, 1 through 9. A bad value fails config
-parsing. A server that does not enable gzip does not compress and
-does not add `Vary`.
+default 1) is the compression level, 1 through 9. When the host is
+built with libdeflate that number is a libdeflate level. Otherwise
+it is a zlib level. Level 1 stays the default: on the json-comp mix
+it has the highest requests per second divided by bytes per response
+squared. Higher levels write a smaller body and a lower score. A bad
+value fails config parsing. A server that does not enable gzip does
+not compress and does not add `Vary`.
 
 The rewrite runs after the handler returns and before framing. The
 books still choose the status line, `Date`, `Connection`, and
@@ -609,16 +613,30 @@ ignored. No header means do not compress.
 gzip when gzip is acceptable.
 
 Each request is compressed on its own. There is no cache of
-compressed bodies. One worker process owns one `z_stream`.
-`deflateReset` runs before each request. The stream is
-`deflateInit2` with windowBits 15+16 (a gzip wrapper), memLevel 8,
-and `Z_DEFAULT_STRATEGY`, into one buffer of `deflateBound` plus 32
-bytes, finished in one `Z_FINISH`. `deflateEnd` runs when that
+compressed bodies. One worker process owns one compressor, created
+in `host_gzip_install` and freed in `host_gzip_shutdown` when that
 worker returns from `muro_http_serve`, including after SIGINT or
-SIGTERM. The scratch stays live until the next rewrite or that
-shutdown, which is after framing has copied the bytes into the
-connection send buffer. Close, a short write, and a failed write do
-not free the scratch early and do not leak it.
+SIGTERM.
+
+When the host is built with libdeflate (`pkg-config --exists
+libdeflate`, or `LIBDEFLATE_CFLAGS` / `LIBDEFLATE_LIBS`), the
+compressor is `libdeflate_alloc_compressor` at `gzip_level`. Each
+body is one `libdeflate_gzip_compress` into a buffer of
+`libdeflate_gzip_compress_bound` bytes. `LIBDEFLATE=0` forces the
+zlib path even if the library is installed. A container image that
+wants this path installs the libdeflate development package before
+`make`. Without that package the build uses zlib and still gzips.
+
+On the zlib path the compressor is one `z_stream`. `deflateReset`
+runs before each request. The stream is `deflateInit2` with
+windowBits 15+16 (a gzip wrapper), memLevel 8, and
+`Z_DEFAULT_STRATEGY`, into one buffer of `deflateBound` plus 32
+bytes, finished in one `Z_FINISH`.
+
+The scratch stays live until the next rewrite or that shutdown,
+which is after framing has copied the bytes into the connection
+send buffer. Close, a short write, and a failed write do not free
+the scratch early and do not leak it.
 
 Responses the host writes itself (400, 413, 417, 501, 100 Continue,
 and the other literals) never pass through this rewrite. A handler
@@ -634,7 +652,12 @@ Flow control is unchanged.
 Every binary that links the host links zlib: the plain servers, the
 `-tls` servers, `muro-httpd`, and the host test binaries. Discovery
 is `pkg-config zlib`, then `-lz`. `ZLIB_CFLAGS` and `ZLIB_LIBS`
-override either one.
+override either one. libdeflate is optional and is added the same
+way (`pkg-config libdeflate`, then `-ldeflate`, overridden by
+`LIBDEFLATE_CFLAGS` and `LIBDEFLATE_LIBS`). `LIBDEFLATE=0` leaves
+it out. An image build can install `libdeflate-dev` (or the
+platform package of that name). The zlib fallback stays in the
+tree either way.
 
 ## The JSON endpoint
 
