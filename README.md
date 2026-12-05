@@ -131,9 +131,10 @@ TLS binary is plain HTTP.
 
 HTTPS is opt-in and uses OpenSSL (`libssl` and `libcrypto`, found
 with `pkg-config openssl`, or a Homebrew `openssl@3` prefix when
-that returns nothing). Only the `-tls` targets link it. Plain
-binaries do not. `make c-check` builds the `-tls` servers so the
-HTTP/2 tests run:
+that returns nothing). The `-tls` targets link `libssl` and
+`libcrypto`. Plain binaries link `libcrypto` as well, because the
+WebSocket engine computes `Sec-WebSocket-Accept`. `make c-check`
+builds the `-tls` servers so the HTTP/2 tests run:
 
 ```sh
 make c-tls   # c/muro-hello-tls and c/muro-hello-ref-tls

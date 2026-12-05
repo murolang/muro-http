@@ -148,6 +148,21 @@ struct MuroHttpTransport {
   int (*alpn_h2)(void *conn);
 };
 
+/* Data opcodes for ws_on_message and MuroHttpWsSend. */
+#define MURO_HTTP_WS_TEXT 1
+#define MURO_HTTP_WS_BINARY 2
+
+/* Queue one unfragmented data frame on this WebSocket. 0 queued,
+   -1 when the connection is not open or the frame cannot be stored.
+   Valid only during the ws_on_message call. data is copied. */
+typedef int (*MuroHttpWsSend)(void *ws, int op, const uint8_t *data, size_t n);
+
+/* One complete text or binary message. data is valid only until
+   this call returns. send queues a reply and is valid only during
+   this call. The host answers Ping, Pong, and Close itself. */
+typedef void (*MuroHttpWsHandler)(int op, const uint8_t *data, size_t n, MuroHttpWsSend send,
+                                  void *ws, void *user);
+
 typedef struct MuroHttpConfig {
   const char *bind_host; /* NULL is 127.0.0.1. IPv4 only. */
   int port;
@@ -175,6 +190,17 @@ typedef struct MuroHttpConfig {
   int gzip;
   int gzip_min_bytes;
   int gzip_level;
+  /* Plain-TCP WebSocket path. NULL is off. --ws-path or
+     MURO_HTTP_WS_PATH. A request whose path equals this and that
+     carries Upgrade: websocket is handed to the WebSocket engine
+     after any earlier HTTP/1.1 response has been written. A TLS
+     listener ignores the field. ws_on_message runs for each
+     complete text or binary message. NULL accepts and does not
+     reply. ws_user is the last argument of that callback.
+     Appended at the end so existing initializers keep their order. */
+  const char *ws_path;
+  MuroHttpWsHandler ws_on_message;
+  void *ws_user;
 } MuroHttpConfig;
 
 void muro_http_config_init(MuroHttpConfig *cfg);
@@ -191,7 +217,7 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg);
    is outside 1..1024, if workers is outside 1..64, if h2_max_streams
    is outside 0..256, if workers is above 1 and the port is 0, or if
    max_body or drain_ms is negative, or gzip is on and zlib setup
-   fails.
+   fails, or ws_path is set and is not a request path.
    -2 if the bind host is empty or not an IPv4 address. Every
    successful listen prints "listening <host> <port>", including
    port 0. workers above 1 prints one line per listening socket.
