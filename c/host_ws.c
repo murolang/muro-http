@@ -580,6 +580,42 @@ static int handshake(WsConn *c) {
   return 0;
 }
 
+size_t ws_upgrade_off(const uint8_t *buf, size_t n, const char *path) {
+  size_t off = 0;
+  size_t plen;
+  if (!path || !path[0] || (!buf && n > 0)) return n;
+  plen = strlen(path);
+  while (off < n) {
+    muro__slice s = sl(buf + off, n - off);
+    Status st;
+    uint64_t end;
+    int match = 0;
+    st = statusOf(s);
+    if (st != muro__tag_Status_statuszdok) {
+      muro_http_reset();
+      return n;
+    }
+    end = framedEnd(s);
+    if (end == 0 || end > s.n) {
+      muro_http_reset();
+      return n;
+    }
+    {
+      muro__slice req = sl(s.p, (size_t)end);
+      muro__slice pv = pathView(req);
+      Field up;
+      field_join(req, "upgrade", &up);
+      if (pv.n == plen && pv.p && memcmp(pv.p, path, plen) == 0 &&
+          ws_up_isUpgrade(sl(up.v, up.n)))
+        match = 1;
+    }
+    muro_http_reset();
+    if (match) return off;
+    off += (size_t)end;
+  }
+  return n;
+}
+
 /* ---------------------------------------------------------------- */
 /* Frames in. */
 

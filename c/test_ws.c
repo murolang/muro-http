@@ -807,6 +807,61 @@ int main(void) {
   }
 
   free(b.p);
+
+  /* ws_upgrade_off: the main host uses this to decide, at a request
+     boundary, whether the bytes already read are a WebSocket upgrade.
+     It does not answer the request. */
+  {
+    const char *up = "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n"
+                     "Connection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                     "Sec-WebSocket-Version: 13\r\n\r\n";
+    const char *badver = "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n"
+                         "Connection: Upgrade\r\n"
+                         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                         "Sec-WebSocket-Version: 8\r\n\r\n";
+    const char *nokey = "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n"
+                        "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    const char *plain = "GET /ws HTTP/1.1\r\nHost: h\r\n\r\n";
+    const char *other = "GET /other HTTP/1.1\r\nHost: h\r\n\r\n";
+    const char *query = "GET /ws?x=1 HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n\r\n";
+    char cat[1024];
+    size_t un, on, qn;
+    unsigned char frame[6] = {0x81, 0x80, 0x37, 0xfa, 0x21, 0x3d};
+    un = strlen(up);
+    on = strlen(other);
+    qn = strlen(query);
+    CHECK(ws_upgrade_off(NULL, 0, "/ws") == 0, "empty buffer");
+    CHECK(ws_upgrade_off((const uint8_t *)up, un, NULL) == un, "no path");
+    CHECK(ws_upgrade_off((const uint8_t *)up, un, "") == un, "empty path");
+    CHECK(ws_upgrade_off((const uint8_t *)up, un, "/ws") == 0, "upgrade at 0");
+    CHECK(ws_upgrade_off((const uint8_t *)up, un, "/chat") == un, "other path");
+    CHECK(ws_upgrade_off((const uint8_t *)plain, strlen(plain), "/ws") == strlen(plain),
+          "no upgrade header");
+    CHECK(ws_upgrade_off((const uint8_t *)badver, strlen(badver), "/ws") == 0, "bad version still upgrades");
+    CHECK(ws_upgrade_off((const uint8_t *)nokey, strlen(nokey), "/ws") == 0, "missing key still upgrades");
+    CHECK(ws_upgrade_off((const uint8_t *)up, un - 4, "/ws") == un - 4, "incomplete request");
+    CHECK(ws_upgrade_off((const uint8_t *)query, qn, "/ws") == 0, "query path");
+    memcpy(cat, other, on);
+    memcpy(cat + on, up, un);
+    CHECK(ws_upgrade_off((const uint8_t *)cat, on + un, "/ws") == on, "after a keep-alive request");
+    memcpy(cat, up, un);
+    memcpy(cat + un, frame, sizeof frame);
+    CHECK(ws_upgrade_off((const uint8_t *)cat, un + sizeof frame, "/ws") == 0, "frames after the request");
+    memcpy(cat, other, on);
+    memcpy(cat + on, other, on);
+    memcpy(cat + on + on, up, un);
+    CHECK(ws_upgrade_off((const uint8_t *)cat, on + on + un, "/ws") == on + on, "two requests then upgrade");
+    {
+      const char *partial = "GET /ws HTTP/1.1\r\nHost: h\r\n";
+      size_t pn = strlen(partial);
+      CHECK(ws_upgrade_off((const uint8_t *)partial, pn, "/ws") == pn, "partial headers stay put");
+    }
+  }
+
   if (failures) {
     fprintf(stderr, "test_ws: %d of %d checks failed\n", failures, checks);
     return 1;

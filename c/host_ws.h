@@ -133,6 +133,17 @@ void ws_conn_wrote(WsConn *c, size_t n);
    taken: the host shuts the stream down. */
 int ws_conn_done(const WsConn *c);
 
+/* Where a WebSocket upgrade begins in buf, which starts at an
+   HTTP/1.1 request boundary. path is the configured request-target
+   path. Returns the offset of the first complete request whose
+   path equals path and whose Upgrade field is a WebSocket upgrade
+   (the book's isUpgrade). Bytes before that offset are complete
+   requests that are not that upgrade. Returns n when buf holds no
+   such request: an incomplete request ends the scan, and that
+   prefix stays on the HTTP/1.1 path until the request is complete.
+   path NULL or empty returns n. */
+size_t ws_upgrade_off(const uint8_t *buf, size_t n, const char *path);
+
 /* Sec-WebSocket-Accept for a key (RFC 6455 4.2.2): base64 of the
    SHA-1 of the key and the GUID. out gets 28 characters and a NUL.
    0 ok, -1 on an OpenSSL failure. */
