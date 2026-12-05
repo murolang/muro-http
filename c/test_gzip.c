@@ -3,11 +3,13 @@
    in-process rewrite so a broken compressor fails without a socket. */
 
 #include "host_gzip.h"
+#include "json_arena.h"
 #include "muro_http.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <zlib.h>
 
 static int failures;
@@ -419,7 +421,9 @@ static void check_apply(void) {
     static const char twoetag[] =
         "Content-Type: application/json\r\nETag: \"one\"\r\nETag: \"two\"\r\n";
     enum { FRAME_FIXED = 96 };
-    uint8_t small[40];
+    /* 256 identical bytes shrinks under zlib and libdeflate at level 1.
+       40 bytes does not: the gzip wrapper can be larger than the body. */
+    uint8_t small[256];
     size_t typ_n = sizeof twoetag - 1;
     size_t zn, cl, x, need_wrong, need_actual, cap;
     memset(small, 'a', sizeof small);
@@ -523,10 +527,171 @@ static void check_apply(void) {
   host_gzip_shutdown();
 }
 
+static void slice_set(MuroHttpSlice *s, const char *p) {
+  s->p = (const uint8_t *)p;
+  s->n = p ? strlen(p) : 0;
+}
+
+/* count 1..50 and several multipliers. A gzip body must inflate to the
+   same bytes the handler produced. A body the compressor does not
+   shrink stays those bytes, with no Content-Encoding. */
+static void check_json_roundtrip(void) {
+  static const char raw[] =
+      "GET /json/1?m=1 HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip, br\r\n\r\n";
+  static const int ms[] = {0, 1, -2, 4, 6, 8, 15};
+  MuroHttpConfig cfg;
+  MuroHttpRequest req;
+  MuroHttpResponse resp;
+  int level;
+  int count;
+  int mi;
+  muro_http_config_init(&cfg);
+  cfg.gzip = 1;
+  cfg.gzip_min_bytes = 0;
+  expect(json_arena_load("examples/json/dataset.json", "test-gzip") == 0, "json dataset");
+  for (level = 1; level <= 9; level++) {
+    cfg.gzip_level = level;
+    expect(host_gzip_install(&cfg) == 0, "json install");
+    for (count = 1; count <= 50; count++) {
+      for (mi = 0; mi < (int)(sizeof ms / sizeof ms[0]); mi++) {
+        char path[32];
+        char query[32];
+        char label[64];
+        uint8_t *plain;
+        uint8_t *got;
+        size_t plain_n;
+        size_t got_n = 0;
+        int zipped;
+        snprintf(path, sizeof path, "/json/%d", count);
+        snprintf(query, sizeof query, "m=%d", ms[mi]);
+        snprintf(label, sizeof label, "json c=%d m=%d L=%d", count, ms[mi], level);
+        memset(&req, 0, sizeof req);
+        slice_set(&req.method, "GET");
+        slice_set(&req.path, path);
+        slice_set(&req.query, query);
+        req.buf = (const uint8_t *)raw;
+        req.buf_n = sizeof raw - 1;
+        memset(&resp, 0, sizeof resp);
+        expect(json_arena_dispatch(&req, &resp) == 1, label);
+        expect(resp.status == 200 && resp.body && resp.body_len > 0, label);
+        if (resp.status != 200 || !resp.body) continue;
+        plain_n = resp.body_len;
+        plain = malloc(plain_n);
+        got = malloc(plain_n + 64);
+        expect(plain && got, "json buffers");
+        if (!plain || !got) {
+          free(plain);
+          free(got);
+          continue;
+        }
+        memcpy(plain, resp.body, plain_n);
+        host_gzip_apply(&req, &resp, 0, 69632);
+        zipped = header_has(&resp, "Content-Encoding: gzip\r\n");
+        if (zipped) {
+          expect(gunzip(resp.body, resp.body_len, got, plain_n + 64, &got_n) == 0 && got_n == plain_n &&
+                     memcmp(got, plain, plain_n) == 0,
+                 label);
+        } else {
+          expect(resp.body_len == plain_n && resp.body && memcmp(resp.body, plain, plain_n) == 0, label);
+        }
+        if (plain_n >= 256) expect(zipped, label);
+        free(plain);
+        free(got);
+      }
+    }
+    host_gzip_shutdown();
+  }
+  json_arena_free();
+}
+
+/* A quote, a newline, and a backslash must be escaped the same way
+   as before: \" \\u000a and \\. The flag is decided at load. */
+static void check_json_escape(void) {
+  static const char item0[] =
+      "{\"id\":1,\"name\":\"Say \\\"hi\\\"\\n\\\\end\",\"category\":\"c\","
+      "\"price\":2,\"quantity\":3,\"active\":true,\"tags\":[\"a\\\"b\"],"
+      "\"rating\":{\"score\":4,\"count\":5}}";
+  static const char expect_body[] =
+      "{\"items\":[{\"id\":1,\"name\":\"Say \\\"hi\\\"\\u000a\\\\end\",\"category\":\"c\","
+      "\"price\":2,\"quantity\":3,\"active\":true,\"tags\":[\"a\\\"b\"],"
+      "\"rating\":{\"score\":4,\"count\":5},\"total\":6}],\"count\":1}";
+  static const char raw[] =
+      "GET /json/1?m=1 HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n";
+  const char *td = getenv("TMPDIR");
+  char tmpl[512];
+  int fd;
+  FILE *f;
+  int i;
+  MuroHttpConfig cfg;
+  MuroHttpRequest req;
+  MuroHttpResponse resp;
+  uint8_t got[256];
+  size_t got_n = 0;
+  if (!td || !td[0]) td = "/tmp";
+  snprintf(tmpl, sizeof tmpl, "%s/muro-json-esc-XXXXXX", td);
+  fd = mkstemp(tmpl);
+  expect(fd >= 0, "escape temp");
+  if (fd < 0) return;
+  f = fdopen(fd, "w");
+  expect(f != NULL, "escape fdopen");
+  if (!f) {
+    close(fd);
+    unlink(tmpl);
+    return;
+  }
+  fputc('[', f);
+  fputs(item0, f);
+  for (i = 2; i <= 50; i++) {
+    fprintf(f,
+            ",{\"id\":%d,\"name\":\"n\",\"category\":\"c\",\"price\":1,\"quantity\":1,"
+            "\"active\":false,\"tags\":[],\"rating\":{\"score\":1,\"count\":1}}",
+            i);
+  }
+  fputc(']', f);
+  fclose(f);
+  expect(json_arena_load(tmpl, "test-gzip") == 0, "escape dataset");
+  unlink(tmpl);
+  memset(&req, 0, sizeof req);
+  slice_set(&req.method, "GET");
+  slice_set(&req.path, "/json/1");
+  slice_set(&req.query, "m=1");
+  req.buf = (const uint8_t *)raw;
+  req.buf_n = sizeof raw - 1;
+  memset(&resp, 0, sizeof resp);
+  expect(json_arena_dispatch(&req, &resp) == 1 && resp.status == 200, "escape status");
+  expect(resp.body && resp.body_len == sizeof expect_body - 1 &&
+             memcmp(resp.body, expect_body, sizeof expect_body - 1) == 0,
+         "escape bytes");
+  muro_http_config_init(&cfg);
+  cfg.gzip = 1;
+  cfg.gzip_min_bytes = 0;
+  cfg.gzip_level = 1;
+  expect(host_gzip_install(&cfg) == 0, "escape install");
+  {
+    uint8_t *plain;
+    size_t plain_n = resp.body_len;
+    plain = malloc(plain_n);
+    expect(plain != NULL, "escape plain");
+    if (plain) {
+      memcpy(plain, resp.body, plain_n);
+      host_gzip_apply(&req, &resp, 0, 69632);
+      expect(header_has(&resp, "Content-Encoding: gzip\r\n"), "escape gzip");
+      expect(gunzip(resp.body, resp.body_len, got, sizeof got, &got_n) == 0 && got_n == plain_n &&
+                 memcmp(got, plain, plain_n) == 0,
+             "escape inflate");
+      free(plain);
+    }
+  }
+  host_gzip_shutdown();
+  json_arena_free();
+}
+
 int main(void) {
   check_table();
   check_config();
   check_apply();
+  check_json_roundtrip();
+  check_json_escape();
   if (failures) {
     fprintf(stderr, "%d failures in %d checks\n", failures, checks);
     return 1;
