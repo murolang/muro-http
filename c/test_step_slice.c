@@ -3880,8 +3880,117 @@ static int parked_peer(void) {
   return 0;
 }
 
+static int out_eq(http_step_Out a, http_step_Out b) {
+  const uint64_t *ap = &a.muro__as.out.muro__f_0;
+  const uint64_t *bp = &b.muro__as.out.muro__f_0;
+  int i;
+  if (a.muro__field_tag != b.muro__field_tag) return 0;
+  for (i = 0; i < 15; i++) {
+    if (ap[i] != bp[i]) return 0;
+  }
+  return 1;
+}
+
+void step_slice_memo_reset(void);
+unsigned step_slice_memo_misses(void);
+http_step_Out http_step_onBufV_uncached(uint64_t fin, uint64_t sent, muro__slice s, uint64_t max,
+                                        uint64_t hend, uint64_t te, uint64_t sawCL, uint64_t cl);
+
+/* Identical pipelined requests hit after the first. A short body
+   and two lengths of a streaming body do not. */
+static int pipe_frame_memo(void) {
+  const char *one = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  const char *part = "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nab";
+  const char *done = "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcd";
+  const char *post = "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcd";
+  const char *stream = "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 16385\r\n\r\n";
+  size_t n = strlen(one);
+  size_t pn = strlen(post);
+  size_t sn = strlen(stream);
+  enum { N = 4 };
+  uint8_t buf[512];
+  uint8_t batch[256];
+  uint8_t sx[96];
+  uint8_t sy[96];
+  http_step_Out full;
+  http_step_Out got;
+  http_step_Out want;
+  unsigned misses;
+  int i;
+  if ((size_t)N * n > sizeof buf || pn + n > sizeof batch || sn + 2 > sizeof sx) {
+    fprintf(stderr, "FAIL pipe-memo: buf\n");
+    return -1;
+  }
+  for (i = 0; i < N; i++) memcpy(buf + (size_t)i * n, one, n);
+  step_slice_memo_reset();
+  full = http_step_onBufV(0, 0, muro__slice_of(buf, (size_t)N * n), 10, 0, 0, 0, 0);
+  if (step_slice_memo_misses() != 1) {
+    fprintf(stderr, "FAIL pipe-memo: first miss %u\n", step_slice_memo_misses());
+    return -1;
+  }
+  want = http_step_onBufV_uncached(0, 0, muro__slice_of(buf, n), 10, 0, 0, 0, 0);
+  if (!out_eq(full, want)) {
+    fprintf(stderr, "FAIL pipe-memo: full != lone\n");
+    return -1;
+  }
+  for (i = 1; i < N; i++) {
+    got = http_step_onBufV(0, 0, muro__slice_of(buf + (size_t)i * n, (size_t)(N - i) * n), 10, 0, 0, 0,
+                           0);
+    want = http_step_onBufV_uncached(0, 0, muro__slice_of(buf + (size_t)i * n, (size_t)(N - i) * n), 10,
+                                     0, 0, 0, 0);
+    if (!out_eq(got, want) || step_slice_memo_misses() != 1) {
+      fprintf(stderr, "FAIL pipe-memo: tail %d misses %u\n", i, step_slice_memo_misses());
+      return -1;
+    }
+  }
+  memcpy(batch, post, pn);
+  memcpy(batch + pn, one, n);
+  step_slice_memo_reset();
+  got = http_step_onBufV(0, 0, muro__slice_of(batch, pn + n), 10, 0, 0, 0, 0);
+  want = http_step_onBufV_uncached(0, 0, muro__slice_of(batch, pn), 10, 0, 0, 0, 0);
+  if (!out_eq(got, want) || step_slice_memo_misses() != 1) {
+    fprintf(stderr, "FAIL pipe-memo: post batch\n");
+    return -1;
+  }
+  got = http_step_onBufV(0, 0, muro__slice_of(batch, pn), 10, 0, 0, 0, 0);
+  if (!out_eq(got, want) || step_slice_memo_misses() != 1) {
+    fprintf(stderr, "FAIL pipe-memo: post frame\n");
+    return -1;
+  }
+  step_slice_memo_reset();
+  http_step_onBufV(0, 0, muro__slice_of((const uint8_t *)part, strlen(part)), 10, 0, 0, 0, 0);
+  misses = step_slice_memo_misses();
+  got = http_step_onBufV(0, 0, muro__slice_of((const uint8_t *)done, strlen(done)), 10, 0, 0, 0, 0);
+  want = http_step_onBufV_uncached(0, 0, muro__slice_of((const uint8_t *)done, strlen(done)), 10, 0, 0,
+                                   0, 0);
+  if (!out_eq(got, want) || step_slice_memo_misses() == misses) {
+    fprintf(stderr, "FAIL pipe-memo: short body\n");
+    return -1;
+  }
+  memcpy(sx, stream, sn);
+  sx[sn] = 'x';
+  memcpy(sy, sx, sn + 1);
+  sy[sn + 1] = 'y';
+  step_slice_memo_reset();
+  got = http_step_onBufV(0, 0, muro__slice_of(sx, sn + 1), 10, 0, 0, 0, 0);
+  want = http_step_onBufV_uncached(0, 0, muro__slice_of(sx, sn + 1), 10, 0, 0, 0, 0);
+  if (!out_eq(got, want)) {
+    fprintf(stderr, "FAIL pipe-memo: stream x\n");
+    return -1;
+  }
+  misses = step_slice_memo_misses();
+  got = http_step_onBufV(0, 0, muro__slice_of(sy, sn + 2), 10, 0, 0, 0, 0);
+  want = http_step_onBufV_uncached(0, 0, muro__slice_of(sy, sn + 2), 10, 0, 0, 0, 0);
+  if (!out_eq(got, want) || step_slice_memo_misses() == misses) {
+    fprintf(stderr, "FAIL pipe-memo: stream shared\n");
+    return -1;
+  }
+  return 0;
+}
+
 int main(void) {
   uint64_t wake = 61000;
+  if (pipe_frame_memo() < 0) return 1;
   if (decide(DEC_MORE, MURO_STEP_ACCEPTED, "", 10, 0, NULL, 0, wake, 0, "accept", NULL, NULL,
              NULL) < 0)
     return 1;

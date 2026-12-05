@@ -1357,7 +1357,127 @@ static void check_count_bin(const char *bin, const char *name) {
   check_count(bin, name, "stalled reader", NULL, 1500, 1, 1024);
 }
 
+/* Keep-alive requests, pipelined in one write, against the same
+   requests sent one at a time. */
+static void check_keep_batch(const char *bin, const char *name, const char *tag, const char **reqs,
+                               int count) {
+  char label[96];
+  uint8_t blob[2048];
+  uint8_t *pipe_buf = malloc(1 << 16);
+  uint8_t *solo_buf = malloc(1 << 16);
+  const uint8_t *parts[8];
+  size_t part_n[8];
+  size_t blob_n = 0;
+  size_t pn = 0;
+  size_t sn = 0;
+  int port = -1;
+  pid_t pid;
+  int i;
+  snprintf(label, sizeof label, "%s %s", name, tag);
+  if (!pipe_buf || !solo_buf || count > 8) {
+    fail(label, "malloc");
+    free(pipe_buf);
+    free(solo_buf);
+    return;
+  }
+  for (i = 0; i < count; i++) {
+    size_t n = strlen(reqs[i]);
+    if (blob_n + n > sizeof blob) {
+      fail(label, "blob");
+      free(pipe_buf);
+      free(solo_buf);
+      return;
+    }
+    memcpy(blob + blob_n, reqs[i], n);
+    parts[i] = blob + blob_n;
+    part_n[i] = n;
+    blob_n += n;
+  }
+  g_limit = NULL;
+  g_fail = NULL;
+  g_log = NULL;
+  g_db = NULL;
+  g_jwt = NULL;
+  g_admit = NULL;
+  g_max = NULL;
+  pid = start_bin(bin, &port);
+  if (pid < 0) {
+    free(pipe_buf);
+    free(solo_buf);
+    return;
+  }
+  if (exchange(port, blob, blob_n, NULL, count, pipe_buf, 1 << 16, &pn) < 0) fail(label, "pipeline");
+  if (exchange_solo(port, parts, part_n, NULL, count, solo_buf, 1 << 16, &sn) < 0) fail(label, "solo");
+  if (pn && sn) same_bytes(label, pipe_buf, pn, solo_buf, sn);
+  stop_server(label, pid);
+  free(pipe_buf);
+  free(solo_buf);
+}
+
+static void check_peer_bytes(const char *bin, const char *name) {
+  char label[96];
+  const char *one = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  size_t n = strlen(one);
+  uint8_t blob[128];
+  uint8_t *pipe_buf = malloc(8192);
+  uint8_t *solo_buf = malloc(8192);
+  const uint8_t *parts[2];
+  size_t part_n[2];
+  size_t pn = 0;
+  size_t sn = 0;
+  int port = -1;
+  pid_t pid;
+  int fd;
+  snprintf(label, sizeof label, "%s peer-bytes", name);
+  memcpy(blob, one, n);
+  memcpy(blob + n, one, n);
+  parts[0] = (const uint8_t *)one;
+  parts[1] = (const uint8_t *)one;
+  part_n[0] = n;
+  part_n[1] = n;
+  if (!pipe_buf || !solo_buf) {
+    fail(label, "malloc");
+    free(pipe_buf);
+    free(solo_buf);
+    return;
+  }
+  g_limit = NULL;
+  g_fail = NULL;
+  g_log = NULL;
+  g_db = NULL;
+  g_jwt = NULL;
+  g_admit = NULL;
+  g_max = NULL;
+  pid = start_bin(bin, &port);
+  if (pid < 0) {
+    free(pipe_buf);
+    free(solo_buf);
+    return;
+  }
+  fd = dial(port);
+  if (fd < 0 || send_all(fd, blob, n * 2) < 0 || shutdown(fd, SHUT_WR) < 0 ||
+      recv_frames(fd, pipe_buf, 8192, NULL, 2, &pn) < 0)
+    fail(label, "pipeline");
+  if (fd >= 0) close(fd);
+  if (exchange_solo(port, parts, part_n, NULL, 2, solo_buf, 8192, &sn) < 0) fail(label, "solo");
+  if (pn && sn) same_bytes(label, pipe_buf, pn, solo_buf, sn);
+  stop_server(label, pid);
+  free(pipe_buf);
+  free(solo_buf);
+}
+
 static void check_bin(const char *bin, const char *name) {
+  const char *diff[3];
+  const char *body[2];
+  const char *chunk[2];
+  diff[0] = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  diff[1] = "GET /nope HTTP/1.1\r\nHost: h\r\n\r\n";
+  diff[2] = "GET /other HTTP/1.1\r\nHost: h\r\n\r\n";
+  body[0] = "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nping";
+  body[1] = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  chunk[0] =
+      "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n0\r\n\r\n";
+  chunk[1] = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
   check_burst(bin, name, 1, 0);
   check_burst(bin, name, 2, 1);
   check_burst(bin, name, 16, 1);
@@ -1370,6 +1490,10 @@ static void check_bin(const char *bin, const char *name) {
   check_eagain(bin, name);
   check_peer_close(bin, name);
   check_fail_after(bin, name);
+  check_keep_batch(bin, name, "diff", diff, 3);
+  check_keep_batch(bin, name, "body", body, 2);
+  check_keep_batch(bin, name, "chunk", chunk, 2);
+  check_peer_bytes(bin, name);
 }
 
 int main(void) {

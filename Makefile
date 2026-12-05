@@ -168,7 +168,7 @@ c/test_static: c/test_static.o c/static_http.o
 c/json.o: examples/json/json.c c/muro_http.h
 	$(CC) $(ALL_CFLAGS) -c -o $@ examples/json/json.c
 
-CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o
+CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o c/memo_fill.o
 # HTTP/2 books plus the connection engine. No OpenSSL in these objects.
 H2OBJS = c/host_h2.o c/h2.o c/hpack.o c/h2sem.o
 HOST_COMMON = c/host.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/h2c.o c/host_gzip.o c/render.o $(H2OBJS) $(CORE)
