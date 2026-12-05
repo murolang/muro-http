@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""Four HttpArena listeners in c/muro-arena.
+
+usage: test_arena.py BIN DATASET
+
+Starts one process on unprivileged ports with a throwaway certificate
+and a temp static directory. Checks each port, using HTTP/2 on the
+cleartext h2c port and the TLS h2 port when curl can speak it.
+"""
+
+import gzip
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+
+HOST = "127.0.0.1"
+PAIRS = ((1, 3), (5, 7), (10, 2), (15, 5), (25, 4), (40, 8), (50, 6))
+GZIP_PAIRS = ((25, 4), (40, 8), (50, 6))
+
+results = []
+
+
+class Fail(Exception):
+    pass
+
+
+def check(name, fn):
+    try:
+        fn()
+    except Exception as e:
+        results.append((name, False))
+        print("FAIL %s: %s: %s" % (name, type(e).__name__, e))
+        return
+    results.append((name, True))
+    print("PASS %s" % name)
+
+
+def clean_env(extra=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MURO_")}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def free_port():
+    s = socket.socket()
+    s.bind((HOST, 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def make_certs(d):
+    cert = os.path.join(d, "server.crt")
+    key = os.path.join(d, "server.key")
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "-days", "1", "-subj", "/CN=127.0.0.1",
+            "-addext", "subjectAltName=IP:127.0.0.1",
+            "-keyout", key, "-out", cert,
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return cert, key
+
+
+def make_static(d):
+    root = os.path.join(d, "static")
+    os.mkdir(root)
+    plain = b"hello static\n"
+    with open(os.path.join(root, "hello.txt"), "wb") as f:
+        f.write(plain)
+    with open(os.path.join(root, "hello.txt.gz"), "wb") as f:
+        f.write(gzip.compress(plain))
+    return root, plain
+
+
+def curl_h2_reason():
+    if shutil.which("curl") is None:
+        return "curl not found"
+    try:
+        ver = subprocess.check_output(["curl", "-V"], stderr=subprocess.STDOUT, text=True)
+        help_all = subprocess.check_output(
+            ["curl", "--help", "all"], stderr=subprocess.STDOUT, text=True
+        )
+    except (subprocess.CalledProcessError, OSError) as e:
+        return "curl -V failed: %s" % e
+    if "nghttp2" not in ver:
+        return "curl is not built with nghttp2"
+    if "--http2-prior-knowledge" not in help_all:
+        return "curl has no --http2-prior-knowledge"
+    if "--http2" not in help_all:
+        return "curl has no --http2"
+    return None
+
+
+def run_fail(binary, args, timeout=3):
+    proc = subprocess.Popen(
+        [binary] + args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=clean_env(),
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        raise Fail("still running stdout %r stderr %r" % (out[:200], err[:300]))
+    return proc.returncode, out, err
+
+
+def affinity_count():
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 1
+    if n < 1:
+        n = 1
+    if n > 64:
+        n = 64
+    return n
+
+
+def child_pids(pid):
+    listed = subprocess.run(
+        ["pgrep", "-P", str(pid)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    if listed.returncode not in (0, 1):
+        raise Fail("pgrep -P %s exited %s" % (pid, listed.returncode))
+    return [int(x) for x in listed.stdout.split()]
+
+
+class Srv:
+    def __init__(self, binary, ports, cert, key, dataset, static_dir, workers=1):
+        self.ports = ports
+        self.cert = cert
+        self.err_path = os.path.join(os.path.dirname(cert), "srv-%s.err" % ports[0])
+        self.err = open(self.err_path, "w")
+        args = [binary, "--bind", HOST]
+        if workers is not None:
+            args.extend(["--workers", str(workers)])
+        args.extend([
+            "--drain-ms", "200",
+            "--cert", cert, "--key", key, "--dataset", dataset,
+            "--static-dir", static_dir,
+            "--port-h1", str(ports[0]), "--port-tls", str(ports[1]),
+            "--port-h2c", str(ports[2]), "--port-h2", str(ports[3]),
+        ])
+        self.proc = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=self.err, env=clean_env(),
+            start_new_session=True,
+        )
+        self._wait_ready()
+
+    def _wait_ready(self):
+        want = {str(p) for p in self.ports}
+        seen = set()
+        pending = b""
+        fd = self.proc.stdout.fileno()
+        flags = fcntl_nonblock(fd)
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                self.err.flush()
+                err = open(self.err_path, "r", errors="replace").read()
+                raise Fail("exited %s stderr %s" % (self.proc.returncode, err[-500:]))
+            ready, _, _ = select.select([self.proc.stdout], [], [], 0.2)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            pending += chunk
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                text = line.decode("ascii", "replace").strip()
+                if text.startswith("listening "):
+                    seen.add(text.split()[-1])
+            if want <= seen:
+                fcntl_restore(fd, flags)
+                return
+        self.stop()
+        raise Fail("banners %s want %s" % (sorted(seen), sorted(want)))
+
+    def stop(self):
+        rc = self.proc.poll()
+        if rc is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                rc = self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                rc = self.proc.wait(timeout=2)
+        self.err.close()
+        return rc
+
+
+def fcntl_nonblock(fd):
+    import fcntl
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    return flags
+
+
+def fcntl_restore(fd, flags):
+    import fcntl
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+
+
+def client_ctx(alpn):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    if alpn is not None:
+        ctx.set_alpn_protocols(list(alpn))
+    return ctx
+
+
+def selected_alpn(port, protos):
+    ctx = client_ctx(protos)
+    raw = socket.create_connection((HOST, port), 3)
+    raw.settimeout(3)
+    try:
+        ss = ctx.wrap_socket(raw, server_hostname=HOST)
+        got = ss.selected_alpn_protocol()
+        ss.close()
+        return got
+    except ssl.SSLError:
+        try:
+            raw.close()
+        except OSError:
+            pass
+        return None
+
+
+def read_http(sock, head):
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        b = sock.recv(65536)
+        if not b:
+            raise Fail("eof before headers %r" % buf[:120])
+        buf += b
+    raw, buf = buf.split(b"\r\n\r\n", 1)
+    lines = raw.split(b"\r\n")
+    parts = lines[0].split()
+    if len(parts) < 2:
+        raise Fail("status %r" % lines[0])
+    status = int(parts[1])
+    hdrs = {}
+    for ln in lines[1:]:
+        if b":" not in ln:
+            continue
+        k, v = ln.split(b":", 1)
+        hdrs[k.strip().lower().decode()] = v.strip().decode()
+    if head:
+        return status, hdrs, b""
+    if "content-length" not in hdrs:
+        raise Fail("no content-length in %r" % hdrs)
+    n = int(hdrs["content-length"])
+    while len(buf) < n:
+        b = sock.recv(65536)
+        if not b:
+            raise Fail("short body")
+        buf += b
+    return status, hdrs, buf[:n]
+
+
+def socket_req(port, method, path, body=None, headers=None, tls=False, chunked=False, head=False):
+    lines = [b"%s %s HTTP/1.1" % (method.encode(), path.encode()), b"Host: " + HOST.encode()]
+    if headers:
+        for k, v in headers:
+            lines.append(("%s: %s" % (k, v)).encode())
+    payload = body if body is not None else b""
+    if chunked:
+        lines.append(b"Transfer-Encoding: chunked")
+        lines.append(b"Connection: close")
+        msg = b"\r\n".join(lines) + b"\r\n\r\n"
+        msg += b"%x\r\n%s\r\n0\r\n\r\n" % (len(payload), payload)
+    else:
+        if method in ("POST", "PUT") or payload:
+            lines.append(b"Content-Length: %d" % len(payload))
+        lines.append(b"Connection: close")
+        msg = b"\r\n".join(lines) + b"\r\n\r\n" + (b"" if head else payload)
+    raw = socket.create_connection((HOST, port), 5)
+    raw.settimeout(5)
+    sock = client_ctx(None).wrap_socket(raw, server_hostname=HOST) if tls else raw
+    try:
+        sock.sendall(msg)
+        return read_http(sock, head)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def curl_req(port, method, path, cert, http2, tls, body=None, headers=None, head=False):
+    d = tempfile.mkdtemp(prefix="arena-curl-")
+    try:
+        hdr_path = os.path.join(d, "hdr")
+        body_path = os.path.join(d, "body")
+        cmd = ["curl", "-sS", "--max-time", "10", "-D", hdr_path, "-o", body_path]
+        cmd.extend(["-H", "Accept-Encoding:", "-H", "Expect:"])
+        if head:
+            cmd.append("--head")
+        elif method != "GET":
+            cmd.extend(["-X", method])
+        if body is not None and not head:
+            data = os.path.join(d, "data")
+            with open(data, "wb") as f:
+                f.write(body)
+            cmd.extend(["--data-binary", "@" + data])
+        if headers:
+            for k, v in headers:
+                cmd.extend(["-H", "%s: %s" % (k, v)])
+        if http2 and tls:
+            cmd.extend(["--http2", "--cacert", cert])
+            url = "https://%s:%d%s" % (HOST, port, path)
+        elif http2:
+            cmd.append("--http2-prior-knowledge")
+            url = "http://%s:%d%s" % (HOST, port, path)
+        elif tls:
+            cmd.extend(["--http1.1", "--cacert", cert])
+            url = "https://%s:%d%s" % (HOST, port, path)
+        else:
+            cmd.append("--http1.1")
+            url = "http://%s:%d%s" % (HOST, port, path)
+        cmd.append(url)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode != 0:
+            raise Fail("curl %s: %s" % (proc.returncode, proc.stderr.decode("utf-8", "replace")[:400]))
+        data = open(hdr_path, "rb").read()
+        chunks = [c for c in data.split(b"\r\n\r\n") if c.strip()]
+        if not chunks:
+            raise Fail("empty curl headers %r" % data[:200])
+        lines = chunks[-1].split(b"\r\n")
+        status = int(lines[0].split()[1])
+        hdrs = {}
+        for ln in lines[1:]:
+            if b":" not in ln:
+                continue
+            k, v = ln.split(b":", 1)
+            hdrs[k.strip().lower().decode()] = v.strip().decode()
+        got = b"" if head else open(body_path, "rb").read()
+        return status, hdrs, got
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+class Port:
+    def __init__(self, n, kind, cert, use_h2):
+        self.n = n
+        self.kind = kind
+        self.cert = cert
+        self.use_h2 = use_h2
+
+    def req(self, method, path, body=None, headers=None, chunked=False, head=False):
+        if chunked or not self.use_h2:
+            tls = self.kind in ("tls", "h2")
+            return socket_req(self.n, method, path, body, headers, tls=tls, chunked=chunked, head=head)
+        return curl_req(
+            self.n, method, path, self.cert, http2=True, tls=(self.kind == "h2"),
+            body=body, headers=headers, head=head,
+        )
+
+
+def require(status, hdrs, body, want_status, want_body=None, encoding=None):
+    if status != want_status:
+        raise Fail("status %s body %r" % (status, body[:80]))
+    got = hdrs.get("content-encoding")
+    if encoding is None and got:
+        raise Fail("unexpected content-encoding %s" % got)
+    if encoding is not None and got != encoding:
+        raise Fail("content-encoding %r want %r" % (got, encoding))
+    if want_body is not None and body != want_body:
+        raise Fail("body %r want %r" % (body[:80], want_body[:80]))
+
+
+def check_port(port, dataset, plain, gz_bytes):
+    tag = "%s:%d" % (port.kind, port.n)
+
+    def baseline_one(path, a, b, extra, want):
+        q = "%s?a=%s&b=%s" % (path, a, b)
+        if extra is None:
+            status, hdrs, body = port.req("GET", q, headers=[("Accept-Encoding", "")])
+        else:
+            status, hdrs, body = port.req("POST", q, body=extra.encode(), headers=[("Accept-Encoding", "")])
+        require(status, hdrs, body, 200, want.encode())
+        if "text/plain" not in hdrs.get("content-type", ""):
+            raise Fail("type %r" % hdrs.get("content-type"))
+
+    for path in ("/baseline11", "/baseline2"):
+        baseline_one(path, "2", "3", None, "5")
+        baseline_one(path, "2", "3", "4", "9")
+    baseline_one("/baseline11", "foo", "4", None, "4")
+    baseline_one("/baseline2", "01", "2", "  -3", "0")
+
+    status, hdrs, body = port.req("GET", "/pipeline")
+    require(status, hdrs, body, 200, b"ok")
+    status, hdrs, body = port.req("POST", "/pipeline", body=b"x")
+    require(status, hdrs, body, 405, b"method\n")
+
+    status, hdrs, body = port.req("POST", "/echo", body=b"abc")
+    require(status, hdrs, body, 200, b"abc")
+    if "application/octet-stream" not in hdrs.get("content-type", ""):
+        raise Fail("echo type %r" % hdrs.get("content-type"))
+    big = b"Z" * 102400
+    status, hdrs, body = port.req("POST", "/echo", body=big)
+    require(status, hdrs, body, 200, big)
+    status, hdrs, body = port.req("POST", "/echo", body=b"hello-chunk", chunked=True)
+    require(status, hdrs, body, 200, b"hello-chunk")
+
+    for count, m in PAIRS:
+        path = "/json/%d?m=%d" % (count, m)
+        status, hdrs, body = port.req("GET", path, headers=[("Accept-Encoding", "")])
+        require(status, hdrs, body, 200)
+        if "application/json" not in hdrs.get("content-type", ""):
+            raise Fail("json type %r" % hdrs.get("content-type"))
+        doc = json.loads(body)
+        if doc["count"] != count or len(doc["items"]) != count:
+            raise Fail("count %s" % doc.get("count"))
+        for i, item in enumerate(doc["items"]):
+            src = dataset[i]
+            if item["total"] != src["price"] * src["quantity"] * m or item["id"] != src["id"]:
+                raise Fail("item %s total %s" % (i, item.get("total")))
+        if port.kind != "tls":
+            continue
+        status, hdrs, body2 = port.req("GET", path, headers=[("Accept-Encoding", "gzip")])
+        require(status, hdrs, body2, 200, body)
+
+    if port.kind != "tls":
+        for count, m in GZIP_PAIRS:
+            path = "/json/%d?m=%d" % (count, m)
+            status, hdrs, ident = port.req("GET", path, headers=[("Accept-Encoding", "")])
+            require(status, hdrs, ident, 200)
+            if len(ident) < 256:
+                raise Fail("pair %s,%s is %d bytes" % (count, m, len(ident)))
+            status, hdrs, zbody = port.req("GET", path, headers=[("Accept-Encoding", "gzip")])
+            require(status, hdrs, zbody, 200, encoding="gzip")
+            if gzip.decompress(zbody) != ident:
+                raise Fail("gzip mismatch %s %s" % (count, m))
+
+    status, hdrs, body = port.req(
+        "GET", "/static/hello.txt", headers=[("Accept-Encoding", "")]
+    )
+    require(status, hdrs, body, 200, plain)
+    status, hdrs, body = port.req("HEAD", "/static/hello.txt", head=True, headers=[("Accept-Encoding", "")])
+    require(status, hdrs, body, 200, b"")
+    if int(hdrs.get("content-length", "-1")) != len(plain):
+        raise Fail("head length %r" % hdrs.get("content-length"))
+    status, hdrs, body = port.req(
+        "GET", "/static/hello.txt", headers=[("Accept-Encoding", "gzip")]
+    )
+    require(status, hdrs, body, 200, gz_bytes, encoding="gzip")
+    status, hdrs, body = port.req(
+        "GET", "/static/hello.txt", headers=[("Range", "bytes=0-4"), ("Accept-Encoding", "gzip")]
+    )
+    require(status, hdrs, body, 206, plain[:5])
+
+    status, hdrs, body = port.req("GET", "/missing")
+    require(status, hdrs, body, 404, b"not found\n")
+    status, hdrs, body = port.req("GET", "/spec/headers", headers=[("X-Arena-Test", "yes")])
+    require(status, hdrs, body, 200)
+    if b"x-arena-test: yes\n" not in body.lower():
+        raise Fail("headers %r" % body[:200])
+    return tag
+
+
+def main():
+    if len(sys.argv) != 3:
+        print("usage: test_arena.py BIN DATASET", file=sys.stderr)
+        return 2
+    binary, dataset_path = sys.argv[1:]
+    with open(dataset_path, "rb") as f:
+        dataset = json.loads(f.read())
+    if len(dataset) != 50:
+        print("dataset has %d items" % len(dataset), file=sys.stderr)
+        return 2
+    h2_reason = curl_h2_reason()
+    if h2_reason:
+        print("skip: %s; HTTP/2 checks on the h2c and h2 ports use HTTP/1.1 instead" % h2_reason)
+    else:
+        print("curl HTTP/2 enabled")
+    print("chunked echo uses HTTP/1.1 on every port; HTTP/2 has no chunked bodies")
+
+    def help_ok():
+        code, out, err = run_fail(binary, ["--help"])
+        text = out.decode("utf-8", "replace")
+        if code != 0 or "muro-arena" not in text or "--port-h2" not in text or "--dataset" not in text:
+            raise Fail("exit %s out %r err %r" % (code, text[:200], err[:200]))
+
+    def bad_ports():
+        code, out, err = run_fail(
+            binary,
+            ["--port-h1", "20000", "--port-tls", "20000", "--port-h2c", "20002", "--port-h2", "20003"],
+        )
+        if code != 2 or b"distinct" not in err:
+            raise Fail("exit %s err %r" % (code, err[:300]))
+        if b"listening" in out:
+            raise Fail("listened %r" % out)
+
+    check("help", help_ok)
+    check("distinct ports", bad_ports)
+
+    parent = tempfile.mkdtemp(prefix="arena-")
+    try:
+        cert, key = make_certs(parent)
+        static_dir, plain = make_static(parent)
+        gz_bytes = open(os.path.join(static_dir, "hello.txt.gz"), "rb").read()
+        ports = [free_port() for _ in range(4)]
+        kinds = ("h1", "tls", "h2c", "h2")
+        srv = Srv(binary, ports, cert, key, dataset_path, static_dir)
+        try:
+            def alpn_http11():
+                if selected_alpn(ports[1], ["h2", "http/1.1"]) != "http/1.1":
+                    raise Fail("offered h2 and http/1.1")
+                if selected_alpn(ports[1], ["http/1.1"]) != "http/1.1":
+                    raise Fail("offered http/1.1")
+                if selected_alpn(ports[1], ["h2"]) == "h2":
+                    raise Fail("http/1.1 listener negotiated h2")
+
+            def alpn_h2():
+                if h2_reason:
+                    return
+                got = selected_alpn(ports[3], ["h2", "http/1.1"])
+                if got != "h2":
+                    raise Fail("8443 selected %r" % got)
+
+            check("tls alpn http/1.1", alpn_http11)
+            check("tls alpn h2", alpn_h2)
+            for i, kind in enumerate(kinds):
+                use_h2 = kind in ("h2c", "h2") and not h2_reason
+                port = Port(ports[i], kind, cert, use_h2)
+
+                def run(port=port):
+                    check_port(port, dataset, plain, gz_bytes)
+
+                check(kind, run)
+            rc = srv.stop()
+            if rc != 0:
+                raise Fail("SIGTERM exit %s" % rc)
+            print("PASS sigterm")
+            results.append(("sigterm", True))
+        except Exception:
+            srv.stop()
+            raise
+
+        def child_dies():
+            ports2 = [free_port() for _ in range(4)]
+            srv2 = Srv(binary, ports2, cert, key, dataset_path, static_dir)
+            try:
+                kids = child_pids(srv2.proc.pid)
+                if len(kids) < 1:
+                    raise Fail("no children")
+                os.kill(kids[0], signal.SIGKILL)
+                try:
+                    rc = srv2.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    srv2.stop()
+                    raise Fail("parent still running")
+                srv2.err.close()
+                if rc == 0:
+                    raise Fail("parent exit 0")
+            finally:
+                if srv2.proc.poll() is None:
+                    srv2.stop()
+
+        check("listener death", child_dies)
+
+        def workers_default():
+            want = affinity_count()
+            ports3 = [free_port() for _ in range(4)]
+            srv3 = Srv(binary, ports3, cert, key, dataset_path, static_dir, workers=None)
+            try:
+                deadline = time.time() + 5
+                counts = []
+                listeners = []
+                while time.time() < deadline:
+                    listeners = child_pids(srv3.proc.pid)
+                    counts = [len(child_pids(lid)) for lid in listeners]
+                    if len(listeners) == 4:
+                        if want == 1 and all(c == 0 for c in counts):
+                            break
+                        if want > 1 and all(c == want for c in counts):
+                            break
+                    time.sleep(0.05)
+                else:
+                    raise Fail(
+                        "affinity %d listeners %s worker children %s"
+                        % (want, listeners, counts)
+                    )
+                port = Port(ports3[0], "h1", cert, use_h2=False)
+                status, hdrs, body = port.req("GET", "/pipeline")
+                require(status, hdrs, body, 200, b"ok")
+                rc = srv3.stop()
+                if rc != 0:
+                    raise Fail("default workers SIGTERM exit %s" % rc)
+            except Exception:
+                srv3.stop()
+                raise
+
+        check("default workers", workers_default)
+    finally:
+        shutil.rmtree(parent, ignore_errors=True)
+
+    failed = [name for name, ok in results if not ok]
+    print("%d passed, %d failed" % (len(results) - len(failed), len(failed)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Fail as e:
+        print("FAIL setup: %s" % e)
+        sys.exit(1)

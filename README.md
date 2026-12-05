@@ -85,8 +85,9 @@ in [docs/host.md](docs/host.md).
 `make` also builds `c/muro-httpd`, the challenge example (`GET /health`,
 `GET /feed`, `POST /posts`, `POST /posts/:id/like`, SQLite, JWT),
 `c/muro-stream`, which pulls chunked and known-length bodies,
-`c/muro-json`, the HttpArena JSON endpoint, and `c/muro-static`,
-which serves files under `/static/<name>`. Those servers are
+`c/muro-json`, the HttpArena JSON endpoint, `c/muro-static`,
+which serves files under `/static/<name>`, and `c/muro-arena`, the
+one binary an HttpArena entry builds. Those servers are
 documented in [docs/examples.md](docs/examples.md).
 
 ### JSON
@@ -404,6 +405,7 @@ examples/hello      c/muro-hello
 examples/stream     c/muro-stream
 examples/json       c/muro-json
 examples/static     c/muro-static
+examples/arena      c/muro-arena
 examples/challenge  c/muro-httpd
 examples/adapter    socket-free backend (`c/test_step`)
 lib/, test/         Elixir modules and ExUnit
