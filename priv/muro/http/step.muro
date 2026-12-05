@@ -2036,3 +2036,60 @@ def verdict-mark : evidence {wakeOf (onBufV (toU64 0) (toU64 0) lineBuf max10 (t
 def verdict-reply : evidence {onBuf (toU64 0) (toU64 0) getBuf max10 (toU64 5) (toU64 9) (toU64 7) (toU64 0) (toU64 0) (toU64 0) (toU64 0) ≡ onBufV (toU64 0) (toU64 0) getBuf max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
 
 def verdict-line : evidence {onBuf (toU64 0) (toU64 0) lineBuf max10 (toU64 5) (toU64 0) (toU64 7) (toU64 0) (toU64 0) (toU64 0) (toU64 0) ≡ stamp (onBufV (toU64 0) (toU64 0) lineBuf max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0)) (toU64 5) (toU64 0) (toU64 7) : Out} := refl
+
+-- onBufV of a finished request does not read bytes past the frame.
+-- The host memoizes that verdict on the frame. A short body, an
+-- open header, a streaming body, and an oversized head stay on the
+-- whole slice.
+
+def markRead : run Π (+ s : Slice) → Out :=
+  λ (+ s : Slice) →
+    onBufV (toU64 0) (toU64 0) s max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def markFin : run Π (+ s : Slice) → Out :=
+  λ (+ s : Slice) →
+    onBufV (toU64 1) (toU64 0) s max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def getOther : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\n\r\nPOST /z HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nZ"
+
+def postNext : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcdGET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+def read-pipe : evidence {markRead twoGet ≡ markRead (readSlice twoGet) : Out} := refl
+
+def read-pipe-get : evidence {markRead twoGet ≡ markRead getBuf : Out} := refl
+
+def read-other : evidence {markRead getOther ≡ markRead (readSlice getOther) : Out} := refl
+
+def read-post : evidence {markRead postNext ≡ markRead (readSlice postNext) : Out} := refl
+
+def read-post-body : evidence {markRead postNext ≡ markRead postBody : Out} := refl
+
+def read-chunk : evidence {markRead chunkPipe ≡ markRead (readSlice chunkPipe) : Out} := refl
+
+def read-fin : evidence {markFin twoGet ≡ markFin (readSlice twoGet) : Out} := refl
+
+def read-at-zero : evidence {frameEndAt (toU64 0) (toU64 0) (toU64 0) (toU64 0) twoGet ≡ frameEnd twoGet : U64} := refl
+
+def read-at-hend : evidence {frameEndAt (headerEnd getBuf) (toU64 0) (toU64 0) (toU64 0) twoGet ≡ frameEnd twoGet : U64} := refl
+
+def read-at-bad : evidence {frameEndAt (toU64 5) (toU64 0) (toU64 1) (toU64 0) twoGet ≡ sliceLen twoGet : U64} := refl
+
+def read-stored : evidence {onBufV (toU64 0) (toU64 0) twoGet max10 (headerEnd getBuf) (toU64 0) (toU64 0) (toU64 0) ≡ onBufV (toU64 0) (toU64 0) (readSlice twoGet) max10 (headerEnd getBuf) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+
+def read-short-stable : evidence {frameStable postShort ≡ false : Bool} := refl
+
+def read-short-end : evidence {frameEnd postShort ≡ sliceLen postShort : U64} := refl
+
+def read-stream-stable : evidence {frameStable streamBuf ≡ false : Bool} := refl
+
+def read-stream-end : evidence {frameEnd streamBuf ≡ sliceLen streamBuf : U64} := refl
+
+def read-cap-stable : evidence {frameStable capHdr ≡ false : Bool} := refl
+
+def read-cap-end : evidence {frameEnd capHdr ≡ sliceLen capHdr : U64} := refl
+
+def read-cap-done-stable : evidence {frameStable capHdrDone ≡ false : Bool} := refl
+
+def read-cap-done-end : evidence {frameEnd capHdrDone ≡ sliceLen capHdrDone : U64} := refl

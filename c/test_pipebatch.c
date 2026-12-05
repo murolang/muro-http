@@ -1357,7 +1357,222 @@ static void check_count_bin(const char *bin, const char *name) {
   check_count(bin, name, "stalled reader", NULL, 1500, 1, 1024);
 }
 
+/* Keep-alive requests, pipelined in one write, against the same
+   requests sent one at a time. */
+static void check_keep_batch(const char *bin, const char *name, const char *tag, const char **reqs,
+                               int count) {
+  char label[96];
+  uint8_t blob[2048];
+  uint8_t *pipe_buf = malloc(1 << 16);
+  uint8_t *solo_buf = malloc(1 << 16);
+  const uint8_t *parts[8];
+  size_t part_n[8];
+  size_t blob_n = 0;
+  size_t pn = 0;
+  size_t sn = 0;
+  int port = -1;
+  pid_t pid;
+  int i;
+  snprintf(label, sizeof label, "%s %s", name, tag);
+  if (!pipe_buf || !solo_buf || count > 8) {
+    fail(label, "malloc");
+    free(pipe_buf);
+    free(solo_buf);
+    return;
+  }
+  for (i = 0; i < count; i++) {
+    size_t n = strlen(reqs[i]);
+    if (blob_n + n > sizeof blob) {
+      fail(label, "blob");
+      free(pipe_buf);
+      free(solo_buf);
+      return;
+    }
+    memcpy(blob + blob_n, reqs[i], n);
+    parts[i] = blob + blob_n;
+    part_n[i] = n;
+    blob_n += n;
+  }
+  g_limit = NULL;
+  g_fail = NULL;
+  g_log = NULL;
+  g_db = NULL;
+  g_jwt = NULL;
+  g_admit = NULL;
+  g_max = NULL;
+  pid = start_bin(bin, &port);
+  if (pid < 0) {
+    free(pipe_buf);
+    free(solo_buf);
+    return;
+  }
+  if (exchange(port, blob, blob_n, NULL, count, pipe_buf, 1 << 16, &pn) < 0) fail(label, "pipeline");
+  if (exchange_solo(port, parts, part_n, NULL, count, solo_buf, 1 << 16, &sn) < 0) fail(label, "solo");
+  if (pn && sn) same_bytes(label, pipe_buf, pn, solo_buf, sn);
+  stop_server(label, pid);
+  free(pipe_buf);
+  free(solo_buf);
+}
+
+/* Complete HTTP/1.1 requests already in the recv buffer must all be
+   answered when the peer half-closes in the same read. Delivering
+   that FIN as PEER_CLOSED together with the bytes used to finish
+   the first request with keep 1 and drop the rest. The host now
+   steps the bytes first and closes after those responses are
+   written. This check asks for two, then sixteen, then one, and
+   counts 200 responses and hello bodies. read_to_eof also requires
+   the server to close, so a missed FIN does not hang until idle. */
+static int http_200_count(const uint8_t *buf, size_t n) {
+  size_t i;
+  int seen = 0;
+  if (!buf) return 0;
+  for (i = 0; i + 12 <= n; i++) {
+    if (memcmp(buf + i, "HTTP/1.1 200", 12) == 0) seen += 1;
+  }
+  return seen;
+}
+
+static int hello_body_count(const uint8_t *buf, size_t n) {
+  size_t i;
+  int seen = 0;
+  if (!buf) return 0;
+  for (i = 3; i + 7 <= n; i++) {
+    if (buf[i - 3] == '\r' && buf[i - 2] == '\n' && buf[i - 1] == '\r' && buf[i] == '\n' &&
+        memcmp(buf + i + 1, "hello\n", 6) == 0)
+      seen += 1;
+  }
+  return seen;
+}
+
+static long read_to_eof_ms(int fd, uint8_t *buf, size_t cap, int ms) {
+  size_t got = 0;
+  for (;;) {
+    struct pollfd pfd;
+    ssize_t r;
+    int pr;
+    if (got >= cap) return -1;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pr = poll(&pfd, 1, ms);
+    if (pr < 0 && errno == EINTR) continue;
+    if (pr <= 0) return -1;
+    r = recv(fd, buf + got, cap - got, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) return -1;
+    if (r == 0) return (long)got;
+    got += (size_t)r;
+  }
+}
+
+static int expect_hellos(const char *label, const char *side, const uint8_t *buf, size_t n, int want) {
+  int codes = http_200_count(buf, n);
+  int bodies = hello_body_count(buf, n);
+  if (codes != want || bodies != want) {
+    fprintf(stderr, "FAIL %s %s: 200=%d hello=%d want %d (%zu bytes)\n", label, side, codes, bodies,
+            want, n);
+    failures += 1;
+    return -1;
+  }
+  return 0;
+}
+
+static void check_peer_bytes(const char *bin, const char *name) {
+  char label[96];
+  const char *one = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  size_t n = strlen(one);
+  enum { N16 = 16 };
+  uint8_t blob2[128];
+  uint8_t *blob16 = malloc(N16 * 64);
+  uint8_t *pipe_buf = malloc(8192);
+  uint8_t *pipe16_buf = malloc(8192);
+  uint8_t *solo_buf = malloc(8192);
+  size_t pn = 0, p16 = 0, sn = 0;
+  int port = -1;
+  pid_t pid;
+  int fd;
+  long got;
+  int i;
+  snprintf(label, sizeof label, "%s peer-bytes", name);
+  memcpy(blob2, one, n);
+  memcpy(blob2 + n, one, n);
+  if (!blob16 || !pipe_buf || !pipe16_buf || !solo_buf) {
+    fail(label, "malloc");
+    free(blob16);
+    free(pipe_buf);
+    free(pipe16_buf);
+    free(solo_buf);
+    return;
+  }
+  for (i = 0; i < N16; i++) memcpy(blob16 + (size_t)i * n, one, n);
+  g_limit = NULL;
+  g_fail = NULL;
+  g_log = NULL;
+  g_db = NULL;
+  g_jwt = NULL;
+  g_admit = NULL;
+  g_max = NULL;
+  pid = start_bin(bin, &port);
+  if (pid < 0) {
+    free(blob16);
+    free(pipe_buf);
+    free(pipe16_buf);
+    free(solo_buf);
+    return;
+  }
+  fd = dial(port);
+  if (fd < 0 || send_all(fd, blob2, n * 2) < 0 || shutdown(fd, SHUT_WR) < 0) fail(label, "pipeline");
+  else {
+    got = read_to_eof_ms(fd, pipe_buf, 8192, 2000);
+    if (got < 0) fail(label, "pipeline");
+    else {
+      pn = (size_t)got;
+      expect_hellos(label, "pipeline", pipe_buf, pn, 2);
+    }
+  }
+  if (fd >= 0) close(fd);
+  fd = dial(port);
+  if (fd < 0 || send_all(fd, blob16, n * (size_t)N16) < 0 || shutdown(fd, SHUT_WR) < 0)
+    fail(label, "pipeline-16");
+  else {
+    got = read_to_eof_ms(fd, pipe16_buf, 8192, 2000);
+    if (got < 0) fail(label, "pipeline-16");
+    else {
+      p16 = (size_t)got;
+      expect_hellos(label, "pipeline-16", pipe16_buf, p16, N16);
+    }
+  }
+  if (fd >= 0) close(fd);
+  fd = dial(port);
+  if (fd < 0 || send_all(fd, (const uint8_t *)one, n) < 0 || shutdown(fd, SHUT_WR) < 0)
+    fail(label, "solo");
+  else {
+    got = read_to_eof_ms(fd, solo_buf, 8192, 2000);
+    if (got < 0) fail(label, "solo");
+    else {
+      sn = (size_t)got;
+      expect_hellos(label, "solo", solo_buf, sn, 1);
+    }
+  }
+  if (fd >= 0) close(fd);
+  stop_server(label, pid);
+  free(blob16);
+  free(pipe_buf);
+  free(pipe16_buf);
+  free(solo_buf);
+}
+
 static void check_bin(const char *bin, const char *name) {
+  const char *diff[3];
+  const char *body[2];
+  const char *chunk[2];
+  diff[0] = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  diff[1] = "GET /nope HTTP/1.1\r\nHost: h\r\n\r\n";
+  diff[2] = "GET /other HTTP/1.1\r\nHost: h\r\n\r\n";
+  body[0] = "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nping";
+  body[1] = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  chunk[0] =
+      "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n0\r\n\r\n";
+  chunk[1] = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
   check_burst(bin, name, 1, 0);
   check_burst(bin, name, 2, 1);
   check_burst(bin, name, 16, 1);
@@ -1370,6 +1585,10 @@ static void check_bin(const char *bin, const char *name) {
   check_eagain(bin, name);
   check_peer_close(bin, name);
   check_fail_after(bin, name);
+  check_keep_batch(bin, name, "diff", diff, 3);
+  check_keep_batch(bin, name, "body", body, 2);
+  check_keep_batch(bin, name, "chunk", chunk, 2);
+  check_peer_bytes(bin, name);
 }
 
 int main(void) {
