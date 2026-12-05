@@ -40,6 +40,11 @@
   connection step still records whether bytes follow the frame, so
   a lone request is not replayed as a pipelined one.
 
+- A peer half-close that arrives with a read of complete pipelined
+  HTTP/1.1 requests no longer drops the requests behind the first.
+  The host steps those bytes first and delivers the close after
+  the responses are written.
+
 - A cleartext listener serves HTTP/2 when the first bytes of the
   connection are the 24-octet connection preface (prior knowledge).
   A strict prefix waits for more bytes, including a preface split
