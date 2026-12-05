@@ -8,7 +8,7 @@ These sections used to live in the root README.
 `c/muro_http.h` is the reusable server. `muro_http_serve` takes a
 `MuroHttpConfig` and a handler `Request -> Response`. The config is
 the bind host (NULL is `127.0.0.1`, IPv4 only), the port, the idle
-timeout, the connection cap (1 through 1024 per worker), a log-name
+timeout, the connection cap (1 through 65536 per worker, default 128), a log-name
 prefix, and a worker count (1 through 64, default 1).
 It does not carry a database path or a JWT key.
 `muro_http_config_init` sets port 8080, 5000 ms, 128 connections,
@@ -28,7 +28,7 @@ cap is 67108864 bytes.
 `--gzip-level`, `--ws-path`, `--ws-max-message`, and `--help`. A
 bind host longer than 15 characters, or one `inet_pton` rejects,
 makes `muro_http_serve` return -2. A connection cap outside
-1..1024, a worker count outside 1..64, more than one worker on
+1..65536, a worker count outside 1..64, more than one worker on
 port 0, a negative max body or drain time, an `h2_max_streams`
 outside 0..256 (0 is the default of 100), a wait name this OS
 cannot open, a `ws_path` that is set and is not a request path,
@@ -103,7 +103,40 @@ body finished, `pull` returned -1, the connection closed with the
 pull still stored, or the response did not keep the pull (`HEAD`, a
 handler that returned -1, a response that did not fit). The argument
 is `pull_user`. The callback must not call back into the host. NULL
-means there is nothing to release. A file body is read with `pread`
+means there is nothing to release.
+
+`MuroHttpResponse.delay_ms` above 0 defers the response. The step
+frames it as usual, and the host writes no byte of it until
+`delay_ms` milliseconds have passed. To the step, the held span is an
+outstanding write, the same as a socket that cannot take more, so the
+books need no new state and their guarantees hold unchanged. While
+it waits, the connection reads and steps nothing, so pipelined
+requests behind it are answered after it, in order, and each later
+delay counts from its own handler run. Bytes of an earlier batch that
+the socket had not taken yet still go out first, and `idle_ms` still
+bounds those unsent bytes. The deadline is one
+millisecond past the handler's clock sample plus `delay_ms`, because
+that sample is truncated to the millisecond, so no response leaves
+early. Each worker keeps the deadlines in one min-heap whose capacity
+is `max_conn`, and a connection holds at most one, so the timer count
+per worker is bounded by its connection cap. The earliest deadline
+feeds the wait timeout (epoll, kqueue, or poll), so a held
+connection costs no wakeups until it is due. The socket is watched
+only for the peer going away: `EPOLLRDHUP` on epoll, `EVFILT_READ`
+with `NOTE_LOWAT` past any receive buffer and `EV_CLEAR` on kqueue,
+and `POLLRDHUP` on Linux poll. Bytes from the peer do not wake the
+wait, and a FIN or reset closes the connection and drops the held
+response. poll without `POLLRDHUP` arms `POLLIN` and uses `MSG_PEEK`
+to tell a FIN from pending bytes. Pending bytes drop `POLLIN` until
+the hold is released, so the wait does not spin and those bytes are
+not consumed. A half-close FIN that arrives behind unread bytes is
+then only seen after the hold is released. A drain waits for a held response like any
+in-flight request until `drain_ms`. A connection closed while held
+sends nothing, not even an owed status, because that status would
+leave early. `delay_ms` above `MURO_HTTP_DELAY_MAX_MS` (600000) is a
+handler failure. HTTP/2 does not defer yet: a deferred response on a
+stream takes the handler-failure path (500 with `owe_status`,
+`RST_STREAM` otherwise) rather than answering early. A file body is read with `pread`
 into that pull window. `sendfile` is not wired in. A later use of it
 has to keep the same per-connection tail, the same pipelined batch,
 and the same short-write order as a pull. TLS and HTTP/2 still copy
@@ -347,7 +380,8 @@ The same pin does not prove three properties of the poll loop.
 
 - `nconn` stays at most `max_conn`. The family has no numeric cap.
   `accept_some` accepts while `nconn < max_conn`. `c/test_serve`
-  refuses a cap outside 1..1024. The same program runs
+  refuses a cap outside 1..65536, and accepts 1025 and 65536 on
+  the flag and in the environment. The same program runs
   `host_test_skipped_tick` for a skipped fd in read and in idle.
   That check is the host `body_idle` flag, not this cap.
   `c/test_e2e` fills the table.

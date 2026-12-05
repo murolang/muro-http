@@ -27,6 +27,7 @@
 #include "h2c.h"
 #include "step.h"
 #include "host_gzip.h"
+#include "host_timer.h"
 
 #include <assert.h>
 #include <arpa/inet.h>
@@ -162,6 +163,17 @@ typedef struct Slot {
   /* Idle timeout already queued Close 1001. The deadline is the
      close window and must not be pushed back by later I/O. */
   int ws_bye;
+  struct Server *owner;
+  /* A deferred response (MuroHttpResponse.delay_ms). hold_at is the
+     monotonic millisecond the held span may leave, 0 when nothing is
+     held. While it is set the host writes no byte of the held span
+     and steps nothing on this connection. Bytes a batch already
+     counted as written (the tail) predate the hold and still go out.
+     hold_close is a closing status the step returned while held. */
+  uint64_t hold_at;
+  int hold_closing;
+  uint8_t *hold_close;
+  size_t hold_close_len;
 } Slot;
 
 typedef struct Server {
@@ -197,6 +209,9 @@ typedef struct Server {
   void *ws_user;
   /* Positive. 0 is filled from the config default before serve. */
   int ws_max_message;
+  /* Deferred-response deadlines, one per slot at most, so the count
+     per worker is bounded by max_conn. */
+  HostTimers *holds;
 } Server;
 
 /* The body reader re-enters this loop. NULL outside muro_http_serve. */
@@ -398,6 +413,14 @@ static void sync_watch(Server *sv, Slot *s) {
      would report ready at once and the retry would spin. */
   int rd = s->want_read || s->wr_blocked;
   int wr = (s->want_write && !s->wr_blocked) || (s->rd_blocked && s->want_read);
+  /* A held slot reads nothing and writes only an older tail. It
+     watches for the peer going away (read interest 2, see
+     c/host_poll.h), so a close cancels the hold. */
+  if (s->hold_at) {
+    int tail = s->tail_len > s->tail_off;
+    rd = (tail && s->wr_blocked) ? 1 : 2;
+    wr = tail && !s->wr_blocked;
+  }
   if (host_poll_watch(sv->pq, s->fd, rd, wr) < 0) {
     err = errno;
     fprintf(stderr, "%s: watch %d failed: %s\n", sv->name, s->fd, strerror(err));
@@ -410,8 +433,13 @@ static void close_slot(Server *sv, Slot *s) {
   /* The forced failure has done its job once this slot closes.
      A later connection must still be able to write. */
   if (sv->write_fail_after > 0 && sv->writes_ok >= sv->write_fail_after) sv->write_fail_after = 0;
+  /* A held response must not leave before its time, so a held slot
+     closes without a status. Its deadline is dropped. */
+  if (s->hold_at) host_timers_drop(sv->holds, (int)(s - sv->slots));
   /* An HTTP/2 or WebSocket socket must not receive an HTTP/1.1 status line. */
-  if (s->app != 2 && s->app != APP_WS) status_before_close(sv, s);
+  if (s->app != 2 && s->app != APP_WS && !s->hold_at) status_before_close(sv, s);
+  free(s->hold_close);
+  s->hold_close = NULL;
   host_poll_watch(sv->pq, s->fd, 0, 0);
   /* Drop the body reader's copy first, then free the transport. */
   host_in_set_transport(&s->hin, NULL, NULL);
@@ -639,6 +667,25 @@ static void clear_pend(Slot *s) {
   s->pend_cont = 0;
 }
 
+/* The step closed the connection while a response is held. Keep the
+   closing status, if any, until the hold ends. Nothing is written
+   now. */
+static void hold_close_take(Server *sv, Slot *s, const StepOut *o) {
+  s->hold_closing = 1;
+  s->want_read = 0;
+  s->want_write = 0;
+  clear_pend(s);
+  if (o->status_now && o->status && o->status_len && !s->hold_close) {
+    s->hold_close = malloc(o->status_len);
+    if (!s->hold_close) {
+      close_slot(sv, s);
+      return;
+    }
+    memcpy(s->hold_close, o->status, o->status_len);
+    s->hold_close_len = o->status_len;
+  }
+}
+
 static int step_wrote(Server *sv, Slot *s, StepIn *in, size_t n, StepOut *out) {
   int rc;
   in->kind = MURO_STEP_WROTE;
@@ -659,6 +706,10 @@ static int after_write_step(Server *sv, Slot *s, int rc, const StepOut *o) {
     return BATCH_RETURN;
   }
   if (o->close_conn) {
+    if (s->hold_at) {
+      hold_close_take(sv, s, o);
+      return BATCH_RETURN;
+    }
     if (o->status_now && o->status && o->status_len) write_status(sv, s, o->status, o->status_len);
     close_slot(sv, s);
     return BATCH_RETURN;
@@ -685,7 +736,8 @@ static int park_tail(Server *sv, Slot *s, const uint8_t *p, size_t n, const Step
   size_t sn = 0;
   const uint8_t *st = NULL;
   uint8_t *buf;
-  if (d->close_conn && d->status_now && d->status && d->status_len) {
+  /* A held close keeps its status for the end of the hold. */
+  if (d->close_conn && d->status_now && d->status && d->status_len && !s->hold_at) {
     st = d->status;
     sn = d->status_len;
   }
@@ -708,12 +760,16 @@ static int park_tail(Server *sv, Slot *s, const uint8_t *p, size_t n, const Step
   s->tail = buf;
   s->tail_len = n + sn;
   s->tail_off = 0;
-  s->tail_close = d->close_conn;
+  s->tail_close = d->close_conn && !s->hold_at;
   s->tail_rd = d->read_more;
   s->tail_wr = d->write_more;
   s->tail_deadline = d->wake_at;
   if (!d->close_conn && d->bytes && d->len) park_out_span(s, d);
   else clear_pend(s);
+  if (d->close_conn && s->hold_at) {
+    hold_close_take(sv, s, d);
+    if (!s->used) return BATCH_RETURN;
+  }
   s->want_read = 0;
   s->want_write = 1;
   s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
@@ -802,7 +858,7 @@ static int batch_once(Server *sv, Slot *s, StepIn *in, StepOut *out, int *progre
     /* A span bigger than the cap is not copied. Check it before the
        add so a huge len cannot wrap the remaining-room test. */
     room = !out->interim && !out->cont && out->len <= (size_t)BATCH_CAP &&
-           batch_len + out->len <= (size_t)BATCH_CAP && nspans < BATCH_SPANS;
+           batch_len + out->len <= (size_t)BATCH_CAP && nspans < BATCH_SPANS && !s->hold_at;
     if (!room) {
       if (nspans == 0) return BATCH_EMIT;
       held_out = *out;
@@ -832,6 +888,13 @@ static int batch_once(Server *sv, Slot *s, StepIn *in, StepOut *out, int *progre
     if (out->close_conn || !out->bytes || !out->len) {
       final_out = *out;
       have_final = 1;
+      break;
+    }
+    /* That step ran a handler that deferred its response. The span
+       is not copied: drive parks it until the hold ends. */
+    if (s->hold_at) {
+      held_out = *out;
+      held = 1;
       break;
     }
   }
@@ -885,6 +948,10 @@ static int batch_once(Server *sv, Slot *s, StepIn *in, StepOut *out, int *progre
     return BATCH_EMIT;
   }
   if (have_final) {
+    if (final_out.close_conn && s->hold_at) {
+      hold_close_take(sv, s, &final_out);
+      return BATCH_RETURN;
+    }
     if (final_out.close_conn) {
       if (final_out.status_now && final_out.status && final_out.status_len)
         write_status(sv, s, final_out.status, final_out.status_len);
@@ -908,7 +975,8 @@ static int write_batched(Server *sv, Slot *s, StepIn *in, StepOut *out) {
     int br = batch_once(sv, s, in, out, &progressed);
     guard += 1;
     if (br != BATCH_EMIT) return br;
-    if (!progressed || !span_batchable(out)) return BATCH_EMIT;
+    /* A held span goes back to drive, which parks it. */
+    if (!progressed || !span_batchable(out) || s->hold_at) return BATCH_EMIT;
   }
   if (s->used) {
     fprintf(stderr, "%s: pump fuel exhausted\n", sv->name);
@@ -941,16 +1009,31 @@ static void drive(Server *sv, Slot *s, StepIn *in) {
       return;
     }
     if (out.close_conn) {
+      if (s->hold_at) {
+        hold_close_take(sv, s, &out);
+        return;
+      }
       if (out.status_now && out.status && out.status_len)
         write_status(sv, s, out.status, out.status_len);
       close_slot(sv, s);
       return;
     }
     if (out.bytes && out.len) {
+      /* A deferred response: park the span unwritten. The step sees
+         an outstanding write, the same as a full socket. */
+      if (s->hold_at) {
+        park_out_span(s, &out);
+        return;
+      }
       if (span_batchable(&out)) {
         int br = write_batched(sv, s, in, &out);
         if (br == BATCH_CONT) continue;
         if (br != BATCH_EMIT) return;
+        if (!s->used) return;
+        if (s->hold_at) {
+          park_out_span(s, &out);
+          return;
+        }
       }
       er = emit_span(sv, s, out.bytes, out.len, out.interim, &wrote);
       if (er == 0) {
@@ -1026,6 +1109,55 @@ static void h2_flush(Server *sv, Slot *s) {
   }
 }
 
+/* The HTTP/1.1 handler the step calls. It runs the application
+   handler with the application's user pointer. A response with
+   delay_ms above 0 is rendered by the step as usual, and the host
+   holds its bytes until delay_ms has passed: hold_at is one
+   millisecond past now + delay_ms, because now is truncated to the
+   millisecond. The step sees an outstanding write, the same as a
+   socket that cannot take more, so no book state changes. Above
+   MURO_HTTP_DELAY_MAX_MS the handler counts as failed. */
+static int h1_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  Slot *s = user;
+  Server *sv = s->owner;
+  uint64_t at;
+  int rc = sv->handler(req, resp, sv->user);
+  if (rc < 0 || resp->delay_ms == 0) return rc;
+  if (resp->delay_ms > MURO_HTTP_DELAY_MAX_MS) {
+    fprintf(stderr, "%s: delay_ms %u is above %u\n", sv->name, (unsigned)resp->delay_ms,
+            (unsigned)MURO_HTTP_DELAY_MAX_MS);
+    return -1;
+  }
+  {
+    uint64_t now = host_poll_now_ms();
+    uint64_t d = (uint64_t)resp->delay_ms;
+    /* now + delay_ms + 1, saturating: the clock is truncated to the
+       millisecond, and a wrap would fire at once. */
+    if (now > UINT64_MAX - 1 - d) at = UINT64_MAX;
+    else at = now + d + 1;
+  }
+  if (host_timers_push(sv->holds, (int)(s - sv->slots), at) < 0) {
+    fprintf(stderr, "%s: hold failed\n", sv->name);
+    return -1;
+  }
+  s->hold_at = at;
+  s->hold_closing = 0;
+  return rc;
+}
+
+/* HTTP/2 streams do not defer yet. A deferred response is refused
+   rather than sent early: the stream gets the handler-failure path
+   (500 when owe_status is set, RST_STREAM otherwise). */
+static int h2_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  Server *sv = user;
+  int rc = sv->handler(req, resp, sv->user);
+  if (rc >= 0 && resp->delay_ms > 0) {
+    fprintf(stderr, "%s: HTTP/2 does not defer a response; refusing the stream\n", sv->name);
+    return -1;
+  }
+  return rc;
+}
+
 /* 1 HTTP/1.1, 2 HTTP/2, 0 handshake still waiting, -1 failed. */
 static int ensure_app(Server *sv, Slot *s) {
   int rc;
@@ -1042,7 +1174,7 @@ static int ensure_app(Server *sv, Slot *s) {
   }
   if (rc < 0) return -1;
   if (sv->xt->alpn_h2 && sv->xt->alpn_h2(s->xc)) {
-    s->h2 = host_h2_new(sv->handler, sv->user, sv->max_body, sv->h2_streams);
+    s->h2 = host_h2_new(h2_handler, sv, sv->max_body, sv->h2_streams);
     if (!s->h2) return -1;
     s->app = 2;
     s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
@@ -1107,7 +1239,7 @@ static int ws_enabled(const Server *sv) { return sv->ws_path && sv->ws_path[0] &
 /* A request boundary: nothing already accepted is waiting to be written. */
 static int ws_http_quiet(const Slot *s) {
   int phase;
-  if (s->app != 1 || tail_owed(s) || s->pend || s->pend_len || s->want_write) return 0;
+  if (s->app != 1 || s->hold_at || tail_owed(s) || s->pend || s->pend_len || s->want_write) return 0;
   phase = muro_http_step_phase(&s->step);
   return phase == MURO_STEP_PH_READ || phase == MURO_STEP_PH_IDLE;
 }
@@ -1350,6 +1482,10 @@ static void resume_write(Server *sv, Slot *s) {
       return;
     }
   }
+  if (s->used && s->hold_at) {
+    sync_watch(sv, s);
+    return;
+  }
   if (!s->used || !s->pend || s->pend_len == 0) {
     if (s->used) {
       ws_consider(sv, s);
@@ -1392,7 +1528,7 @@ static void resume_write(Server *sv, Slot *s) {
    The step does not see those bytes. */
 static void promote_h2c(Server *sv, Slot *s, const uint8_t *buf, size_t len, int got, int hit_eof,
                         int hangup) {
-  s->h2 = host_h2_new(sv->handler, sv->user, sv->max_body, sv->h2_streams);
+  s->h2 = host_h2_new(h2_handler, sv, sv->max_body, sv->h2_streams);
   if (!s->h2) {
     close_slot(sv, s);
     return;
@@ -1527,6 +1663,20 @@ static int fd_skipped(int fd);
    transport then reads what it needs. A read parked on a writable
    socket (rd_blocked) runs again when the socket is writable. */
 static void slot_event(Server *sv, Slot *s, const HostEv *ev) {
+  /* A held slot watches for the peer going away and for room for an
+     older tail. A FIN or a reset cancels the hold: the response is
+     dropped with the connection, and nothing leaves early. */
+  if (s->used && s->hold_at) {
+    if (ev->hangup || ev->error) {
+      close_slot(sv, s);
+      return;
+    }
+    if (tail_owed(s) && (ev->writable || (s->wr_blocked && ev->readable))) {
+      s->wr_blocked = 0;
+      resume_write(sv, s);
+    }
+    return;
+  }
   if (s->used && s->wr_blocked) {
     if (ev->readable) {
       s->wr_blocked = 0;
@@ -1543,10 +1693,62 @@ static void slot_event(Server *sv, Slot *s, const HostEv *ev) {
 }
 
 
+/* The hold has run out. Older tail bytes go first, then the held
+   span, or the closing status the step returned while held. */
+static void release_hold(Server *sv, Slot *s) {
+  s->hold_at = 0;
+  if (s->hold_closing) {
+    s->hold_closing = 0;
+    if (tail_owed(s)) {
+      if (s->hold_close_len) {
+        uint8_t *nb = realloc(s->tail, s->tail_len + s->hold_close_len);
+        if (!nb) {
+          close_slot(sv, s);
+          return;
+        }
+        memcpy(nb + s->tail_len, s->hold_close, s->hold_close_len);
+        s->tail = nb;
+        s->tail_len += s->hold_close_len;
+      }
+      free(s->hold_close);
+      s->hold_close = NULL;
+      s->hold_close_len = 0;
+      s->tail_close = 1;
+      resume_write(sv, s);
+      if (s->used) sync_watch(sv, s);
+      return;
+    }
+    if (s->hold_close_len) write_status(sv, s, s->hold_close, s->hold_close_len);
+    close_slot(sv, s);
+    return;
+  }
+  s->want_write = 1;
+  resume_write(sv, s);
+  if (s->used) sync_watch(sv, s);
+}
+
+/* Every hold whose time has come. A handler that runs from here and
+   defers again sets a deadline after now, so this ends. */
+static void release_due(Server *sv, uint64_t now) {
+  int id;
+  while ((id = host_timers_pop_due(sv->holds, now)) >= 0) {
+    Slot *s = &sv->slots[id];
+    if (!s->used || !s->hold_at) continue;
+    release_hold(sv, s);
+  }
+}
+
 static void on_tick(Server *sv, Slot *s, uint64_t now) {
   int phase;
   StepIn in;
   if (!s->used || s->deadline == 0 || s->deadline > now) return;
+  /* The hold deadline is the timer heap. The step's own deadline
+     waits until the held span is out. Unsent bytes from before the
+     hold are still bounded by idle_ms. */
+  if (s->hold_at) {
+    if (tail_owed(s)) close_slot(sv, s);
+    return;
+  }
   /* The peer has not taken the rest of a batch in a whole idle
      window. The step is past those bytes and cannot be stepped. */
   if (tail_owed(s)) {
@@ -1716,8 +1918,9 @@ static int adopt_fd(Server *sv, int fd) {
     fprintf(stderr, "%s: connection setup failed\n", sv->name);
     return -1;
   }
+  s->owner = sv;
   muro_http_step_bind(&s->step, inb, sv->in_cap, outb, (size_t)OUT_CAP, &s->hin, &s->want_read,
-                      &s->want_write, sv->handler, sv->user, sv->max_body, sv->idle_ms);
+                      &s->want_write, h1_handler, s, sv->max_body, sv->idle_ms);
   host_in_init(&s->hin, fd, sv->max_body);
   host_in_set_transport(&s->hin, sv->xt, s->xc);
   /* TLS waits for ALPN. A connection with no handshake looks at the
@@ -1881,8 +2084,16 @@ static void arm_soonest(Server *sv) {
   for (i = 0; i < sv->max_conn; i++) {
     Slot *s = &sv->slots[i];
     if (!s->used || s->deadline == 0) continue;
+    if (s->hold_at && !tail_owed(s)) continue;
     if (!any || s->deadline < soon) {
       soon = s->deadline;
+      any = 1;
+    }
+  }
+  if (host_timers_count(sv->holds) > 0) {
+    uint64_t h = host_timers_min(sv->holds);
+    if (!any || h < soon) {
+      soon = h;
       any = 1;
     }
   }
@@ -2018,7 +2229,7 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "  --bind HOST            IPv4 address. default 127.0.0.1\n"
           "  --port N               listen port (0 picks one). default 8080\n"
           "  --idle-ms N            idle tick. default 5000\n"
-          "  --max-connections N    accept cap. default 128, max 1024\n"
+          "  --max-connections N    accept cap. default 128, max 65536\n"
           "  --max-body N           body cap in bytes. default 8388608\n"
           "  --drain-ms N           SIGINT/SIGTERM drain. default 1000\n"
           "  --workers N            processes. default 1, max 64\n"
@@ -2099,7 +2310,7 @@ int muro_http_config_env(MuroHttpConfig *cfg) {
   if (!cfg) return -1;
   if (take_env_i(cfg, "MURO_HTTP_PORT", 0, 65535, &cfg->port) < 0) return -1;
   if (take_env_i(cfg, "MURO_HTTP_IDLE_MS", 1, 86400000, &cfg->idle_ms) < 0) return -1;
-  if (take_env_i(cfg, "MURO_HTTP_MAX_CONNECTIONS", 1, 1024, &cfg->max_conn) < 0) return -1;
+  if (take_env_i(cfg, "MURO_HTTP_MAX_CONNECTIONS", 1, MURO_HTTP_MAX_CONN, &cfg->max_conn) < 0) return -1;
   if (take_env_i(cfg, "MURO_HTTP_MAX_BODY", 0, 2147483647L, &cfg->max_body) < 0) return -1;
   if (take_env_i(cfg, "MURO_HTTP_DRAIN_MS", 0, 86400000L, &cfg->drain_ms) < 0) return -1;
   if (take_env_i(cfg, "MURO_HTTP_WORKERS", 1, 64, &cfg->workers) < 0) return -1;
@@ -2231,7 +2442,7 @@ int muro_http_config_arg(MuroHttpConfig *cfg, int *index, int argc, char **argv)
   } else if (strcmp(a, "--max-connections") == 0) {
     slot = &cfg->max_conn;
     lo = 1;
-    hi = 1024;
+    hi = MURO_HTTP_MAX_CONN;
   } else if (strcmp(a, "--max-body") == 0) {
     slot = &cfg->max_body;
     lo = 0;
@@ -2371,7 +2582,7 @@ static void read_pending(Server *sv) {
     int i;
     for (i = 0; i < sv->max_conn && !sv->fatal; i++) {
       Slot *s = &sv->slots[i];
-      if (!s->used || !s->xc || !s->want_read || fd_skipped(s->fd)) continue;
+      if (!s->used || !s->xc || !s->want_read || s->hold_at || fd_skipped(s->fd)) continue;
       /* A WANT_WRITE read must wait for the socket. Skipping it
          here is defense if pending is wrong and would otherwise
          spin. */
@@ -2511,6 +2722,7 @@ int host_io_once(int watch_fd) {
       uint64_t now = host_poll_now_ms();
       int k;
       sv->armed_deadline = 0;
+      release_due(sv, now);
       for (k = 0; k < sv->max_conn; k++) on_tick(sv, &sv->slots[k], now);
       continue;
     }
@@ -2556,10 +2768,10 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   const char *name;
   int port = 0;
   int rc = 0;
-  /* The flag parser already caps 1..1024. A caller that fills the
+  /* The flag parser already caps 1..MURO_HTTP_MAX_CONN. A caller that fills the
      struct directly gets the same refusal, before any allocation. */
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
-      cfg->max_conn < 1 || cfg->max_conn > 1024 || cfg->max_body < 0 || cfg->drain_ms < 0 ||
+      cfg->max_conn < 1 || cfg->max_conn > MURO_HTTP_MAX_CONN || cfg->max_body < 0 || cfg->drain_ms < 0 ||
       cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS ||
       cfg->ws_max_message < 0)
     return -1;
@@ -2611,12 +2823,13 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
     }
   }
   sv.slots = calloc((size_t)cfg->max_conn, sizeof(Slot));
+  sv.holds = host_timers_open(cfg->max_conn);
   sv.pq = host_poll_open();
   if (sv.slots) {
     int i;
     for (i = 0; i < sv.max_conn; i++) sv.slots[i].fd = -1;
   }
-  if (!sv.slots || !sv.pq) {
+  if (!sv.slots || !sv.pq || !sv.holds) {
     fprintf(stderr, "%s: setup failed\n", sv.name);
     rc = -1;
     goto out;
@@ -2711,6 +2924,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
         uint64_t now = host_poll_now_ms();
         int k;
         sv.armed_deadline = 0;
+        release_due(&sv, now);
         for (k = 0; k < sv.max_conn; k++) on_tick(&sv, &sv.slots[k], now);
         continue;
       }
@@ -2768,6 +2982,7 @@ out:
     }
   }
   host_poll_close(sv.pq);
+  host_timers_close(sv.holds);
   free(sv.slots);
   return rc;
 }
@@ -3308,7 +3523,7 @@ int muro_http_serve(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *us
   const char *bind;
   struct in_addr probe;
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
-      cfg->max_conn < 1 || cfg->max_conn > 1024 || cfg->max_body < 0 || cfg->drain_ms < 0 ||
+      cfg->max_conn < 1 || cfg->max_conn > MURO_HTTP_MAX_CONN || cfg->max_body < 0 || cfg->drain_ms < 0 ||
       cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS ||
       cfg->ws_max_message < 0)
     return -1;
