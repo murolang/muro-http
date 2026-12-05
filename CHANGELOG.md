@@ -14,6 +14,35 @@
   `content_length` on its own pull state. The host does not call
   `pull` for `HEAD`. A pull allocation failure is 500.
 
+- Deferred responses. `MuroHttpResponse.delay_ms` (appended at the end
+  of the struct) above 0 makes the host frame the response as usual
+  and hold every byte of it until that many milliseconds have passed.
+  The step sees an outstanding write, so the books are unchanged. The
+  connection is parked with no busy wait: the earliest deadline of a
+  per-worker min-heap (`c/host_timer.c`) is the wait timeout, and the
+  heap holds at most one deadline per connection, so at most
+  `max_conn` per worker. Pipelined responses behind a held one keep
+  their order. A peer FIN or reset while held closes the connection
+  and drops the response. epoll arms `EPOLLRDHUP` alone, kqueue arms
+  `EVFILT_READ` with `NOTE_LOWAT` past any receive buffer and
+  `EV_CLEAR`, and Linux poll arms `POLLRDHUP` alone, so peer bytes
+  do not wake the wait. poll without `POLLRDHUP` arms `POLLIN` and
+  uses `MSG_PEEK`: a FIN on an empty receive buffer cancels the hold,
+  and pending bytes drop `POLLIN` until the hold is released. A
+  half-close FIN behind unread bytes is then visible only after
+  that. A held response never leaves early,
+  including on close or drain. `delay_ms` above
+  `MURO_HTTP_DELAY_MAX_MS` (600000) is a handler failure. HTTP/2
+  streams refuse a deferred response instead of answering early.
+  `examples/json` serves `GET /delay/{ms}` for the HttpArena async
+  profile. `c/test_timer`, `c/test_delay_host` (book and reference
+  steps, poll and native wait), and `c/test_delay.py` run in
+  `make c-check`. The per-worker `--max-connections` and
+  `MURO_HTTP_MAX_CONNECTIONS` cap is 65536 (was 1024; the default
+  stays 128), so one worker can hold the profile's 32,000
+  connections. The wait backend's watch table grows to that plus a
+  few reserved fds.
+
 - A cleartext listener serves HTTP/2 when the first bytes of the
   connection are the 24-octet connection preface (prior knowledge).
   A strict prefix waits for more bytes, including a preface split

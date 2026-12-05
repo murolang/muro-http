@@ -113,6 +113,11 @@ method on `/json` is 405 `method\n`. Any other path is 404
 in 64 bits is 400. `GET /baseline2?a=&b=` returns the decimal
 sum of `a` and `b` as `text/plain` with no trailing newline. The
 query rules are in [docs/examples.md](docs/examples.md).
+`GET /delay/{ms}` answers `ms` milliseconds later with `ms` as
+`text/plain`, for the HttpArena async profile. The handler sets
+`MuroHttpResponse.delay_ms` and the host holds the response on a
+per-worker timer heap without a busy wait
+([docs/host.md](docs/host.md)).
 
 `make c/muro-json-tls` links OpenSSL and calls
 `muro_http_tls_attach_http11`, so ALPN offers only `http/1.1`.

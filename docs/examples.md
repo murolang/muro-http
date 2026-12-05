@@ -168,6 +168,20 @@ integer rules as `m`. The query must contain exactly one `a` and one
 empty pair, or a sum that does not fit in 64 bits is 400 `bad\n`.
 Any other method is 405 `method\n`.
 
+`GET /delay/{ms}` is the HttpArena async profile. It answers `ms`
+milliseconds later with `ms` in decimal as `text/plain` and no
+trailing newline. `/delay/0` answers at once with `0`. `ms` is
+decimal digits, 0 through 600000; anything else, including a sign or
+extra bytes, is 400 `bad\n`. Any other method is 405 `method\n`. The
+handler sets `MuroHttpResponse.delay_ms`, and the host parks the
+connection on its timer heap (see [host.md](host.md)), so one worker
+carries up to `--max-connections` waiting requests at once with no
+busy wait. The profile holds 32,000 connections. `--max-connections`
+and `MURO_HTTP_MAX_CONNECTIONS` go up to 65536 per worker (default
+128), so one worker can hold that run: `--max-connections 32768`.
+`c/test_delay.py` follows the HttpArena async validator and
+adds ordering, cancellation, drain, and many-timer checks.
+
 `c/muro-json-tls` is the same handler. It calls
 `muro_http_tls_attach_http11`, so ALPN offers only `http/1.1`.
 A client that offers only `h2` gets `no_application_protocol`.
