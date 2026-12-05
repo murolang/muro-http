@@ -14,14 +14,17 @@
    not overwrite an fd event. */
 
 #include "host_poll.h"
+#include "muro_http.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -41,6 +44,8 @@ struct Watch {
 struct HostPoll {
   const char *backend;
   struct pollfd *pf;
+  int *rd; /* poll: 0, 1, or 2, parallel to pf */
+  unsigned char *co_pend; /* poll: close-only saw pending bytes */
   struct Watch *w;
   int n;
   int cap;
@@ -97,14 +102,24 @@ static int find_fd(const HostPoll *p, int fd) {
 
 static void drop_at(HostPoll *p, int i) {
   p->n -= 1;
-  if (i < p->n) p->pf[i] = p->pf[p->n];
+  if (i < p->n) {
+    p->pf[i] = p->pf[p->n];
+    p->rd[i] = p->rd[p->n];
+    p->co_pend[i] = p->co_pend[p->n];
+  }
   if (p->n <= 0) p->next_scan = 0;
   else if (p->next_scan >= p->n) p->next_scan = 0;
 }
 
 static short interest(int read, int write) {
   short ev = 0;
-  if (read) {
+  if (read == 2) {
+#ifdef POLLRDHUP
+    ev = (short)(ev | POLLRDHUP);
+#else
+    ev = (short)(ev | POLLIN);
+#endif
+  } else if (read) {
     ev = (short)(ev | POLLIN);
 #ifdef POLLRDHUP
     ev = (short)(ev | POLLRDHUP);
@@ -117,10 +132,27 @@ static short interest(int read, int write) {
 static int grow_pf(HostPoll *p) {
   int cap = p->cap < 8 ? 8 : p->cap * 2;
   struct pollfd *np;
-  if (cap > 2048) return -1;
+  int *nrd;
+  unsigned char *npend;
+  /* Room for every connection plus the listen socket and the wake pipe. */
+  if (cap > MURO_HTTP_MAX_CONN + 8) cap = MURO_HTTP_MAX_CONN + 8;
+  if (p->cap >= MURO_HTTP_MAX_CONN + 8) return -1;
   np = realloc(p->pf, (size_t)cap * sizeof *np);
   if (!np) return -1;
+  nrd = realloc(p->rd, (size_t)cap * sizeof *nrd);
+  if (!nrd) {
+    p->pf = np;
+    return -1;
+  }
+  npend = realloc(p->co_pend, (size_t)cap * sizeof *npend);
+  if (!npend) {
+    p->pf = np;
+    p->rd = nrd;
+    return -1;
+  }
   p->pf = np;
+  p->rd = nrd;
+  p->co_pend = npend;
   p->cap = cap;
   return 0;
 }
@@ -141,7 +173,8 @@ static void drop_w(HostPoll *p, int i) {
 static int grow_w(HostPoll *p) {
   int cap = p->wcap < 8 ? 8 : p->wcap * 2;
   struct Watch *nw;
-  if (cap > 2048) return -1;
+  if (cap > MURO_HTTP_MAX_CONN + 8) cap = MURO_HTTP_MAX_CONN + 8;
+  if (p->wcap >= MURO_HTTP_MAX_CONN + 8) return -1;
   nw = realloc(p->w, (size_t)cap * sizeof *nw);
   if (!nw) return -1;
   p->w = nw;
@@ -179,6 +212,40 @@ static void fill_poll(HostEv *e, const struct pollfd *pf) {
   if (e->hangup && !(pf->events & POLLIN) && !e->writable) e->error = 1;
 }
 
+#ifndef POLLRDHUP
+/* Close-only poll without POLLRDHUP. POLLIN is armed so a FIN is
+   visible. MSG_PEEK tells a FIN (0) from pending bytes. Pending
+   bytes drop POLLIN and set *pend so a later watch with read 2
+   does not re-arm it and the wait does not spin. Those bytes are
+   not consumed. 1 means report *e, 0 means skip this fd. */
+static int close_only_fill(struct pollfd *pf, unsigned char *pend, HostEv *e) {
+  uint8_t b;
+  ssize_t n;
+  fill_poll(e, pf);
+  if (!(pf->events & POLLIN) || !(pf->revents & POLLIN)) return 1;
+  n = recv(pf->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+  if (n == 0) {
+    e->readable = 0;
+    e->hangup = 1;
+    return 1;
+  }
+  if (n < 0) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+      e->readable = 0;
+      return e->writable || e->hangup || e->error;
+    }
+    e->readable = 0;
+    e->hangup = 1;
+    e->error = 1;
+    return 1;
+  }
+  pf->events = (short)(pf->events & ~POLLIN);
+  *pend = 1;
+  e->readable = 0;
+  return e->writable || e->hangup || e->error;
+}
+#endif
+
 static int timer_due(const HostPoll *p) {
   return p->timer_on && host_poll_now_ms() >= p->timer_at;
 }
@@ -210,11 +277,18 @@ static int poll_watch(HostPoll *p, int fd, int read, int write) {
   }
   ev = interest(read, write);
   if (i >= 0) {
+    if (read != 2) p->co_pend[i] = 0;
+#ifndef POLLRDHUP
+    if (read == 2 && p->co_pend[i]) ev = (short)(ev & ~POLLIN);
+#endif
+    p->rd[i] = read;
     p->pf[i].events = ev;
     p->pf[i].revents = 0;
     return 0;
   }
   if (p->n == p->cap && grow_pf(p) < 0) return -1;
+  p->rd[p->n] = read;
+  p->co_pend[p->n] = 0;
   p->pf[p->n].fd = fd;
   p->pf[p->n].events = ev;
   p->pf[p->n].revents = 0;
@@ -255,7 +329,12 @@ static int poll_wait(HostPoll *p, HostEv *out, int max) {
       i = start + seen;
       if (i >= p->n) i -= p->n;
       if (p->pf[i].revents == 0) continue;
-      fill_poll(&out[count], &p->pf[i]);
+#ifndef POLLRDHUP
+      if (p->rd[i] == 2) {
+        if (!close_only_fill(&p->pf[i], &p->co_pend[i], &out[count])) continue;
+      } else
+#endif
+        fill_poll(&out[count], &p->pf[i]);
       count += 1;
     }
     p->next_scan = start + seen;
@@ -298,6 +377,10 @@ static int kq_env_take(const char *name, int *left) {
    first filter applied without a rollback. Darwin reports a
    changelist error as EV_ERROR when the event list has room, and
    as -1 otherwise. */
+/* add 2 on EVFILT_READ is the close-only read: NOTE_LOWAT past any
+   receive buffer, so bytes alone do not fire it and EOF does, and
+   EV_CLEAR, so a buffer filled to its high-water mark fires once
+   instead of on every wait. */
 static int kq_one(HostPoll *p, int fd, int16_t filt, int add) {
   for (;;) {
     struct kevent in;
@@ -332,7 +415,10 @@ static int kq_one(HostPoll *p, int fd, int16_t filt, int add) {
       return -1;
     }
     memset(&out, 0, sizeof out);
-    EV_SET(&in, (uintptr_t)fd, filt, add ? EV_ADD : EV_DELETE, 0, 0, NULL);
+    if (add == 2 && filt == EVFILT_READ)
+      EV_SET(&in, (uintptr_t)fd, filt, EV_ADD | EV_CLEAR, NOTE_LOWAT, INT_MAX, NULL);
+    else
+      EV_SET(&in, (uintptr_t)fd, filt, add ? EV_ADD : EV_DELETE, 0, 0, NULL);
     /* A null timeout waits for a readiness event. This call only
        applies one change, so the wait is zero. */
     {
@@ -358,6 +444,9 @@ static int kq_one(HostPoll *p, int fd, int16_t filt, int add) {
 
 static int kq_apply(HostPoll *p, int fd, int16_t filt, int had, int want) {
   if (had == want) return 0;
+  /* Between a plain read and a close-only read the knote flags
+     change. Delete it, then add it in the new mode. */
+  if (had && want && kq_one(p, fd, filt, 0) < 0) return -1;
   return kq_one(p, fd, filt, want);
 }
 
@@ -483,7 +572,8 @@ static int kq_wait(HostPoll *p, HostEv *out, int max) {
 #if defined(__linux__)
 static uint32_t ep_bits(int read, int write) {
   uint32_t ev = 0;
-  if (read) ev |= EPOLLIN | EPOLLRDHUP;
+  if (read == 2) ev |= EPOLLRDHUP;
+  else if (read) ev |= EPOLLIN | EPOLLRDHUP;
   if (write) ev |= EPOLLOUT;
   return ev;
 }
@@ -606,7 +696,12 @@ static HostPoll *new_poll(void) {
   p->kq = -1;
   p->cap = 8;
   p->pf = calloc((size_t)p->cap, sizeof *p->pf);
-  if (!p->pf) {
+  p->rd = calloc((size_t)p->cap, sizeof *p->rd);
+  p->co_pend = calloc((size_t)p->cap, sizeof *p->co_pend);
+  if (!p->pf || !p->rd || !p->co_pend) {
+    free(p->pf);
+    free(p->rd);
+    free(p->co_pend);
     free(p);
     return NULL;
   }
@@ -683,6 +778,8 @@ void host_poll_close(HostPoll *p) {
   if (!p) return;
   if (p->kq >= 0) close(p->kq);
   free(p->pf);
+  free(p->rd);
+  free(p->co_pend);
   free(p->w);
   free(p);
 }
