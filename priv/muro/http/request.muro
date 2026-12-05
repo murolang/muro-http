@@ -2521,6 +2521,71 @@ def streamTakeSt : run Π (+ st : HSt) → Π (+ s : Slice) → U64 :=
 def streamTake : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) → streamTakeSt (scan s) s
 
+-- The request frame is the bytes this read depends on.
+-- frameEnd is framedEnd when the status is not need-more and that
+-- end sits strictly inside the buffer. The host may then reuse a
+-- read of those bytes for any longer buffer that starts with them.
+-- Every other slice is its own frame: the whole length. framedEnd
+-- equal to the length is not a frame. A request that fills the
+-- buffer, a streaming body, and an unfinished chunk all report
+-- that, and a longer buffer is a different read. A short
+-- Content-Length body reports framedEnd at the header while the
+-- status is still need-more, so that end is not a frame either.
+def statusNeed : run Π (st : Status) → Bool :=
+  λ (st : Status) →
+    match st motive (λ _ → Bool)
+      | status-ok => false
+      | status-malformed => false
+      | status-need-more => true
+      | status-unimplemented => false
+
+def frameCut : run Π (+ end : U64) → Π (+ s : Slice) → U64 :=
+  λ (+ end : U64) → λ (+ s : Slice) →
+    match (u64lt end (sliceLen s)) motive (λ _ → U64)
+      | true => end
+      | false => sliceLen s
+
+def frameEndSt : run Π (+ st : HSt) → Π (+ s : Slice) → U64 :=
+  λ (+ st : HSt) → λ (+ s : Slice) →
+    match (statusNeed (statusOfSt st s)) motive (λ _ → U64)
+      | true => sliceLen s
+      | false => frameCut (framedEndSt st s) s
+
+def frameEnd : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) → frameEndSt (scan s) s
+
+def frameStable : run Π (+ s : Slice) → Bool :=
+  λ (+ s : Slice) → u64lt (frameEnd s) (sliceLen s)
+
+def readSlice : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) → slice s (toU64 0) (frameEnd s)
+
+-- Stored framing words. All four zero is a fresh read: the frame
+-- is frameEnd. A known end that reproduces the fresh scan's header
+-- end and framed end is the same frame. A resume cursor (hend 0
+-- with a nonzero transfer word), a mismatched length, or any other
+-- disagreement is the whole slice.
+def frameZeros : run Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Bool :=
+  λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+    and (u64eq hend (toU64 0))
+      (and (u64eq te (toU64 0))
+        (and (u64eq sawCL (toU64 0)) (u64eq cl (toU64 0))))
+
+def factsMatch : run Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ s : Slice) → Bool :=
+  λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ s : Slice) →
+    and (endKnown hend s)
+      (and (u64eq hend (headerEnd s))
+        (u64eq (framedEndAt hend te sawCL cl s) (framedEnd s)))
+
+def frameEndAt : run Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ s : Slice) → U64 :=
+  λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ s : Slice) →
+    match (frameZeros hend te sawCL cl) motive (λ _ → U64)
+      | true => frameEnd s
+      | false =>
+          (match (factsMatch hend te sawCL cl s) motive (λ _ → U64)
+            | true => frameEnd s
+            | false => sliceLen s)
+
 -- Header walk. Mode 0 counts. Mode 1 stores the first value whose
 -- name matches, ignoring ASCII case. The name is the raw span, the
 -- same bytes the scan classifies, so a space before the colon is
@@ -3099,4 +3164,168 @@ def target-overlong-pct : evidence {statusOf okTargetOverPct ≡ status-ok : Sta
 def head-agree-utf : evidence {headOk badTargetUtf ≡ headSlow badTargetUtf : Bool} := refl
 
 def head-agree-over : evidence {headOk badTargetOver ≡ headSlow badTargetOver : Bool} := refl
+
+-- The frame the host memoizes. A finished request with bytes after
+-- it reads the same as that request alone. A short body, an open
+-- header, a bare LF, a streaming body, and a request that fills
+-- its buffer stay keyed on the whole slice.
+
+def loneGet : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+def pipeGet : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\n\r\nPOST /z HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nZ"
+
+def postLone : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcd"
+
+def postPipe : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcdGET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+def postPart : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nab"
+
+def chunkLone : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+
+def chunkPipeReq : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+def chunkOpen : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi"
+
+def openHead : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\n"
+
+def bareLf : run Slice :=
+  b"GET / HTTP/1.1\nHost: h\n\n"
+
+def bareMore : run Slice :=
+  b"GET / HTTP/1.1\nHost: h\n\nGET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+def streamOpen : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 16385\r\n\r\n"
+
+def streamByte : run Slice :=
+  b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 16385\r\n\r\nx"
+
+def frame-lone-stable : evidence {frameStable loneGet ≡ false : Bool} := refl
+
+def frame-lone-end : evidence {frameEnd loneGet ≡ sliceLen loneGet : U64} := refl
+
+def frame-lone-slice : evidence {readSlice loneGet ≡ loneGet : Slice} := refl
+
+def frame-pipe-stable : evidence {frameStable pipeGet ≡ true : Bool} := refl
+
+def frame-pipe-end : evidence {frameEnd pipeGet ≡ sliceLen loneGet : U64} := refl
+
+def frame-pipe-slice : evidence {readSlice pipeGet ≡ loneGet : Slice} := refl
+
+def frame-pipe-status : evidence {statusOf pipeGet ≡ statusOf (readSlice pipeGet) : Status} := refl
+
+def frame-pipe-classify : evidence {classify pipeGet ≡ classify (readSlice pipeGet) : Classified} := refl
+
+def frame-pipe-scan : evidence {scan pipeGet ≡ scan (readSlice pipeGet) : HSt} := refl
+
+def frame-pipe-crlf : evidence {crlfEnd pipeGet ≡ crlfEnd (readSlice pipeGet) : U64} := refl
+
+def frame-pipe-method : evidence {methodCode pipeGet ≡ methodCode (readSlice pipeGet) : U64} := refl
+
+def frame-pipe-te : evidence {teCode pipeGet ≡ teCode (readSlice pipeGet) : U64} := refl
+
+def frame-pipe-framed : evidence {framedEnd pipeGet ≡ framedEnd (readSlice pipeGet) : U64} := refl
+
+def frame-pipe-take : evidence {streamTake pipeGet ≡ streamTake (readSlice pipeGet) : U64} := refl
+
+def frame-pipe-body : evidence {bodyView pipeGet ≡ bodyView (readSlice pipeGet) : Slice} := refl
+
+def frame-post-stable : evidence {frameStable postLone ≡ false : Bool} := refl
+
+def frame-post-end : evidence {frameEnd postLone ≡ sliceLen postLone : U64} := refl
+
+def frame-post-pipe-stable : evidence {frameStable postPipe ≡ true : Bool} := refl
+
+def frame-post-pipe-slice : evidence {readSlice postPipe ≡ postLone : Slice} := refl
+
+def frame-post-pipe-classify : evidence {classify postPipe ≡ classify (readSlice postPipe) : Classified} := refl
+
+def frame-post-pipe-scan : evidence {scan postPipe ≡ scan (readSlice postPipe) : HSt} := refl
+
+def frame-post-pipe-crlf : evidence {crlfEnd postPipe ≡ crlfEnd (readSlice postPipe) : U64} := refl
+
+def frame-post-pipe-method : evidence {methodCode postPipe ≡ methodCode (readSlice postPipe) : U64} := refl
+
+def frame-post-pipe-te : evidence {teCode postPipe ≡ teCode (readSlice postPipe) : U64} := refl
+
+def frame-post-pipe-framed : evidence {framedEnd postPipe ≡ framedEnd (readSlice postPipe) : U64} := refl
+
+def frame-post-pipe-take : evidence {streamTake postPipe ≡ streamTake (readSlice postPipe) : U64} := refl
+
+def frame-post-pipe-body : evidence {bodyView postPipe ≡ bodyView (readSlice postPipe) : Slice} := refl
+
+def frame-part-stable : evidence {frameStable postPart ≡ false : Bool} := refl
+
+def frame-part-end : evidence {frameEnd postPart ≡ sliceLen postPart : U64} := refl
+
+def frame-part-inside : evidence {u64lt (framedEnd postPart) (sliceLen postPart) ≡ true : Bool} := refl
+
+def frame-chunk-stable : evidence {frameStable chunkLone ≡ false : Bool} := refl
+
+def frame-chunk-end : evidence {frameEnd chunkLone ≡ sliceLen chunkLone : U64} := refl
+
+def frame-chunk-pipe-stable : evidence {frameStable chunkPipeReq ≡ true : Bool} := refl
+
+def frame-chunk-pipe-slice : evidence {readSlice chunkPipeReq ≡ chunkLone : Slice} := refl
+
+def frame-chunk-pipe-classify : evidence {classify chunkPipeReq ≡ classify (readSlice chunkPipeReq) : Classified} := refl
+
+def frame-chunk-pipe-scan : evidence {scan chunkPipeReq ≡ scan (readSlice chunkPipeReq) : HSt} := refl
+
+def frame-chunk-pipe-crlf : evidence {crlfEnd chunkPipeReq ≡ crlfEnd (readSlice chunkPipeReq) : U64} := refl
+
+def frame-chunk-pipe-method : evidence {methodCode chunkPipeReq ≡ methodCode (readSlice chunkPipeReq) : U64} := refl
+
+def frame-chunk-pipe-te : evidence {teCode chunkPipeReq ≡ teCode (readSlice chunkPipeReq) : U64} := refl
+
+def frame-chunk-pipe-framed : evidence {framedEnd chunkPipeReq ≡ framedEnd (readSlice chunkPipeReq) : U64} := refl
+
+def frame-chunk-pipe-take : evidence {streamTake chunkPipeReq ≡ streamTake (readSlice chunkPipeReq) : U64} := refl
+
+def frame-chunk-pipe-body : evidence {bodyView chunkPipeReq ≡ bodyView (readSlice chunkPipeReq) : Slice} := refl
+
+def frame-chunk-open-stable : evidence {frameStable chunkOpen ≡ false : Bool} := refl
+
+def frame-chunk-open-end : evidence {frameEnd chunkOpen ≡ sliceLen chunkOpen : U64} := refl
+
+def frame-open-stable : evidence {frameStable openHead ≡ false : Bool} := refl
+
+def frame-open-end : evidence {frameEnd openHead ≡ sliceLen openHead : U64} := refl
+
+def frame-bare-status : evidence {statusOf bareLf ≡ status-malformed : Status} := refl
+
+def frame-bare-stable : evidence {frameStable bareLf ≡ false : Bool} := refl
+
+def frame-bare-end : evidence {frameEnd bareLf ≡ sliceLen bareLf : U64} := refl
+
+def frame-bare-more-stable : evidence {frameStable bareMore ≡ false : Bool} := refl
+
+def frame-bare-more-end : evidence {frameEnd bareMore ≡ sliceLen bareMore : U64} := refl
+
+def frame-stream-stable : evidence {frameStable streamOpen ≡ false : Bool} := refl
+
+def frame-stream-end : evidence {frameEnd streamOpen ≡ sliceLen streamOpen : U64} := refl
+
+def frame-stream-byte-stable : evidence {frameStable streamByte ≡ false : Bool} := refl
+
+def frame-stream-byte-end : evidence {frameEnd streamByte ≡ sliceLen streamByte : U64} := refl
+
+def frame-at-zero : evidence {frameEndAt (toU64 0) (toU64 0) (toU64 0) (toU64 0) pipeGet ≡ frameEnd pipeGet : U64} := refl
+
+def frame-at-cursor : evidence {frameEndAt (toU64 0) (toU64 1) (toU64 0) (toU64 0) pipeGet ≡ sliceLen pipeGet : U64} := refl
+
+def frame-at-post : evidence {frameEndAt (headerEnd postLone) (toU64 0) (toU64 1) (toU64 4) postPipe ≡ frameEnd postPipe : U64} := refl
+
+def frame-at-wrong-cl : evidence {frameEndAt (headerEnd postPipe) (toU64 0) (toU64 1) (toU64 0) postPipe ≡ sliceLen postPipe : U64} := refl
+
+def frame-at-short : evidence {frameEndAt (headerEnd postPart) (toU64 0) (toU64 1) (toU64 4) postPart ≡ sliceLen postPart : U64} := refl
 
