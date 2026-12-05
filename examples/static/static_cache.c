@@ -162,6 +162,19 @@ static void entry_drop(StaticCache *c, Entry *e) {
   if (e->refs == 0) entry_free(e);
 }
 
+static void drop_all(StaticCache *c) {
+  int i;
+  for (i = 0; i < CACHE_BUCKETS; i++) {
+    Entry *e = c->bucket[i];
+    while (e) {
+      Entry *next = e->hash_next;
+      entry_drop(c, e);
+      e = next;
+    }
+  }
+}
+
+#if defined(__linux__)
 static void invalidate_rel(StaticCache *c, const char *rel) {
   Entry *e = hash_find(c, rel);
   if (e) entry_drop(c, e);
@@ -183,19 +196,6 @@ static void invalidate_prefix(StaticCache *c, const char *prefix) {
   }
 }
 
-static void drop_all(StaticCache *c) {
-  int i;
-  for (i = 0; i < CACHE_BUCKETS; i++) {
-    Entry *e = c->bucket[i];
-    while (e) {
-      Entry *next = e->hash_next;
-      entry_drop(c, e);
-      e = next;
-    }
-  }
-}
-
-#if defined(__linux__)
 static int ensure_watch(StaticCache *c, const char *dir) {
   int i, fd = -1, wd;
   char proc[64];
