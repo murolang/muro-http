@@ -1,6 +1,9 @@
 /* HttpArena JSON server. GET /json/{count}?m={multiplier} returns the
    first count items of the dataset with total = price * quantity * m.
-   GET /baseline2?a=&b= returns a+b as text/plain. The dataset is
+   GET /baseline2?a=&b= returns a+b as text/plain. GET /delay/{ms}
+   answers ms milliseconds later with ms as text/plain: the handler
+   sets delay_ms and the host parks the connection on its timer, so
+   one worker carries many waiting requests at once. The dataset is
    loaded once at startup. Each JSON response is serialized from that
    table into g_body. The sum uses g_sum. One worker is one process,
    and the host copies those buffers before the next handler call on
@@ -804,6 +807,46 @@ static int baseline2(const MuroHttpRequest *req, MuroHttpResponse *resp) {
   return 0;
 }
 
+static int delay_path(const MuroHttpSlice *path) {
+  return path->p && path->n > 7 && memcmp(path->p, "/delay/", 7) == 0;
+}
+
+/* Decimal ms, no newline. The host copies g_delay before the next call. */
+static char g_delay[24];
+
+/* GET /delay/{ms}: ms is a plain decimal 0..MURO_HTTP_DELAY_MAX_MS.
+   The body is that number. 0 answers at once. */
+static int delay(const MuroHttpRequest *req, MuroHttpResponse *resp) {
+  static const char text_type[] = "Content-Type: text/plain\r\n";
+  const uint8_t *d = req->path.p + 7;
+  size_t dn = req->path.n - 7;
+  uint64_t ms = 0;
+  size_t i;
+  int n;
+  if (!method_is(&req->method, "GET")) {
+    return reply(resp, 405, "Method Not Allowed", text_type, "method\n");
+  }
+  if (dn == 0 || dn > 9) return reply(resp, 400, "Bad Request", text_type, "bad\n");
+  for (i = 0; i < dn; i++) {
+    if (d[i] < '0' || d[i] > '9') return reply(resp, 400, "Bad Request", text_type, "bad\n");
+    ms = ms * 10u + (uint64_t)(d[i] - '0');
+  }
+  if (ms > MURO_HTTP_DELAY_MAX_MS) return reply(resp, 400, "Bad Request", text_type, "bad\n");
+  n = snprintf(g_delay, sizeof g_delay, "%" PRIu64, ms);
+  if (n < 0 || (size_t)n >= sizeof g_delay) {
+    return reply(resp, 500, "Internal Server Error", text_type, "error\n");
+  }
+  resp->status = 200;
+  resp->reason = "OK";
+  resp->reason_len = 2;
+  resp->headers = text_type;
+  resp->headers_len = sizeof text_type - 1;
+  resp->body = (const uint8_t *)g_delay;
+  resp->body_len = (size_t)n;
+  resp->delay_ms = (uint32_t)ms;
+  return 0;
+}
+
 static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   static const char json_type[] = "Content-Type: application/json\r\n";
   static const char text_type[] = "Content-Type: text/plain\r\n";
@@ -812,6 +855,7 @@ static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user
   int rc;
   (void)user;
   if (baseline_path(&req->path)) return baseline2(req, resp);
+  if (delay_path(&req->path)) return delay(req, resp);
   if (!json_path(&req->path)) {
     return reply(resp, 404, "Not Found", text_type, "missing\n");
   }
@@ -849,6 +893,9 @@ static void dataset_usage(FILE *out) {
         "query has exactly those two keys, and a missing value, any\n"
         "other key, a duplicate, an empty pair, or a sum that does not\n"
         "fit in 64 bits is 400. Any other method on /baseline2 is 405.\n"
+        "GET /delay/{ms} answers ms milliseconds later with ms as\n"
+        "text/plain and no newline. ms is decimal digits, 0..600000;\n"
+        "anything else is 400. Any other method on /delay is 405.\n"
         "Any other path is 404. The json-tls profile uses\n"
         "the TLS build on port 8081 with --tls-cert and --tls-key. That\n"
         "build offers ALPN http/1.1 only.\n",

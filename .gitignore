@@ -14,6 +14,7 @@ c/test_jwt
 c/test_json
 c/test_store
 c/test_poll
+c/test_timer
 c/test_route
 c/test_tags
 c/test_hello
@@ -68,3 +69,5 @@ c/muro-static
 c/muro-static-tls
 c/test_pull_end
 c/test_pull_end_ref
+c/test_delay_host
+c/test_delay_host_ref

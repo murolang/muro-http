@@ -1,8 +1,10 @@
 /* host_poll: absolute timer, empty set, hangup/error flags,
-   scan-cursor fairness, timer-slot reserve, and kqueue fd reuse. */
+   scan-cursor fairness, timer-slot reserve, kqueue fd reuse, and the
+   close-only read interest. */
 
 #include "host_poll.h"
 
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -723,6 +725,69 @@ static void check_kq_rollback_fail(void) {
 }
 #endif
 
+/* Read interest 2 watches for the peer going away, not for bytes.
+   Bytes from the peer must not wake the wait (a held response would
+   spin on them). A FIN must, as hangup. poll needs POLLRDHUP for
+   that, so a poll build without it skips. */
+static void check_close_only(void) {
+  HostPoll *p = host_poll_open();
+  HostEv evs[4];
+  int sp[2] = {-1, -1};
+  int n;
+  int i;
+  int saw;
+  if (!p) {
+    fail("close_only", "open");
+    return;
+  }
+#ifndef POLLRDHUP
+  if (strcmp(host_poll_backend(p), "poll") == 0) {
+    host_poll_close(p);
+    return;
+  }
+#endif
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) < 0) {
+    fail("close_only", "socketpair");
+    host_poll_close(p);
+    return;
+  }
+  /* A plain read first, then close-only: the change must take. */
+  if (host_poll_watch(p, sp[0], 1, 0) < 0 || host_poll_watch(p, sp[0], 2, 0) < 0) {
+    fail("close_only", "watch");
+    close_pair(sp[0], sp[1]);
+    host_poll_close(p);
+    return;
+  }
+  if (write(sp[1], "GET", 3) != 3) fail("close_only", "write");
+  host_poll_arm(p, 40);
+  n = wait_retry(p, evs, 4);
+  saw = 0;
+  for (i = 0; i < n; i++) {
+    if (evs[i].fd == sp[0]) saw = 1;
+  }
+  if (saw) fail("close_only", "bytes woke a close-only watch");
+  if (shutdown(sp[1], SHUT_WR) < 0) fail("close_only", "shutdown");
+  host_poll_arm(p, 1000);
+  n = wait_retry(p, evs, 4);
+  saw = 0;
+  for (i = 0; i < n; i++) {
+    if (evs[i].fd == sp[0] && evs[i].hangup) saw = 1;
+  }
+  if (!saw) fail("close_only", "FIN did not report hangup");
+  /* Back to a plain read: the buffered bytes are readable again. */
+  if (host_poll_watch(p, sp[0], 1, 0) < 0) fail("close_only", "rewatch");
+  host_poll_arm(p, 1000);
+  n = wait_retry(p, evs, 4);
+  saw = 0;
+  for (i = 0; i < n; i++) {
+    if (evs[i].fd == sp[0] && evs[i].readable) saw = 1;
+  }
+  if (!saw) fail("close_only", "plain read after close-only");
+  drop_fd(p, sp[0]);
+  close_pair(sp[0], sp[1]);
+  host_poll_close(p);
+}
+
 static void run_suite(const char *name) {
   HostPoll *p;
   const char *got;
@@ -753,6 +818,7 @@ static void run_suite(const char *name) {
   check_scan();
   check_drop();
   check_timer_room();
+  check_close_only();
 }
 
 static void reject(const char *name) {

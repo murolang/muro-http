@@ -14,9 +14,11 @@
    not overwrite an fd event. */
 
 #include "host_poll.h"
+#include "muro_http.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -104,7 +106,11 @@ static void drop_at(HostPoll *p, int i) {
 
 static short interest(int read, int write) {
   short ev = 0;
-  if (read) {
+  if (read == 2) {
+#ifdef POLLRDHUP
+    ev = (short)(ev | POLLRDHUP);
+#endif
+  } else if (read) {
     ev = (short)(ev | POLLIN);
 #ifdef POLLRDHUP
     ev = (short)(ev | POLLRDHUP);
@@ -117,7 +123,9 @@ static short interest(int read, int write) {
 static int grow_pf(HostPoll *p) {
   int cap = p->cap < 8 ? 8 : p->cap * 2;
   struct pollfd *np;
-  if (cap > 2048) return -1;
+  /* Room for every connection plus the listen socket and the wake pipe. */
+  if (cap > MURO_HTTP_MAX_CONN + 8) cap = MURO_HTTP_MAX_CONN + 8;
+  if (p->cap >= MURO_HTTP_MAX_CONN + 8) return -1;
   np = realloc(p->pf, (size_t)cap * sizeof *np);
   if (!np) return -1;
   p->pf = np;
@@ -141,7 +149,8 @@ static void drop_w(HostPoll *p, int i) {
 static int grow_w(HostPoll *p) {
   int cap = p->wcap < 8 ? 8 : p->wcap * 2;
   struct Watch *nw;
-  if (cap > 2048) return -1;
+  if (cap > MURO_HTTP_MAX_CONN + 8) cap = MURO_HTTP_MAX_CONN + 8;
+  if (p->wcap >= MURO_HTTP_MAX_CONN + 8) return -1;
   nw = realloc(p->w, (size_t)cap * sizeof *nw);
   if (!nw) return -1;
   p->w = nw;
@@ -298,6 +307,10 @@ static int kq_env_take(const char *name, int *left) {
    first filter applied without a rollback. Darwin reports a
    changelist error as EV_ERROR when the event list has room, and
    as -1 otherwise. */
+/* add 2 on EVFILT_READ is the close-only read: NOTE_LOWAT past any
+   receive buffer, so bytes alone do not fire it and EOF does, and
+   EV_CLEAR, so a buffer filled to its high-water mark fires once
+   instead of on every wait. */
 static int kq_one(HostPoll *p, int fd, int16_t filt, int add) {
   for (;;) {
     struct kevent in;
@@ -332,7 +345,10 @@ static int kq_one(HostPoll *p, int fd, int16_t filt, int add) {
       return -1;
     }
     memset(&out, 0, sizeof out);
-    EV_SET(&in, (uintptr_t)fd, filt, add ? EV_ADD : EV_DELETE, 0, 0, NULL);
+    if (add == 2 && filt == EVFILT_READ)
+      EV_SET(&in, (uintptr_t)fd, filt, EV_ADD | EV_CLEAR, NOTE_LOWAT, INT_MAX, NULL);
+    else
+      EV_SET(&in, (uintptr_t)fd, filt, add ? EV_ADD : EV_DELETE, 0, 0, NULL);
     /* A null timeout waits for a readiness event. This call only
        applies one change, so the wait is zero. */
     {
@@ -358,6 +374,9 @@ static int kq_one(HostPoll *p, int fd, int16_t filt, int add) {
 
 static int kq_apply(HostPoll *p, int fd, int16_t filt, int had, int want) {
   if (had == want) return 0;
+  /* Between a plain read and a close-only read the knote flags
+     change. Delete it, then add it in the new mode. */
+  if (had && want && kq_one(p, fd, filt, 0) < 0) return -1;
   return kq_one(p, fd, filt, want);
 }
 
@@ -483,7 +502,8 @@ static int kq_wait(HostPoll *p, HostEv *out, int max) {
 #if defined(__linux__)
 static uint32_t ep_bits(int read, int write) {
   uint32_t ev = 0;
-  if (read) ev |= EPOLLIN | EPOLLRDHUP;
+  if (read == 2) ev |= EPOLLRDHUP;
+  else if (read) ev |= EPOLLIN | EPOLLRDHUP;
   if (write) ev |= EPOLLOUT;
   return ev;
 }
