@@ -36,9 +36,10 @@
   per call before and 2862 ns per call after.
 
 - `c/muro-arena` (`examples/arena/arena.c`) is the one binary an
-  HttpArena entry builds. It listens on 8080 (plaintext, gzip),
-  8081 (TLS, ALPN `http/1.1` only, gzip off), 8082 (plaintext, gzip),
-  and 8443 (TLS, ALPN `h2` then `http/1.1`, gzip). Each port is its
+  HttpArena entry builds. It listens on 8080 and 8082 (plaintext
+  HTTP/1.1 and HTTP/2 prior knowledge, gzip), 8081 (TLS, ALPN
+  `http/1.1` only, gzip off), and 8443 (TLS, ALPN `h2` then
+  `http/1.1`, gzip). Each port is its
   own `muro_http_serve` process group. Routes are lenient
   `/baseline11` and `/baseline2`, `/pipeline`, `/echo`, `/json`,
   `/static`, and `/spec`. Ports, the certificate, the key, the
