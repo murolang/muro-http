@@ -9,8 +9,11 @@ JSON server loads. The checks are one listener: the RFC sample
 handshake, refused upgrades, text and binary echo, sixteen frames in
 one send, a fragmented message, Ping, Close, invalid UTF-8, an
 oversize frame, a keep-alive GET before the upgrade, an upgrade
-that arrives while a large response is still parked, Close 1001
-on idle, `--ws-max-message`, a 1 MiB
+that arrives while a large response is still parked, a /delay hold
+then a /ws upgrade on the same connection, Close 1001 on an idle
+open socket, a stall before the handshake that drops TCP with no
+Close, a peer Close that ends the 2 second idle wait early,
+`--ws-max-message`, a 1 MiB
 message in 64-byte fragments, /ws without Upgrade, and HTTP/1.1
 plus cleartext HTTP/2 while a WebSocket stays open. A server with
 no path ignores Upgrade. --ws-path and MURO_HTTP_WS_PATH name a
@@ -568,6 +571,120 @@ def main():
             if srv.stop() != 0:
                 raise Fail("server exit")
 
+    def delay_then_upgrade():
+        # A held /delay response is not a quiet HTTP boundary, so a
+        # pipelined or mid-hold upgrade waits until the hold is released.
+        delay = b"GET /delay/200 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        up = upgrade_req("/ws")
+
+        def no_upgrade_yet(sock):
+            sock.settimeout(0.08)
+            try:
+                chunk = sock.recv(64)
+            except socket.timeout:
+                sock.settimeout(3)
+                return
+            sock.settimeout(3)
+            if chunk and (b"101" in chunk or b"Switching" in chunk):
+                raise Fail("upgrade before delay released %r" % chunk[:80])
+            if chunk:
+                raise Fail("bytes while hold pending %r" % chunk[:80])
+
+        def finish(sock, srv, t0):
+            try:
+                sock.settimeout(1.5)
+                status, _hdrs, body, rest = read_http(sock)
+                dt = time.monotonic() - t0
+                if status != 200 or body != b"200":
+                    raise Fail("delay %s %r after %.3fs" % (status, body, dt))
+                if dt < 0.15:
+                    raise Fail("delay arrived too soon %.3fs" % dt)
+                status, hdrs, _body, rest = read_http(sock, rest)
+                if status != 101 or hdrs.get(b"sec-websocket-accept", b"").decode() != RFC_ACCEPT:
+                    raise Fail("upgrade %s after delay" % status)
+                if rest:
+                    raise Fail("bytes after 101 %r" % rest[:40])
+                sock.sendall(mask_frame(True, 0x1, b"after-delay"))
+                op, payload = recv_frame(sock)
+                if op != 0x1 or payload != b"after-delay":
+                    raise Fail("echo %s %r" % (op, payload))
+                sock.close()
+            finally:
+                if srv.stop() != 0:
+                    raise Fail("server exit")
+
+        srv = Srv(json_bin, ["--dataset", dataset])
+        sock = connect(srv.port)
+        t0 = time.monotonic()
+        sock.sendall(delay + up)
+        no_upgrade_yet(sock)
+        finish(sock, srv, t0)
+
+        srv = Srv(json_bin, ["--dataset", dataset])
+        sock = connect(srv.port)
+        t0 = time.monotonic()
+        sock.sendall(delay)
+        time.sleep(0.05)
+        sock.sendall(up)
+        no_upgrade_yet(sock)
+        finish(sock, srv, t0)
+
+    def idle_preopen():
+        srv = Srv(json_bin, ["--dataset", dataset, "--idle-ms", "200"])
+        try:
+            sock = connect(srv.port)
+            # Start the upgrade but do not finish the opening handshake.
+            sock.sendall(
+                b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+            )
+            sock.settimeout(1.2)
+            t0 = time.monotonic()
+            try:
+                data = sock.recv(256)
+            except socket.timeout:
+                raise Fail("tcp stayed open")
+            dt = time.monotonic() - t0
+            if data:
+                if len(data) >= 2 and (data[0] & 0x0F) == 0x8:
+                    raise Fail("got Close %r after %.3fs" % (data[:20], dt))
+                raise Fail("unexpected bytes %r after %.3fs" % (data[:40], dt))
+            if dt < 0.1:
+                raise Fail("dropped too soon %.3fs" % dt)
+            sock.close()
+        finally:
+            if srv.stop() != 0:
+                raise Fail("server exit")
+
+    def idle_peer_close():
+        srv = Srv(json_bin, ["--dataset", dataset, "--idle-ms", "200"])
+        try:
+            sock = handshake(srv.port)
+            sock.settimeout(1.2)
+            t0 = time.monotonic()
+            op, payload = recv_frame(sock)
+            dt = time.monotonic() - t0
+            if op != 0x8 or close_code(payload) != 1001 or not payload.endswith(b"idle timeout"):
+                raise Fail("close %s %r after %.3fs" % (op, payload, dt))
+            if dt < 0.1:
+                raise Fail("closed too soon %.3fs" % dt)
+            sock.sendall(mask_frame(True, 0x8, struct.pack("!H", 1000)))
+            sock.settimeout(1.0)
+            t1 = time.monotonic()
+            try:
+                extra = sock.recv(64)
+            except socket.timeout:
+                raise Fail("tcp stayed open after peer close")
+            wait = time.monotonic() - t1
+            if extra:
+                raise Fail("bytes after peer close %r" % extra)
+            print("idle-peer-close frame %.3fs tcp %.3fs" % (dt, wait))
+            if wait >= 0.8:
+                raise Fail("tcp drop too slow %.3fs" % wait)
+            sock.close()
+        finally:
+            if srv.stop() != 0:
+                raise Fail("server exit")
+
     def max_message():
         def one(args, env, n, expect_close):
             srv = Srv(json_bin, ["--dataset", dataset] + args, env=env)
@@ -634,7 +751,10 @@ def main():
     check("messages", messages)
     check("keep-alive-and-neighbors", keep_alive_and_neighbors)
     check("parked-upgrade", parked_upgrade)
+    check("delay-then-upgrade", delay_then_upgrade)
     check("idle-close", idle_close)
+    check("idle-preopen", idle_preopen)
+    check("idle-peer-close", idle_peer_close)
     check("max-message", max_message)
     check("tiny-fragments", tiny_fragments)
     check("config", no_option_and_flags)
