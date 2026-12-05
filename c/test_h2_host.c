@@ -7,6 +7,7 @@
 #include "host_date.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static unsigned long checks;
@@ -1275,6 +1276,354 @@ static void test_peer_rst_class(void) {
   rst_case_run(&k, "our RST then more bad frames", 1, 1);
 }
 
+/* Literal without indexing, name index 2 (:method), value HEAD,
+   indexed :scheme https, without-indexing authority, indexed "/". */
+static const uint8_t HEAD_BLOCK[] = {0x02, 0x04, 'H', 'E', 'A', 'D', 0x87, 0x01, 0x09, '1', '2',
+                                    '7', '.', '0', '.', '0', '.', '1', 0x84};
+
+struct PullSt {
+  const uint8_t *p;
+  size_t n;
+  size_t off;
+  size_t max_cap;
+  int calls;
+  int ends;
+  int mode;
+};
+
+static struct PullSt pst;
+
+static int test_pull(uint8_t *dst, size_t cap, void *user) {
+  struct PullSt *st = user;
+  size_t n;
+  st->calls++;
+  if (cap > st->max_cap) st->max_cap = cap;
+  if (st->mode == 2) return -1;
+  if (st->mode == 1) return 0;
+  if (st->off >= st->n) return 0;
+  n = st->n - st->off;
+  if (n > cap) n = cap;
+  memcpy(dst, st->p + st->off, n);
+  st->off += n;
+  return (int)n;
+}
+
+static void test_end(void *user) { ((struct PullSt *)user)->ends++; }
+
+static int pull_handle(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)req;
+  (void)user;
+  resp->status = 200;
+  resp->headers = "content-type: text/plain\r\n";
+  resp->headers_len = strlen(resp->headers);
+  resp->pull = test_pull;
+  resp->pull_user = &pst;
+  resp->pull_end = test_end;
+  resp->has_length = 1;
+  resp->content_length = pst.n;
+  return 0;
+}
+
+static void pst_reset(const uint8_t *body, size_t n, int mode) {
+  memset(&pst, 0, sizeof pst);
+  pst.p = body;
+  pst.n = n;
+  pst.mode = mode;
+}
+
+struct Wire {
+  size_t got;
+  size_t frames;
+  size_t max_len;
+  size_t lens[8];
+  int rst;
+  int goaway;
+  int hdr_es;
+  int needle;
+};
+
+static void wire_init(struct Wire *w) {
+  memset(w, 0, sizeof *w);
+  w->rst = -1;
+}
+
+static void scan_wire(const uint8_t *p, size_t n, uint8_t *acc, size_t acc_cap, struct Wire *w,
+                     const char *need) {
+  size_t i = 0;
+  if (need && contains(p, n, need)) w->needle = 1;
+  while (i + 9 <= n) {
+    size_t len = ((size_t)p[i] << 16) | ((size_t)p[i + 1] << 8) | (size_t)p[i + 2];
+    uint8_t ty = p[i + 3];
+    uint8_t flags = p[i + 4];
+    uint32_t id;
+    if (i + 9 + len > n) return;
+    id = ((uint32_t)p[i + 5] << 24) | ((uint32_t)p[i + 6] << 16) | ((uint32_t)p[i + 7] << 8) |
+         (uint32_t)p[i + 8];
+    id &= 0x7fffffffu;
+    if (ty == 7) w->goaway = 1;
+    if (id == 1 && ty == 0) {
+      if (acc && w->got + len <= acc_cap) memcpy(acc + w->got, p + i + 9, len);
+      if (w->frames < 8) w->lens[w->frames] = len;
+      w->frames++;
+      w->got += len;
+      if (len > w->max_len) w->max_len = len;
+    } else if (id == 1 && ty == 3 && len >= 4) {
+      const uint8_t *c = p + i + 9;
+      w->rst = (int)(((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) | ((uint32_t)c[2] << 8) | c[3]);
+    } else if (id == 1 && ty == 1 && (flags & 0x1))
+      w->hdr_es = 1;
+    i += 9 + len;
+  }
+}
+
+static size_t put_setting(uint8_t *d, uint16_t id, uint32_t v) {
+  d[0] = (uint8_t)(id >> 8);
+  d[1] = (uint8_t)id;
+  d[2] = (uint8_t)(v >> 24);
+  d[3] = (uint8_t)(v >> 16);
+  d[4] = (uint8_t)(v >> 8);
+  d[5] = (uint8_t)v;
+  return 6;
+}
+
+static size_t build_req(uint8_t *b, size_t cap, const uint8_t *block, size_t block_n, const uint8_t *set,
+                        size_t set_n, uint32_t wu) {
+  size_t n = 0;
+  size_t k;
+  uint8_t wub[4];
+  if (cap < sizeof PREFACE - 1) return 0;
+  memcpy(b, PREFACE, sizeof PREFACE - 1);
+  n = sizeof PREFACE - 1;
+  k = put_frame(b + n, cap - n, 4, 0, 0, set, set_n);
+  if (!k) return 0;
+  n += k;
+  if (wu) {
+    wub[0] = (uint8_t)(wu >> 24);
+    wub[1] = (uint8_t)(wu >> 16);
+    wub[2] = (uint8_t)(wu >> 8);
+    wub[3] = (uint8_t)wu;
+    k = put_frame(b + n, cap - n, 8, 0, 0, wub, 4);
+    if (!k) return 0;
+    n += k;
+  }
+  k = put_frame(b + n, cap - n, 1, 0x5, 1, block, block_n);
+  if (!k) return 0;
+  return n + k;
+}
+
+static int push_wire(HostH2 *c, const uint8_t *extra, size_t extra_n, uint8_t *acc, size_t acc_cap,
+                     struct Wire *w, const char *need) {
+  int rc = 0;
+  int guard = 0;
+  if (extra && extra_n) rc = host_h2_input(c, extra, extra_n);
+  while (guard++ < 40) {
+    size_t n = 0;
+    const uint8_t *p = host_h2_pending(c, &n);
+    if (!p || !n) break;
+    scan_wire(p, n, acc, acc_cap, w, need);
+    host_h2_consume(c, n);
+  }
+  return rc;
+}
+
+static size_t window_pair(uint8_t *b, size_t cap, uint32_t sid, uint32_t incr) {
+  uint8_t p[4];
+  p[0] = (uint8_t)(incr >> 24);
+  p[1] = (uint8_t)(incr >> 16);
+  p[2] = (uint8_t)(incr >> 8);
+  p[3] = (uint8_t)incr;
+  return put_frame(b, cap, 8, 0, sid, p, 4);
+}
+
+static void test_pull_large(void) {
+  enum { N = 200000 };
+  uint8_t *body;
+  uint8_t *acc;
+  uint8_t set[6];
+  uint8_t req[128];
+  size_t req_n;
+  size_t i;
+  HostH2 *c;
+  struct Wire w;
+  body = malloc(N);
+  acc = malloc(N);
+  CHECK(body && acc, "alloc");
+  if (!body || !acc) {
+    free(body);
+    free(acc);
+    return;
+  }
+  for (i = 0; i < N; i++) body[i] = (uint8_t)(i * 3u + 1u);
+  pst_reset(body, N, 0);
+  put_setting(set, 4, 1u << 20);
+  req_n = build_req(req, sizeof req, GET_BLOCK, sizeof GET_BLOCK, set, sizeof set, 1u << 20);
+  c = host_h2_new(pull_handle, NULL, 100, 4);
+  CHECK(c != NULL, "alloc conn");
+  wire_init(&w);
+  if (c) {
+    CHECK(req_n > 0 && push_wire(c, req, req_n, acc, N, &w, NULL) == 0, "input");
+    CHECK(w.rst < 0, "rst %d", w.rst);
+    CHECK(!w.goaway, "goaway");
+    CHECK(w.got == N, "got %lu", (unsigned long)w.got);
+    CHECK(w.got == N && memcmp(acc, body, N) == 0, "body");
+    CHECK(pst.max_cap > 0 && pst.max_cap <= 16384, "cap %lu", (unsigned long)pst.max_cap);
+    CHECK(w.max_len <= 16384 && w.frames > 1, "frames %lu max %lu", (unsigned long)w.frames,
+          (unsigned long)w.max_len);
+    CHECK(pst.ends == 1, "ends %d", pst.ends);
+    host_h2_free(c);
+    CHECK(pst.ends == 1, "free ended again %d", pst.ends);
+  }
+  free(body);
+  free(acc);
+}
+
+static void test_pull_window(void) {
+  enum { N = 5000 };
+  uint8_t body[N];
+  uint8_t acc[N];
+  uint8_t set[6];
+  uint8_t req[128];
+  uint8_t wu[64];
+  size_t req_n, wu_n, k;
+  size_t i;
+  HostH2 *c;
+  struct Wire w;
+  for (i = 0; i < N; i++) body[i] = (uint8_t)(i + 7u);
+  pst_reset(body, N, 0);
+  put_setting(set, 4, 1000);
+  req_n = build_req(req, sizeof req, GET_BLOCK, sizeof GET_BLOCK, set, sizeof set, 0);
+  c = host_h2_new(pull_handle, NULL, 100, 4);
+  CHECK(c != NULL, "alloc");
+  wire_init(&w);
+  if (!c) return;
+  CHECK(req_n > 0 && push_wire(c, req, req_n, acc, N, &w, NULL) == 0, "input");
+  CHECK(pst.off == 1000, "pulled %lu", (unsigned long)pst.off);
+  CHECK(pst.max_cap > 0 && pst.max_cap <= 1000, "cap %lu", (unsigned long)pst.max_cap);
+  CHECK(pst.ends == 0, "ended early");
+  CHECK(w.got == 1000, "sent %lu", (unsigned long)w.got);
+  CHECK(w.rst < 0 && !w.goaway, "rst %d goaway %d", w.rst, w.goaway);
+  wu_n = 0;
+  k = window_pair(wu + wu_n, sizeof wu - wu_n, 0, 1u << 20);
+  CHECK(k > 0, "conn wu");
+  wu_n += k;
+  k = window_pair(wu + wu_n, sizeof wu - wu_n, 1, 1u << 20);
+  CHECK(k > 0, "stream wu");
+  wu_n += k;
+  CHECK(push_wire(c, wu, wu_n, acc, N, &w, NULL) == 0, "resume");
+  CHECK(w.got == N, "got %lu", (unsigned long)w.got);
+  CHECK(w.got == N && memcmp(acc, body, N) == 0, "body");
+  CHECK(pst.ends == 1, "ends %d", pst.ends);
+  CHECK(w.rst < 0 && !w.goaway, "rst after resume %d", w.rst);
+  host_h2_free(c);
+  CHECK(pst.ends == 1, "free ended again");
+}
+
+static void test_pull_max_frame(void) {
+  enum { N = 50000 };
+  uint8_t *body = malloc(N);
+  uint8_t *acc = malloc(N);
+  uint8_t set[12];
+  uint8_t req[128];
+  size_t req_n, i;
+  HostH2 *c;
+  struct Wire w;
+  CHECK(body && acc, "alloc");
+  if (!body || !acc) {
+    free(body);
+    free(acc);
+    return;
+  }
+  for (i = 0; i < N; i++) body[i] = (uint8_t)i;
+  pst_reset(body, N, 0);
+  put_setting(set, 4, 1u << 20);
+  put_setting(set + 6, 5, 20000);
+  req_n = build_req(req, sizeof req, GET_BLOCK, sizeof GET_BLOCK, set, 12, 1u << 20);
+  c = host_h2_new(pull_handle, NULL, 64, 4);
+  CHECK(c != NULL, "alloc");
+  wire_init(&w);
+  if (c) {
+    CHECK(req_n > 0 && push_wire(c, req, req_n, acc, N, &w, NULL) == 0, "input");
+    CHECK(w.frames == 3, "frames %lu", (unsigned long)w.frames);
+    CHECK(w.lens[0] == 20000 && w.lens[1] == 20000 && w.lens[2] == 10000, "lens %lu %lu %lu",
+          (unsigned long)w.lens[0], (unsigned long)w.lens[1], (unsigned long)w.lens[2]);
+    CHECK(pst.max_cap <= 20000 && pst.max_cap > 16384, "cap %lu", (unsigned long)pst.max_cap);
+    CHECK(w.got == N && memcmp(acc, body, N) == 0, "body");
+    CHECK(pst.ends == 1 && w.rst < 0 && !w.goaway, "end %d rst %d", pst.ends, w.rst);
+    host_h2_free(c);
+  }
+  free(body);
+  free(acc);
+}
+
+static void test_pull_head(void) {
+  uint8_t set[6];
+  uint8_t req[128];
+  size_t req_n;
+  HostH2 *c;
+  struct Wire w;
+  pst_reset(NULL, 123456, 0);
+  put_setting(set, 4, 65535);
+  req_n = build_req(req, sizeof req, HEAD_BLOCK, sizeof HEAD_BLOCK, set, sizeof set, 0);
+  c = host_h2_new(pull_handle, NULL, 100, 4);
+  CHECK(c != NULL, "alloc");
+  wire_init(&w);
+  if (!c) return;
+  CHECK(req_n > 0 && push_wire(c, req, req_n, NULL, 0, &w, "123456") == 0, "input");
+  CHECK(pst.calls == 0, "pull calls %d", pst.calls);
+  CHECK(pst.ends == 1, "ends %d", pst.ends);
+  CHECK(w.frames == 0, "data frames %lu", (unsigned long)w.frames);
+  CHECK(w.hdr_es, "headers did not end the stream");
+  CHECK(w.needle, "content-length missing");
+  CHECK(w.rst < 0 && !w.goaway, "rst %d", w.rst);
+  host_h2_free(c);
+  CHECK(pst.ends == 1, "free ended again");
+}
+
+static void test_pull_free_mid(void) {
+  uint8_t body[4000];
+  uint8_t set[6];
+  uint8_t req[128];
+  size_t req_n, i;
+  HostH2 *c;
+  struct Wire w;
+  for (i = 0; i < sizeof body; i++) body[i] = (uint8_t)i;
+  pst_reset(body, sizeof body, 0);
+  put_setting(set, 4, 1000);
+  req_n = build_req(req, sizeof req, GET_BLOCK, sizeof GET_BLOCK, set, sizeof set, 0);
+  c = host_h2_new(pull_handle, NULL, 100, 4);
+  CHECK(c != NULL, "alloc");
+  wire_init(&w);
+  if (!c) return;
+  CHECK(req_n > 0 && push_wire(c, req, req_n, NULL, 0, &w, NULL) == 0, "input");
+  CHECK(pst.ends == 0 && pst.off == 1000, "off %lu ends %d", (unsigned long)pst.off, pst.ends);
+  host_h2_free(c);
+  CHECK(pst.ends == 1, "ends %d", pst.ends);
+}
+
+static void test_pull_short(int mode, const char *what) {
+  uint8_t body[1000];
+  uint8_t set[6];
+  uint8_t req[128];
+  size_t req_n;
+  HostH2 *c;
+  struct Wire w;
+  memset(body, 5, sizeof body);
+  pst_reset(body, sizeof body, mode);
+  put_setting(set, 4, 1u << 20);
+  req_n = build_req(req, sizeof req, GET_BLOCK, sizeof GET_BLOCK, set, sizeof set, 1u << 20);
+  c = host_h2_new(pull_handle, NULL, 100, 4);
+  CHECK(c != NULL, "%s alloc", what);
+  wire_init(&w);
+  if (!c) return;
+  CHECK(req_n > 0, "%s req", what);
+  (void)push_wire(c, req, req_n, NULL, 0, &w, NULL);
+  CHECK(w.rst == 2, "%s rst %d", what, w.rst);
+  CHECK(!w.goaway, "%s goaway", what);
+  CHECK(pst.ends == 1, "%s ends %d", what, pst.ends);
+  host_h2_free(c);
+  CHECK(pst.ends == 1, "%s free ended again", what);
+}
+
 int main(void) {
   test_dyn_decode_oom();
   test_dyn_encode_oom();
@@ -1303,6 +1652,13 @@ int main(void) {
   test_header_order_size_update();
   test_header_order_reset();
   test_stream_index();
+  test_pull_large();
+  test_pull_window();
+  test_pull_max_frame();
+  test_pull_head();
+  test_pull_free_mid();
+  test_pull_short(1, "short");
+  test_pull_short(2, "pull -1");
   if (failures) {
     fprintf(stderr, "%d failed, %lu checks\n", failures, checks);
     return 1;
