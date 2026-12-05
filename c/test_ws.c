@@ -920,8 +920,21 @@ int main(void) {
           while (ws_conn_next(&c, &m) == 1) nmsg++;
         }
         clock_gettime(CLOCK_MONOTONIC, &t1);
-        ms = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000u +
-             (uint64_t)(t1.tv_nsec - t0.tv_nsec) / 1000000u;
+        /* Borrow when the nanosecond field wraps. A raw unsigned cast
+           of a negative delta reports a huge duration. */
+        {
+          time_t dsec = t1.tv_sec - t0.tv_sec;
+          long dnsec = t1.tv_nsec - t0.tv_nsec;
+          if (dnsec < 0) {
+            dsec--;
+            dnsec += 1000000000L;
+          }
+          if (dsec < 0) {
+            ms = 0;
+          } else {
+            ms = (uint64_t)dsec * 1000u + (uint64_t)dnsec / 1000000u;
+          }
+        }
         scanned = ws_conn_ingress_scanned(&c) - scanned0;
         CHECK(nmsg == 1 && m.n == (size_t)NFRAG * CHUNK && m.p &&
                   memcmp(m.p, pay, m.n) == 0,
