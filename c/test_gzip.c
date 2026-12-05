@@ -198,6 +198,13 @@ static void fill_req(MuroHttpRequest *req, const char *raw) {
   req->buf_n = strlen(raw);
 }
 
+static int pull_nop(uint8_t *dst, size_t cap, void *user) {
+  (void)dst;
+  (void)cap;
+  (void)user;
+  return 0;
+}
+
 static void check_apply(void) {
   MuroHttpConfig cfg;
   MuroHttpRequest req;
@@ -458,6 +465,46 @@ static void check_apply(void) {
     expect(header_has(&resp, "ETag: \"one\"\r\n"), "two etag tight first strong");
     expect(header_has(&resp, "ETag: \"two\"\r\n"), "two etag tight second strong");
     expect(!header_has(&resp, "ETag: W/\"one\""), "two etag tight not weakened");
+  }
+  {
+    static const char already[] = "Content-Type: text/plain\r\nContent-Encoding: gzip\r\n";
+    static const char already_br[] = "Content-Type: text/plain\r\nContent-Encoding: br\r\n";
+    static const char already_low[] = "Content-Type: text/plain\r\ncontent-encoding: gzip\r\n";
+    const char *hdrs[3];
+    const char *names[3];
+    int hi;
+    hdrs[0] = already;
+    hdrs[1] = already_br;
+    hdrs[2] = already_low;
+    names[0] = "skip existing gzip";
+    names[1] = "skip existing br";
+    names[2] = "skip lowercase content-encoding";
+    for (hi = 0; hi < 3; hi++) {
+      fill_req(&req, two);
+      memset(&resp, 0, sizeof resp);
+      resp.status = 200;
+      resp.reason = "OK";
+      resp.reason_len = 2;
+      resp.headers = hdrs[hi];
+      resp.headers_len = strlen(hdrs[hi]);
+      resp.body = body;
+      resp.body_len = sizeof body;
+      host_gzip_apply(&req, &resp, 0, 69632);
+      expect(resp.body == body && resp.body_len == sizeof body, names[hi]);
+      expect(resp.headers == hdrs[hi] && resp.headers_len == strlen(hdrs[hi]), names[hi]);
+    }
+    fill_req(&req, two);
+    memset(&resp, 0, sizeof resp);
+    resp.status = 200;
+    resp.reason = "OK";
+    resp.reason_len = 2;
+    resp.headers = type;
+    resp.headers_len = sizeof type - 1;
+    resp.body = body;
+    resp.body_len = sizeof body;
+    resp.pull = pull_nop;
+    host_gzip_apply(&req, &resp, 0, 69632);
+    expect(resp.body == body && resp.headers == type && resp.pull == pull_nop, "skip pull");
   }
   host_gzip_shutdown();
   muro_http_config_init(&cfg);
