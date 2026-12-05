@@ -117,15 +117,20 @@ def connect(port):
     return sock
 
 
-# Linux TCP_WINDOW_CLAMP. A small receive window parks a large response
-# until this socket reads it.
+# Linux TCP_WINDOW_CLAMP shrinks the advertised window so a large
+# response stays in the host send buffer until this socket reads it.
+# Other platforms reject that option (ENOPROTOOPT), so the test still
+# sends the upgrade after the response has started and checks that
+# HTTP goes quiet and the handshake completes, but the first write
+# may already have left the host.
 TCP_WINDOW_CLAMP = getattr(socket, "TCP_WINDOW_CLAMP", 10)
 
 
 def connect_clamped(port):
     sock = socket.socket()
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
-    sock.setsockopt(socket.IPPROTO_TCP, TCP_WINDOW_CLAMP, 2048)
+    if sys.platform.startswith("linux"):
+        sock.setsockopt(socket.IPPROTO_TCP, TCP_WINDOW_CLAMP, 2048)
     sock.settimeout(3)
     sock.connect((HOST, port))
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
