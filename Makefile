@@ -9,7 +9,7 @@ ALL_CFLAGS = $(CFLAGS) $(DEPFLAGS)
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
-.PHONY: all c-check c-ws-check c-ws-sanitize c-ws-autobahn c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec
+.PHONY: all c-check c-ws-check c-ws-sanitize c-ws-autobahn c-ws-autobahn-main c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec
 
 # c/host_tls.c and libssl are linked only by the -tls targets.
 # Plain binaries link libcrypto: c/host_ws.c computes
@@ -279,6 +279,12 @@ c-ws-sanitize:
 c-ws-autobahn: c/muro-ws-echo
 	bash c/ws_autobahn.sh c/muro-ws-echo
 
+# The same fuzzingclient against the plain JSON server's /ws.
+# --idle-ms matches the poll echo server's window. The JSON server's
+# own default idle is shorter than a full Autobahn run needs.
+c-ws-autobahn-main: c/muro-json
+	bash c/ws_autobahn.sh c/muro-json --path /ws -- --dataset examples/json/dataset.json --idle-ms 60000
+
 # Same host as c/host_h2.o, plus allocation-failure hooks. The macro
 # is not defined on the server objects.
 c/host_h2_test.o: c/host_h2.c c/host_h2.h
@@ -528,6 +534,7 @@ c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/tes
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-tls c/muro-hello
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-ref-tls c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_json_arena.py c/muro-json c/muro-json-tls examples/json/dataset.json
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_ws_host.py c/muro-json c/muro-hello examples/json/dataset.json
 	sh c/test_h2c_curl.sh c/muro-json examples/json/dataset.json
 	$(MAKE) c-ws-check
 

@@ -8,7 +8,9 @@
    cache of (count, m) bodies.
 
    c/muro-json is plain HTTP. c/muro-json-tls is the same handler
-   with ALPN http/1.1 only. The json-tls profile listens on 8081. */
+   with ALPN http/1.1 only. The json-tls profile listens on 8081.
+   GET /ws with Upgrade: websocket echoes each data message. A TLS
+   listener does not serve that upgrade. */
 
 #include "muro_http.h"
 #ifdef MURO_HTTP_TLS
@@ -835,6 +837,13 @@ static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user
   return 0;
 }
 
+/* One data frame, same opcode, same bytes. Ping and Close stay in the host. */
+static void json_ws_echo(int op, const uint8_t *p, size_t n, MuroHttpWsSend send, void *ws,
+                         void *user) {
+  (void)user;
+  if (send) (void)send(ws, op, p, n);
+}
+
 static void dataset_usage(FILE *out) {
   fputs("  --dataset PATH         50-item JSON dataset. default /data/dataset.json\n"
         "\n"
@@ -849,7 +858,11 @@ static void dataset_usage(FILE *out) {
         "query has exactly those two keys, and a missing value, any\n"
         "other key, a duplicate, an empty pair, or a sum that does not\n"
         "fit in 64 bits is 400. Any other method on /baseline2 is 405.\n"
-        "Any other path is 404. The json-tls profile uses\n"
+        "Any other path is 404. GET /ws with Upgrade: websocket echoes\n"
+        "each text or binary message as one frame of the same opcode.\n"
+        "That path is /ws unless --ws-path or MURO_HTTP_WS_PATH sets\n"
+        "another. The same request without the upgrade is 404. A TLS\n"
+        "listener does not serve the upgrade. The json-tls profile uses\n"
         "the TLS build on port 8081 with --tls-cert and --tls-key. That\n"
         "build offers ALPN http/1.1 only.\n",
         out);
@@ -909,6 +922,8 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (rc < 0) return 2;
+  if (!cfg.ws_path) cfg.ws_path = "/ws";
+  cfg.ws_on_message = json_ws_echo;
   if (dataset_load(dataset) < 0) return 2;
 #ifdef MURO_HTTP_TLS
   if (muro_http_tls_attach_http11(&cfg) < 0) {

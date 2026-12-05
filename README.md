@@ -237,6 +237,7 @@ make c-h2spec         # h2spec 2.6.0 on PATH and the openssl CLI
 make c-ws-check       # C WebSocket host and c/muro-ws-echo (in c-check)
 make c-ws-sanitize    # the same under ASan and UBSan
 make c-ws-autobahn    # Autobahn fuzzingclient: docker, or WSTEST=path/to/wstest
+make c-ws-autobahn-main # the same client against c/muro-json at /ws
 ```
 
 `make c-check` compiles with `-Wall -Wextra -Werror -std=c11 -O2`

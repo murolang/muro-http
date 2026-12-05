@@ -158,7 +158,11 @@ non-integer `m`, a duplicate `m`, or an `m` whose totals do not fit
 in 64 bits is the same 400. `GET` is the only method on `/json`;
 any other is 405 `method\n`. `HEAD` still carries
 `Content-Length` and no body bytes. Any other path is 404
-`missing\n`. This 400 is this server's choice for bad input. The
+`missing\n`. `GET /ws` with `Upgrade: websocket` echoes each text or
+binary message as one frame of the same opcode. The path is `/ws`
+unless `--ws-path` or `MURO_HTTP_WS_PATH` sets another, and a TLS
+listener does not serve the upgrade. The same path without the
+upgrade is still 404. This 400 is this server's choice for bad input. The
 json-tls profile sends only valid pairs.
 
 `GET /baseline2?a=&b=` returns the decimal sum of `a` and `b` as
