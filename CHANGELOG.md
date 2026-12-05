@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Static files keep a process-local cache of each file up to 1 MiB
+  and of its `.br` and `.gz` siblings, bounded to 32 MiB in that
+  process. A hit serves the cached bytes and does not open the file.
+  Linux drops an entry when the directory watch sees the file or a
+  sibling change. Other platforms compare mtime, size, and inode on
+  lookup. A larger file is still streamed with `pread`. HTTP/2 pulls
+  a response body into the next DATA frame, sized by the peer max
+  frame and the connection and stream windows. It does not buffer
+  the whole pull, and `max_body` does not limit it. `HEAD` carries
+  `content_length` on its own pull state. The host does not call
+  `pull` for `HEAD`. A pull allocation failure is 500.
+
 - A cleartext listener serves HTTP/2 when the first bytes of the
   connection are the 24-octet connection preface (prior knowledge).
   A strict prefix waits for more bytes, including a preface split
