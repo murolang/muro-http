@@ -22,8 +22,10 @@
 --
 -- Book phase 0 is reading. Book phase 1 owes a protocol span and
 -- closes when that span finishes: 400, 413, 414, 417, 431, 501. A
--- request line with no LF in the first 16384 bytes is 414. A header
--- block past 16384 whose request line fit is 431. Book phase 3 owes
+-- request line with no LF in the first 16384 bytes is 414 when that
+-- window contains a SP. With no SP, tchar bytes are 501 and any
+-- other byte is 400. A header block past 16384 whose request line
+-- fit is 431. Book phase 3 owes
 -- the handler span for a finished request the policy accepts. keep 0
 -- returns to book phase 4 (idle) when that span finishes, and bytes
 -- past the request are classified in that same step. A leftover that
@@ -496,28 +498,45 @@ def parkRead : run Π (+ sent : U64) → Π (+ now : U64) → Π (+ dl : U64) �
 def isPol : run Π (+ n : U64) → Π (+ c : U64) → Bool :=
   λ (+ n : U64) → λ (+ c : U64) → u64eq n c
 
--- 1 when the first 16384 bytes hold no LF. limit_which in c/step.c
--- returns 414 for that line and 431 once a line fits.
-def capLfStep : run Π (b : U8) → Π (+ acc : U64) → U64 :=
-  λ (b : U8) → λ (+ acc : U64) →
-    match (u64eq acc (toU64 0)) motive (λ _ → U64)
-      | true =>
-          (match (u8eq b (toU8 10)) motive (λ _ → U64)
-            | true => toU64 1
-            | false => toU64 0)
-      | false => acc
+-- One pass over the first 16384 bytes. Bit 1 is LF, bit 2 is SP,
+-- bit 4 is a byte that is not SP and not tchar. limit_which in
+-- c/step.c uses the same precedence: LF means the request line fit
+-- (431), otherwise SP is 414, otherwise a non-tchar is 400,
+-- otherwise 501. 414 is only for the request-target. LF anywhere
+-- in the window is 431 even when a SP or a bad byte is also there.
+def capStep : run Π (+ b : U8) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ acc : U64) →
+    match (u8eq b (toU8 10)) motive (λ _ → U64)
+      | true => withBit acc (toU64 1)
+      | false =>
+          (match (u8eq b (toU8 32)) motive (λ _ → U64)
+            | true => withBit acc (toU64 2)
+            | false =>
+                (match (isTchar b) motive (λ _ → U64)
+                  | true => acc
+                  | false => withBit acc (toU64 4)))
 
-def capHit : run Π (+ s : Slice) → U64 :=
+def capScan : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) →
     sliceFold U64 (toU64 0)
-      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → capLfStep b acc)
+      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → capStep b acc)
       (slice s (toU64 0) (toU64 16384))
 
+def capOf : run Π (+ bits : U64) → U64 :=
+  λ (+ bits : U64) →
+    match (has bits (toU64 1)) motive (λ _ → U64)
+      | true => toU64 431
+      | false =>
+          (match (has bits (toU64 2)) motive (λ _ → U64)
+            | true => toU64 414
+            | false =>
+                (match (has bits (toU64 4)) motive (λ _ → U64)
+                  | true => toU64 400
+                  | false => toU64 501))
+
+-- capOf sees the scan once. A second call would walk the window again.
 def capCode : run Π (+ s : Slice) → U64 :=
-  λ (+ s : Slice) →
-    match (u64eq (capHit s) (toU64 0)) motive (λ _ → U64)
-      | true => toU64 414
-      | false => toU64 431
+  λ (+ s : Slice) → capOf (capScan s)
 
 def replyKeep : run Π (k : Keep) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (k : Keep) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
@@ -1744,16 +1763,16 @@ def sawCapLine : run Out :=
 def sawCapHdr : run Out :=
   step0 readSt factBytes capHdr maxBig (toU64 0) (toU64 0)
 
-def cap-line-414 : evidence {sawCapLine ≡ owe (toU64 414) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+def cap-line-501 : evidence {sawCapLine ≡ owe (toU64 501) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
 
 def cap-hdr-431 : evidence {sawCapHdr ≡ owe (toU64 431) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
 
 def capLineShort : run Out :=
   step0 (take sawCapLine) factWrote capLine maxBig (toU64 1) (toU64 4)
 
-def cap-line-short : evidence {capLineShort ≡ still (toU64 1) (toU64 414) (toU64 3) (toU64 1) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+def cap-line-short : evidence {capLineShort ≡ still (toU64 1) (toU64 501) (toU64 3) (toU64 1) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
 
-def cap-line-done : evidence {step0 (take capLineShort) factWrote capLine maxBig (toU64 3) (toU64 0) ≡ quiet (toU64 414) : Out} := refl
+def cap-line-done : evidence {step0 (take capLineShort) factWrote capLine maxBig (toU64 3) (toU64 0) ≡ quiet (toU64 501) : Out} := refl
 
 def cap-hdr-done : evidence {step0 (take sawCapHdr) factWrote capHdr maxBig (toU64 5) (toU64 5) ≡ quiet (toU64 431) : Out} := refl
 

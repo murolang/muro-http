@@ -11,8 +11,10 @@
 
    The image is conn.step. The moves are proto_admit. Origin 1 is
    httpMalformed. A header block the book rejects for passing 16384
-   bytes is 414 when the request line itself passes that cap, and
-   431 otherwise. Origin 2 is httpNotImplemented. A committed handler
+   bytes is 414 when the request line has a SP and no LF in that
+   window, 501 when the window is a tchar method with no SP, 400
+   when that method is not tchar, and 431 when the request line
+   fits. Origin 2 is httpNotImplemented. A committed handler
    that fails before a status byte leaves is httpInternal. 100, 413,
    and 417 come from host_in_policy, and 501 from method code 1.
    host_in_policy does not answer an unknown transfer coding. */
@@ -42,23 +44,65 @@ enum {
   PEND_SHUT = 3,
   PUMP_FUSE = 100000,
   /* Same cap as gt16384 in the request book. which 6 is 414.
-     which 7 is 431. */
+     which 7 is 431. which 2 is 501. which 0 is 400. */
   HDR_CAP = 16384
 };
 
-/* 6, 7, or 0. The book already calls a block past HDR_CAP malformed.
-   A request line with no LF inside the cap is 414. A finished block
-   that ends past the cap, or an unfinished block past the cap whose
-   request line fit, is 431. A short malformed request stays 0 so
-   the caller still sends 400. Bytes after a short header block are
-   a body, not a second header cap. */
+/* tchar, matching isTchar in the request book. The reference step
+   computes the cap status itself. capCode in step.muro is the same
+   split, and the two have to agree. */
+static int tchar_byte(unsigned char b) {
+  if (b >= '0' && b <= '9') return 1;
+  if (b >= 'A' && b <= 'Z') return 1;
+  if (b >= 'a' && b <= 'z') return 1;
+  switch (b) {
+  case '!':
+  case '#':
+  case '$':
+  case '%':
+  case '&':
+  case '\'':
+  case '*':
+  case '+':
+  case '-':
+  case '.':
+  case '^':
+  case '_':
+  case '`':
+  case '|':
+  case '~':
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* 6, 2, 7, or 0. The book already calls a block past HDR_CAP
+   malformed. No LF in the cap: a SP is 414 (the target), no SP and
+   all tchar is 501 (the method), and any other byte is 400.
+   A finished block that ends past the cap, or an unfinished block
+   past the cap whose request line fit, is 431. A short malformed
+   request stays 0 so the caller still sends 400. Bytes after a
+   short header block are a body, not a second header cap. */
 static int limit_which(const uint8_t *buf, size_t n) {
   size_t i;
+  int sp;
+  int bad;
   if (!buf || n <= (size_t)HDR_CAP) return 0;
   for (i = 0; i < (size_t)HDR_CAP; i++) {
     if (buf[i] == '\n') break;
   }
-  if (i == (size_t)HDR_CAP) return 6;
+  if (i == (size_t)HDR_CAP) {
+    sp = 0;
+    bad = 0;
+    for (i = 0; i < (size_t)HDR_CAP; i++) {
+      if (buf[i] == ' ') sp = 1;
+      else if (!tchar_byte(buf[i])) bad = 1;
+    }
+    if (sp) return 6;
+    if (bad) return 0;
+    return 2;
+  }
   for (i = 0; i + 3 < n; i++) {
     if (i >= (size_t)HDR_CAP) return 7;
     if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {

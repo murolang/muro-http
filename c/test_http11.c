@@ -1819,6 +1819,33 @@ static void check_late_chunk(void) {
   stop_server(pid);
 }
 
+/* 17000 tchar bytes then a request line is 501. 17000 non-token
+   bytes is 400. A request-target of exactly 17000 bytes is 414.
+   No LF in the first 16384 bytes, so the cap split applies. */
+static void check_line_cap(int port) {
+  const char *method_tail = " / HTTP/1.1\r\nHost: h\r\n\r\n";
+  const char *target_tail = " HTTP/1.1\r\nHost: h\r\n\r\n";
+  size_t method_n = strlen(method_tail);
+  size_t target_n = strlen(target_tail);
+  char *req = malloc(17000 + 64);
+  if (!req) {
+    fail("line-cap", "alloc");
+    return;
+  }
+  memset(req, 'A', 17000);
+  memcpy(req + 17000, method_tail, method_n + 1);
+  expect_cl(port, "method-long", req, 501, "unimplemented", 1);
+  memset(req, '(', 17000);
+  memcpy(req + 17000, method_tail, method_n + 1);
+  expect_cl(port, "method-bad", req, 400, "malformed", 1);
+  memcpy(req, "GET ", 4);
+  req[4] = '/';
+  memset(req + 5, 'a', 16999);
+  memcpy(req + 4 + 17000, target_tail, target_n + 1);
+  expect_cl(port, "target-17000", req, 414, "uri too long", 1);
+  free(req);
+}
+
 int main(int argc, char **argv) {
   pid_t pid;
   int port = -1;
@@ -1843,9 +1870,22 @@ int main(int argc, char **argv) {
             0);
   expect_cl(port, "delete", "DELETE /echo HTTP/1.1\r\nHost: h\r\n\r\n", 204, "", 0);
   expect_cl(port, "options", "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n", 200, "", 0);
+  expect_cl(port, "options-slash", "OPTIONS / HTTP/1.1\r\nHost: h\r\n\r\n", 200, "", 0);
+  expect_cl(port, "options-empty-host", "OPTIONS * HTTP/1.1\r\nHost: \r\n\r\n", 200, "", 0);
+  expect_cl(port, "host-userinfo", "GET / HTTP/1.1\r\nHost: user@h\r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "host-path", "GET / HTTP/1.1\r\nHost: h/x\r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "host-empty", "GET / HTTP/1.1\r\nHost: \r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "host-comma", "GET / HTTP/1.1\r\nHost: h, other.example\r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "host-port", "GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n", 200, "ok\n", 0);
+  expect_cl(port, "host-v6", "GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n", 200, "ok\n", 0);
+  expect_cl(port, "target-nonascii", "GET /caf\xc3\xa9 HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "target-overlong-raw", "GET /x/\xc0\xaf HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "target-pct", "GET /caf%C3%A9 HTTP/1.1\r\nHost: h\r\n\r\n", 404, "missing\n", 1);
+  expect_cl(port, "target-overlong-pct", "GET /x/%C0%AF HTTP/1.1\r\nHost: h\r\n\r\n", 404, "missing\n", 1);
   expect_cl(port, "trace", "TRACE / HTTP/1.1\r\nHost: h\r\n\r\n", 501, "unimplemented", 1);
   expect_cl(port, "bad-method", "G(ET / HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed", 1);
   expect_cl(port, "get-star", "GET * HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed", 1);
+  check_line_cap(port);
   expect_chunked(port, "chunk",
                  "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
                  "4\r\nwiki\r\n0\r\n\r\n",
@@ -1854,6 +1894,74 @@ int main(int argc, char **argv) {
                  "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
                  "4;ext=1\r\nwiki\r\n0\r\nX-A: b\r\n\r\n",
                  "wiki");
+  expect_chunked(port, "chunk-ext-bws",
+                 "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5; ext=value\r\nhello\r\n0\r\n\r\n",
+                 "hello");
+  expect_cl(port, "chunk-bare-semi",
+            "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "5;\r\nhello\r\n0\r\n\r\n",
+            400, "malformed", 1);
+  expect_cl(port, "chunk-ext-token",
+            "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "5;bad[=x\r\nhello\r\n0\r\n\r\n",
+            400, "malformed", 1);
+  expect_cl(port, "chunk-ext-nul",
+            "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "5;\x00ext\r\nhello\r\n0\r\n\r\n",
+            400, "malformed", 1);
+  expect_chunked(port, "chunk-ext-quote",
+                 "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;ext=\"\"\r\nhello\r\n0\r\n\r\n",
+                 "hello");
+  expect_cl(port, "chunk-ext-eq",
+            "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "5;ext=\r\nhello\r\n0\r\n\r\n",
+            400, "malformed", 1);
+  expect_chunked(port, "chunk-ext-bws-sp",
+                 "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5 ;ext=value\r\nhello\r\n0\r\n\r\n",
+                 "hello");
+  expect_chunked(port, "chunk-ext-bws-tab",
+                 "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5\t;ext=value\r\nhello\r\n0\r\n\r\n",
+                 "hello");
+  expect_chunked(port, "chunk-ext-bws-many",
+                 "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5 \t ;ext=value\r\nhello\r\n0\r\n\r\n",
+                 "hello");
+  expect_cl(port, "chunk-ext-bws-cr",
+            "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "5 \r\nhello\r\n0\r\n\r\n",
+            400, "malformed", 1);
+  expect_cl(port, "chunk-ext-bws-digit",
+            "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "5 5;x\r\nhello\r\n0\r\n\r\n",
+            400, "malformed", 1);
+  expect_chunked(port, "chunk-ext-bws-name",
+                 "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5 ;name\r\nhello\r\n0\r\n\r\n",
+                 "hello");
+  expect_cl(port, "chunk-ext-bws-bare",
+            "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "5 ;\r\nhello\r\n0\r\n\r\n",
+            400, "malformed", 1);
+  expect_chunked(port, "chunk-ext-obs",
+                 "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;a=\"\x80\"\r\nhello\r\n0\r\n\r\n",
+                 "hello");
+  expect_chunked(port, "chunk-ext-qpair",
+                 "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;a=\"x\\\"y\"\r\nhello\r\n0\r\n\r\n",
+                 "hello");
+  expect_chunked(port, "chunk-ext-multi",
+                 "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;a;b=c\r\nhello\r\n0\r\n\r\n",
+                 "hello");
+  expect_chunked(port, "chunk-ext-multi-quote",
+                 "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;a=1;b=\"2\";c\r\nhello\r\n0\r\n\r\n",
+                 "hello");
   expect_chunked(port, "chunk-two",
                  "POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
                  "1\r\na\r\n1\r\nb\r\n0\r\n\r\n",
