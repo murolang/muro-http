@@ -8,17 +8,30 @@
    skipped and is not an explicit gzip, the same as an invalid
    qvalue, so a later * can still match.
 
-   The stream is per worker, reset with deflateReset. windowBits
-   15+16 is a gzip wrapper, memLevel 8, Z_DEFAULT_STRATEGY. The
-   output buffer is deflateBound plus 32 bytes for the wrapper.
-   One deflate with Z_FINISH fills it. A result that is not smaller
-   than the original is discarded. */
+   One worker owns one compressor. There is no cache of compressed
+   bodies. A result that is not smaller than the original is
+   discarded.
+
+   Built with MURO_HTTP_LIBDEFLATE: the compressor is libdeflate.
+   Each body is one libdeflate_gzip_compress into a buffer of
+   libdeflate_gzip_compress_bound bytes. gzip_level 1..9 is the
+   libdeflate level.
+
+   Built without it: the compressor is a z_stream. deflateReset runs
+   before each request. deflateInit2 uses windowBits 15+16 (a gzip
+   wrapper), memLevel 8, and Z_DEFAULT_STRATEGY. The output buffer
+   is deflateBound plus 32 bytes. One deflate with Z_FINISH fills
+   it. gzip_level 1..9 is the zlib level. */
 
 #include "host_gzip.h"
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef MURO_HTTP_LIBDEFLATE
+#include <libdeflate.h>
+#else
 #include <zlib.h>
+#endif
 
 enum { GZIP_ABS_MAX = 8 * 1024 * 1024 };
 
@@ -26,8 +39,12 @@ typedef struct HostGzip {
   int on;
   int min_bytes;
   int level;
+#ifdef MURO_HTTP_LIBDEFLATE
+  struct libdeflate_compressor *comp;
+#else
   z_stream strm;
   int ready;
+#endif
   uint8_t *body;
   size_t body_cap;
   uint8_t *hdr;
@@ -644,17 +661,40 @@ static int ensure_body(HostGzip *g, size_t cap) {
 }
 
 static int compress_body(HostGzip *g, const uint8_t *body, size_t body_n, size_t *out_n) {
+  uint8_t *side = NULL;
+#ifdef MURO_HTTP_LIBDEFLATE
+  size_t bound;
+  size_t n;
+#else
   uLong bound;
   size_t cap;
-  uint8_t *side = NULL;
   int zr;
+#endif
+#ifdef MURO_HTTP_LIBDEFLATE
+  if (!g->comp || body_n == 0 || body_n > (size_t)GZIP_ABS_MAX || body_n > 0xffffffffu) return -1;
+#else
   if (!g->ready || body_n == 0 || body_n > (size_t)GZIP_ABS_MAX || body_n > 0xffffffffu) return -1;
+#endif
+  /* The per-worker buffer is the output. A handler body that already
+     sits in it is copied aside so the compressor can overwrite it. */
   if (body >= g->body && body < g->body + g->body_cap) {
     side = malloc(body_n);
     if (!side) return -1;
     memcpy(side, body, body_n);
     body = side;
   }
+#ifdef MURO_HTTP_LIBDEFLATE
+  bound = libdeflate_gzip_compress_bound(g->comp, body_n);
+  if (bound == 0 || ensure_body(g, bound) < 0) {
+    free(side);
+    return -1;
+  }
+  n = libdeflate_gzip_compress(g->comp, body, body_n, g->body, g->body_cap);
+  free(side);
+  if (n == 0) return -1;
+  *out_n = n;
+  return 0;
+#else
   if (deflateReset(&g->strm) != Z_OK) {
     deflateEnd(&g->strm);
     g->ready = 0;
@@ -685,6 +725,7 @@ static int compress_body(HostGzip *g, const uint8_t *body, size_t body_n, size_t
   if (g->strm.total_out == 0 || g->strm.total_out > (uLong)cap) return -1;
   *out_n = (size_t)g->strm.total_out;
   return 0;
+#endif
 }
 
 static size_t reason_len_of(const MuroHttpResponse *resp) {
@@ -782,18 +823,30 @@ int host_gzip_install(const MuroHttpConfig *cfg) {
   g->on = 1;
   g->min_bytes = cfg->gzip_min_bytes < 0 ? 0 : cfg->gzip_min_bytes;
   g->level = level;
+#ifdef MURO_HTTP_LIBDEFLATE
+  g->comp = libdeflate_alloc_compressor(level);
+  if (!g->comp) {
+    free(g);
+    return -1;
+  }
+#else
   if (deflateInit2(&g->strm, level, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
     free(g);
     return -1;
   }
   g->ready = 1;
+#endif
   live = g;
   return 0;
 }
 
 void host_gzip_shutdown(void) {
   if (!live) return;
+#ifdef MURO_HTTP_LIBDEFLATE
+  libdeflate_free_compressor(live->comp);
+#else
   if (live->ready) deflateEnd(&live->strm);
+#endif
   free(live->body);
   free(live->hdr);
   free(live);

@@ -79,8 +79,9 @@ variables in `--help`. `--gzip` turns on gzip for a buffered
 response when the client accepts it. `--gzip-min-bytes` (default
 256) and `--gzip-level` (1 through 9, default 1) match
 `MURO_HTTP_GZIP`, `MURO_HTTP_GZIP_MIN_BYTES`, and
-`MURO_HTTP_GZIP_LEVEL`. `MURO_HTTP_GZIP` is `0` or `1`. Details are
-in [docs/host.md](docs/host.md).
+`MURO_HTTP_GZIP_LEVEL`. `MURO_HTTP_GZIP` is `0` or `1`. The level is
+a libdeflate level when the binary is built with libdeflate, and a
+zlib level otherwise. Details are in [docs/host.md](docs/host.md).
 
 `make` also builds `c/muro-httpd`, the challenge example (`GET /health`,
 `GET /feed`, `POST /posts`, `POST /posts/:id/like`, SQLite, JWT),
@@ -179,8 +180,13 @@ after `muro_http_config_parse`.
 zlib is linked into every binary that links the host, including the
 plain servers. OpenSSL is not: only the `-tls` targets link it.
 Discovery is `pkg-config zlib`, then `-lz`. Set `ZLIB_CFLAGS` or
-`ZLIB_LIBS` when that result is wrong. Gzip is off unless `--gzip`
-or `MURO_HTTP_GZIP=1`. `br` in `Accept-Encoding` is ignored. The
+`ZLIB_LIBS` when that result is wrong. libdeflate is optional. When
+`pkg-config --exists libdeflate` succeeds, the gzip path uses it
+(`LIBDEFLATE_CFLAGS` and `LIBDEFLATE_LIBS` override that result).
+`LIBDEFLATE=0` keeps zlib. A container image can install the
+libdeflate development package at build time. Without it, the same
+sources still gzip through zlib. Gzip is off unless `--gzip` or
+`MURO_HTTP_GZIP=1`. `br` in `Accept-Encoding` is ignored. The
 compress conditions, `Vary`, `ETag`, and `HEAD` behavior are in
 [docs/host.md](docs/host.md).
 

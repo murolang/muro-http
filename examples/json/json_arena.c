@@ -19,6 +19,9 @@ static const char *g_name = "muro-json";
 typedef struct {
   const char *p;
   size_t n;
+  /* 1 when a stored byte is '"', '\\', or a control character.
+     Decided once at load. The JSON text is not cached. */
+  int escape;
 } Str;
 
 typedef struct {
@@ -46,6 +49,13 @@ static size_t g_tags_cap;
 static uint8_t *g_body;
 static size_t g_body_len;
 static size_t g_body_cap;
+
+/* Upper bound on one item's JSON, filled at load. g_prefix[k] is the
+   bound for the first k items, including the commas between them. */
+static size_t g_item_bound[ITEM_N];
+static size_t g_prefix[ITEM_N + 1];
+
+static void compute_item_bounds(void);
 
 static void dataset_free(void) {
   free(g_arena);
@@ -219,6 +229,16 @@ static int parse_u4(P *p, unsigned *cp) {
   return 0;
 }
 
+static int str_needs_escape(const char *s, size_t n) {
+  const unsigned char *p = (const unsigned char *)s;
+  size_t i;
+  for (i = 0; i < n; i++) {
+    unsigned char c = p[i];
+    if (c == '"' || c == '\\' || c < 0x20) return 1;
+  }
+  return 0;
+}
+
 static int parse_string(P *p, Str *out) {
   size_t start;
   skip_ws(p);
@@ -232,6 +252,7 @@ static int parse_string(P *p, Str *out) {
       out->p = g_arena + start;
       out->n = (g_arena_used - 1) - start;
       if (!utf8_ok(out->p, out->n)) return fail(p, "bad utf-8");
+      out->escape = str_needs_escape(out->p, out->n);
       p->i++;
       return 0;
     }
@@ -572,56 +593,149 @@ static int dataset_load(const char *path) {
     return -1;
   }
   free(buf);
+  compute_item_bounds();
   return 0;
 }
 
-static int app_raw(const char *s, size_t n) {
-  if (g_body_len + n > g_body_cap) {
-    size_t nc = g_body_cap ? g_body_cap : 256;
-    uint8_t *np;
-    while (g_body_len + n > nc) {
-      if (nc > SIZE_MAX / 2) return -1;
-      nc *= 2;
-    }
-    np = realloc(g_body, nc);
-    if (!np) return -1;
-    g_body = np;
-    g_body_cap = nc;
+/* Literals for one item, using "false" (one byte longer than "true").
+   The sizes are sizeof so the bound cannot drift from the cursor writes.
+   An int64 is at most 20 characters (a sign and 19 digits).
+   A string is n+2 when it needs no escape, otherwise 6*n+2. */
+enum {
+  I64_CHARS = 20,
+  ITEM_FIXED = (int)(sizeof("{\"id\":") - 1 + sizeof(",\"name\":") - 1 +
+                     sizeof(",\"category\":") - 1 + sizeof(",\"price\":") - 1 +
+                     sizeof(",\"quantity\":") - 1 + sizeof(",\"active\":false,\"tags\":[") - 1 +
+                     sizeof("],\"rating\":{\"score\":") - 1 + sizeof(",\"count\":") - 1 +
+                     sizeof("},\"total\":") - 1 + sizeof("}") - 1)
+};
+
+static size_t str_bound(const Str *s) {
+  if (!s->escape) return s->n + 2;
+  if (s->n > (SIZE_MAX - 2) / 6) return SIZE_MAX;
+  return s->n * 6 + 2;
+}
+
+static size_t item_bound(const Item *it) {
+  size_t b = (size_t)ITEM_FIXED + 6u * (size_t)I64_CHARS;
+  int t;
+  b += str_bound(&it->name);
+  b += str_bound(&it->category);
+  for (t = 0; t < it->ntags; t++) {
+    if (t) b += 1;
+    b += str_bound(&it->tags[t]);
   }
-  if (n) memcpy(g_body + g_body_len, s, n);
-  g_body_len += n;
+  return b;
+}
+
+static void compute_item_bounds(void) {
+  int i;
+  g_prefix[0] = 0;
+  for (i = 0; i < g_nitems; i++) {
+    g_item_bound[i] = item_bound(&g_items[i]);
+    g_prefix[i + 1] = g_prefix[i] + g_item_bound[i] + (i > 0 ? 1u : 0u);
+  }
+}
+
+/* {"items":[ + ],"count": + two count digits + } */
+static size_t response_bound(int count) {
+  return (size_t)23 + g_prefix[count];
+}
+
+static int body_reserve(size_t need) {
+  size_t nc;
+  uint8_t *np;
+  if (need <= g_body_cap) return 0;
+  nc = g_body_cap ? g_body_cap : 256;
+  while (nc < need) {
+    if (nc > SIZE_MAX / 2) return -1;
+    nc *= 2;
+  }
+  np = realloc(g_body, nc);
+  if (!np) return -1;
+  g_body = np;
+  g_body_cap = nc;
   return 0;
 }
 
-static int app_lit(const char *s) { return app_raw(s, strlen(s)); }
+typedef struct {
+  uint8_t *p;
+} W;
 
-static int app_i64(int64_t v) {
-  char tmp[32];
-  int n = snprintf(tmp, sizeof tmp, "%" PRId64, v);
-  if (n < 0 || (size_t)n >= sizeof tmp) return -1;
-  return app_raw(tmp, (size_t)n);
+static void w_mem(W *w, const void *s, size_t n) {
+  if (n) memcpy(w->p, s, n);
+  w->p += n;
 }
 
-static int app_json_str(const char *s, size_t n) {
+#define WLIT(w, lit) w_mem((w), (lit), sizeof(lit) - 1)
+
+static const char k_pairs[] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
+static void w_u64(W *w, uint64_t u) {
+  char tmp[20];
+  char *e = tmp + 20;
+  while (u >= 100) {
+    uint64_t q = u / 100;
+    unsigned r = (unsigned)(u - q * 100);
+    e -= 2;
+    e[0] = k_pairs[r * 2];
+    e[1] = k_pairs[r * 2 + 1];
+    u = q;
+  }
+  if (u < 10) {
+    *--e = (char)('0' + (unsigned)u);
+  } else {
+    e -= 2;
+    e[0] = k_pairs[(unsigned)u * 2];
+    e[1] = k_pairs[(unsigned)u * 2 + 1];
+  }
+  w_mem(w, e, (size_t)(tmp + 20 - e));
+}
+
+static void w_i64(W *w, int64_t v) {
+  uint64_t u = (uint64_t)v;
+  if (v < 0) {
+    *w->p++ = '-';
+    u = -u;
+  }
+  w_u64(w, u);
+}
+
+static void w_json_str(W *w, const Str *s) {
+  const unsigned char *p;
   size_t i;
-  if (app_lit("\"") < 0) return -1;
-  for (i = 0; i < n; i++) {
-    unsigned char c = (unsigned char)s[i];
-    if (c == '"' || c == '\\') {
-      char e[2];
-      e[0] = '\\';
-      e[1] = (char)c;
-      if (app_raw(e, 2) < 0) return -1;
-    } else if (c < 0x20) {
-      char hex[7];
-      int k = snprintf(hex, sizeof hex, "\\u%04x", c);
-      if (k < 0 || app_raw(hex, (size_t)k) < 0) return -1;
-    } else {
-      char b = (char)c;
-      if (app_raw(&b, 1) < 0) return -1;
+  *w->p++ = '"';
+  if (!s->escape) {
+    if (s->n) memcpy(w->p, s->p, s->n);
+    w->p += s->n;
+  } else {
+    static const char hex[] = "0123456789abcdef";
+    p = (const unsigned char *)s->p;
+    for (i = 0; i < s->n; i++) {
+      unsigned char c = p[i];
+      if (c == '"' || c == '\\') {
+        w->p[0] = '\\';
+        w->p[1] = (char)c;
+        w->p += 2;
+      } else if (c < 0x20) {
+        w->p[0] = '\\';
+        w->p[1] = 'u';
+        w->p[2] = '0';
+        w->p[3] = '0';
+        w->p[4] = hex[c >> 4];
+        w->p[5] = hex[c & 0x0f];
+        w->p += 6;
+      } else {
+        *w->p++ = (char)c;
+      }
     }
   }
-  return app_lit("\"");
+  *w->p++ = '"';
 }
 
 static int json_path(const MuroHttpSlice *path) {
@@ -675,47 +789,56 @@ static int reply(MuroHttpResponse *resp, int status, const char *reason, const c
   return 0;
 }
 
+/* One capacity check, then a cursor with no per-byte checks.
+   Overflow of price * quantity * m is -2 (the handler answers 400).
+   A short buffer is -1 (the handler answers 500). */
 static int serialize(int count, int64_t m) {
   int64_t totals[ITEM_N];
   int i;
+  size_t need;
+  W w;
   g_body_len = 0;
   for (i = 0; i < count; i++) {
     int64_t pq;
     if (mul_i64(g_items[i].price, g_items[i].quantity, &pq) < 0) return -2;
     if (mul_i64(pq, m, &totals[i]) < 0) return -2;
   }
-  if (app_lit("{\"items\":[") < 0) return -1;
+  need = response_bound(count);
+  if (body_reserve(need) < 0) return -1;
+  w.p = g_body;
+  WLIT(&w, "{\"items\":[");
   for (i = 0; i < count; i++) {
     const Item *it = &g_items[i];
     int t;
-    if (i && app_lit(",") < 0) return -1;
-    if (app_lit("{\"id\":") < 0) return -1;
-    if (app_i64(it->id) < 0) return -1;
-    if (app_lit(",\"name\":") < 0) return -1;
-    if (app_json_str(it->name.p, it->name.n) < 0) return -1;
-    if (app_lit(",\"category\":") < 0) return -1;
-    if (app_json_str(it->category.p, it->category.n) < 0) return -1;
-    if (app_lit(",\"price\":") < 0) return -1;
-    if (app_i64(it->price) < 0) return -1;
-    if (app_lit(",\"quantity\":") < 0) return -1;
-    if (app_i64(it->quantity) < 0) return -1;
-    if (app_lit(it->active ? ",\"active\":true,\"tags\":[" : ",\"active\":false,\"tags\":[") < 0)
-      return -1;
+    if (i) WLIT(&w, ",");
+    WLIT(&w, "{\"id\":");
+    w_i64(&w, it->id);
+    WLIT(&w, ",\"name\":");
+    w_json_str(&w, &it->name);
+    WLIT(&w, ",\"category\":");
+    w_json_str(&w, &it->category);
+    WLIT(&w, ",\"price\":");
+    w_i64(&w, it->price);
+    WLIT(&w, ",\"quantity\":");
+    w_i64(&w, it->quantity);
+    if (it->active) WLIT(&w, ",\"active\":true,\"tags\":[");
+    else WLIT(&w, ",\"active\":false,\"tags\":[");
     for (t = 0; t < it->ntags; t++) {
-      if (t && app_lit(",") < 0) return -1;
-      if (app_json_str(it->tags[t].p, it->tags[t].n) < 0) return -1;
+      if (t) WLIT(&w, ",");
+      w_json_str(&w, &it->tags[t]);
     }
-    if (app_lit("],\"rating\":{\"score\":") < 0) return -1;
-    if (app_i64(it->score) < 0) return -1;
-    if (app_lit(",\"count\":") < 0) return -1;
-    if (app_i64(it->rcount) < 0) return -1;
-    if (app_lit("},\"total\":") < 0) return -1;
-    if (app_i64(totals[i]) < 0) return -1;
-    if (app_lit("}") < 0) return -1;
+    WLIT(&w, "],\"rating\":{\"score\":");
+    w_i64(&w, it->score);
+    WLIT(&w, ",\"count\":");
+    w_i64(&w, it->rcount);
+    WLIT(&w, "},\"total\":");
+    w_i64(&w, totals[i]);
+    WLIT(&w, "}");
   }
-  if (app_lit("],\"count\":") < 0) return -1;
-  if (app_i64(count) < 0) return -1;
-  if (app_lit("}") < 0) return -1;
+  WLIT(&w, "],\"count\":");
+  w_i64(&w, (int64_t)count);
+  WLIT(&w, "}");
+  g_body_len = (size_t)(w.p - g_body);
   return 0;
 }
 
