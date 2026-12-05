@@ -125,13 +125,23 @@ else
   fi
 fi
 
-python3 - "$OUT/reports/index.json" <<'PY'
-import collections, json, sys
-idx = json.load(open(sys.argv[1]))
+python3 - "$OUT/reports/index.json" "$OUT/wstest.log" <<'PY'
+import collections, json, re, sys
+idx_path, log_path = sys.argv[1], sys.argv[2]
+idx = json.load(open(idx_path))
 bad = 0
 if not idx or not any(idx.values()):
     print("autobahn: no results (see wstest.log)", file=sys.stderr)
     sys.exit(1)
+log = open(log_path, errors="replace").read()
+fails = re.findall(r"^Connection to .* failed.*$", log, re.M)
+planned = None
+m = re.search(r"^Cases = (\[.*\])\s*$", log, re.M)
+if m:
+    try:
+        planned = json.loads(m.group(1).replace("'", '"'))
+    except json.JSONDecodeError:
+        planned = None
 for agent, cases in idx.items():
     counts = collections.Counter(c["behavior"] for c in cases.values())
     close = collections.Counter(c["behaviorClose"] for c in cases.values())
@@ -153,5 +163,16 @@ for agent, cases in idx.items():
                  if c["behavior"] in ("OK", "INFORMATIONAL")
                  and c["behaviorClose"] in ("OK", "INFORMATIONAL"))
     print(f"  passed {passed}/{total}, failed {total - passed}")
+    if planned is not None and total < len(planned):
+        missing = [c for c in planned if c not in cases]
+        print(f"  incomplete: {total} of {len(planned)} planned cases", file=sys.stderr)
+        if missing:
+            extra = "..." if len(missing) > 20 else ""
+            print("  missing: " + ", ".join(missing[:20]) + extra, file=sys.stderr)
+        bad += 1
+if fails:
+    for line in fails:
+        print("autobahn: " + line, file=sys.stderr)
+    bad += 1
 sys.exit(1 if bad else 0)
 PY
