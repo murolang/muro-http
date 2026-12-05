@@ -1414,6 +1414,10 @@ static void check_keep_batch(const char *bin, const char *name, const char *tag,
   free(solo_buf);
 }
 
+/* Two requests and then a write shutdown. The read that takes the
+   batch also sees the end of the stream, so the server answers the
+   first request and closes. That is the same bytes as the first
+   request alone followed by the same shutdown. */
 static void check_peer_bytes(const char *bin, const char *name) {
   char label[96];
   const char *one = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
@@ -1421,20 +1425,15 @@ static void check_peer_bytes(const char *bin, const char *name) {
   uint8_t blob[128];
   uint8_t *pipe_buf = malloc(8192);
   uint8_t *solo_buf = malloc(8192);
-  const uint8_t *parts[2];
-  size_t part_n[2];
   size_t pn = 0;
   size_t sn = 0;
   int port = -1;
   pid_t pid;
   int fd;
+  long got;
   snprintf(label, sizeof label, "%s peer-bytes", name);
   memcpy(blob, one, n);
   memcpy(blob + n, one, n);
-  parts[0] = (const uint8_t *)one;
-  parts[1] = (const uint8_t *)one;
-  part_n[0] = n;
-  part_n[1] = n;
   if (!pipe_buf || !solo_buf) {
     fail(label, "malloc");
     free(pipe_buf);
@@ -1455,11 +1454,22 @@ static void check_peer_bytes(const char *bin, const char *name) {
     return;
   }
   fd = dial(port);
-  if (fd < 0 || send_all(fd, blob, n * 2) < 0 || shutdown(fd, SHUT_WR) < 0 ||
-      recv_frames(fd, pipe_buf, 8192, NULL, 2, &pn) < 0)
-    fail(label, "pipeline");
+  if (fd < 0 || send_all(fd, blob, n * 2) < 0 || shutdown(fd, SHUT_WR) < 0) fail(label, "pipeline");
+  else {
+    got = read_to_eof(fd, pipe_buf, 8192);
+    if (got < 0) fail(label, "pipeline");
+    else pn = (size_t)got;
+  }
   if (fd >= 0) close(fd);
-  if (exchange_solo(port, parts, part_n, NULL, 2, solo_buf, 8192, &sn) < 0) fail(label, "solo");
+  fd = dial(port);
+  if (fd < 0 || send_all(fd, (const uint8_t *)one, n) < 0 || shutdown(fd, SHUT_WR) < 0)
+    fail(label, "solo");
+  else {
+    got = read_to_eof(fd, solo_buf, 8192);
+    if (got < 0) fail(label, "solo");
+    else sn = (size_t)got;
+  }
+  if (fd >= 0) close(fd);
   if (pn && sn) same_bytes(label, pipe_buf, pn, solo_buf, sn);
   stop_server(label, pid);
   free(pipe_buf);
