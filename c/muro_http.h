@@ -88,7 +88,26 @@ int muro_http_header_find(const MuroHttpRequest *req, const char *name, MuroHttp
    still stored, or the host did not keep the pull (HEAD, a handler
    that returned -1, a response that did not fit). NULL means there
    is nothing to release. The argument is pull_user. The callback
-   must not call back into the host. */
+   must not call back into the host.
+   delay_ms above 0 defers the response: the host frames it now and
+   writes no byte of it until delay_ms milliseconds have passed. The
+   connection is parked meanwhile, with no busy wait, and serves
+   nothing else, so pipelined responses keep their order. A peer
+   FIN or reset while the response waits closes the connection and
+   drops the response. A worker holds at most one deferred response
+   per connection, so at most max_conn. delay_ms above
+   MURO_HTTP_DELAY_MAX_MS counts as a handler failure. HTTP/1.1
+   defers; an HTTP/2 stream refuses a deferred response and takes
+   the handler-failure path instead of answering early. delay_ms is
+   appended at the end so existing initializers keep their order. */
+#define MURO_HTTP_DELAY_MAX_MS 600000u
+
+/* Per-worker connection cap. --max-connections and
+   MURO_HTTP_MAX_CONNECTIONS set it. The default is 128.
+   65536 lets one worker hold HttpArena's 32,000-connection
+   async profile. muro_http_serve returns -1 outside 1..this. */
+#define MURO_HTTP_MAX_CONN 65536
+
 typedef int (*MuroHttpPull)(uint8_t *dst, size_t cap, void *user);
 typedef void (*MuroHttpPullEnd)(void *user);
 
@@ -107,6 +126,7 @@ typedef struct MuroHttpResponse {
   int has_length;
   uint64_t content_length;
   MuroHttpPullEnd pull_end;
+  uint32_t delay_ms;
 } MuroHttpResponse;
 
 /* Return 0 to send resp. Return -1 to close without that resp.
@@ -152,7 +172,7 @@ typedef struct MuroHttpConfig {
   const char *bind_host; /* NULL is 127.0.0.1. IPv4 only. */
   int port;
   int idle_ms;
-  int max_conn; /* 1..1024 per worker. serve returns -1 outside that. */
+  int max_conn; /* 1..MURO_HTTP_MAX_CONN per worker. serve returns -1 outside that. */
   const char *name; /* log prefix. NULL is muro-http. */
   int max_body; /* default 8388608. 0 rejects every positive length. */
   int drain_ms; /* default 1000. SIGINT and SIGTERM wait this long. */
@@ -190,7 +210,7 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg);
 
 /* 0 after SIGINT or SIGTERM, once in-flight requests have finished
    or drain_ms has passed. -1 if listen or setup fails, if max_conn
-   is outside 1..1024, if workers is outside 1..64, if h2_max_streams
+   is outside 1..MURO_HTTP_MAX_CONN, if workers is outside 1..64, if h2_max_streams
    is outside 0..256, if workers is above 1 and the port is 0, or if
    max_body or drain_ms is negative, or gzip is on and compressor
    setup fails.
