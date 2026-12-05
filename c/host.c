@@ -1241,12 +1241,17 @@ static void ws_readable(Server *sv, Slot *s, int hangup) {
   uint8_t buf[65536];
   int got = 0;
   int hit_eof = 0;
+  /* One readiness turn reads at most this many bytes, then yields.
+     Level-triggered polling reports anything still queued, so one
+     connection cannot hold the loop for a whole burst. */
+  size_t budget = 256 * 1024;
   if (!s->ws) {
     close_slot(sv, s);
     return;
   }
-  while (s->used && s->want_read) {
-    ssize_t n = slot_read(sv, s, buf, sizeof buf);
+  while (s->used && s->want_read && budget > 0) {
+    size_t chunk = budget < sizeof buf ? budget : sizeof buf;
+    ssize_t n = slot_read(sv, s, buf, chunk);
     int took;
     if (n > 0) {
       took = ws_conn_input(s->ws, buf, (size_t)n);
@@ -1255,13 +1260,17 @@ static void ws_readable(Server *sv, Slot *s, int hangup) {
         close_slot(sv, s);
         return;
       }
+      /* Deliver before the next read. A run of tiny fragments is
+         then consumed as it arrives, the same way the poll echo
+         server runs its message loop after each input. Holding
+         every frame until EAGAIN made both the scan and the
+         buffers grow with the whole burst. */
+      ws_deliver(sv, s);
+      if (!s->used) return;
       /* A short take is a frame the engine already refused, or a
          request that filled its cap. The rest is not kept. */
       if ((size_t)took < (size_t)n) break;
-      /* Keep reading until EAGAIN so a burst of frames is drained
-         in this turn, the same way the poll echo server does. A
-         short read usually means the socket is empty, but more
-         bytes can arrive before the next wait. */
+      budget -= (size_t)n;
       continue;
     }
     if (n == 0) {

@@ -535,8 +535,10 @@ upgrade. Earlier complete requests on that connection are answered
 as HTTP/1.1. The upgrade and any bytes after it go to `c/host_ws.c`.
 The books there own the handshake, framing, masking, fragmentation,
 Close, Ping, Pong, and UTF-8. The host reads, writes, and applies
-backpressure. One read is answered in full: every complete message
-is delivered, then the queued bytes are written. A short write stops
+backpressure. After each successful read it delivers every complete
+message before reading again, and one readiness turn reads at most
+256 KiB. A level-triggered wait reports bytes still queued, so one
+connection cannot hold the loop for a whole burst. A short write stops
 further reads until the queue drains. The write interest is the same
 one HTTP/1.1 uses. Poll, kqueue, and epoll share that interest.
 There is no backend-specific WebSocket path.

@@ -8,10 +8,11 @@ which does not set a WebSocket path. DATASET is the 50-item file the
 JSON server loads. The checks are one listener: the RFC sample
 handshake, refused upgrades, text and binary echo, sixteen frames in
 one send, a fragmented message, Ping, Close, invalid UTF-8, an
-oversize frame, a keep-alive GET before the upgrade, /ws without
-Upgrade, and HTTP/1.1 plus cleartext HTTP/2 while a WebSocket stays
-open. A server with no path ignores Upgrade. --ws-path and
-MURO_HTTP_WS_PATH name a different path.
+oversize frame, a keep-alive GET before the upgrade, a 1 MiB
+message in 64-byte fragments, /ws without Upgrade, and HTTP/1.1
+plus cleartext HTTP/2 while a WebSocket stays open. A server with
+no path ignores Upgrade. --ws-path and MURO_HTTP_WS_PATH name a
+different path.
 """
 
 import os
@@ -20,6 +21,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 HOST = "127.0.0.1"
 RFC_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
@@ -465,9 +467,40 @@ def main():
             if proc.returncode not in (0, None):
                 raise Fail("workers exit %s" % proc.returncode)
 
+    def tiny_fragments():
+        srv = Srv(json_bin, ["--dataset", dataset])
+        try:
+            sock = handshake(srv.port)
+            sock.settimeout(5)
+            n = 1024 * 1024
+            chunk = 64
+            payload = bytes((i * 131) & 0xFF for i in range(n))
+            parts = []
+            for off in range(0, n, chunk):
+                piece = payload[off : off + chunk]
+                fin = off + chunk >= n
+                op = 0x2 if off == 0 else 0x0
+                parts.append(mask_frame(fin, op, piece))
+            blob = b"".join(parts)
+            t0 = time.monotonic()
+            sock.sendall(blob)
+            op, got = recv_frame(sock)
+            dt = time.monotonic() - t0
+            sock.close()
+            print("tiny-fragments %.3fs bytes %d" % (dt, len(got)))
+            if op != 0x2 or got != payload:
+                raise Fail("echo op %s len %s" % (op, len(got)))
+            # The quadratic scan of this burst took several seconds.
+            if dt >= 1.5:
+                raise Fail("too slow %.3fs" % dt)
+        finally:
+            if srv.stop() != 0:
+                raise Fail("server exit")
+
     check("handshake-and-refusals", rfc_and_refusals)
     check("messages", messages)
     check("keep-alive-and-neighbors", keep_alive_and_neighbors)
+    check("tiny-fragments", tiny_fragments)
     check("config", no_option_and_flags)
 
     failed = [name for name, ok in results if not ok]
