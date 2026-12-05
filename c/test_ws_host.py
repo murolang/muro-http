@@ -8,7 +8,8 @@ which does not set a WebSocket path. DATASET is the 50-item file the
 JSON server loads. The checks are one listener: the RFC sample
 handshake, refused upgrades, text and binary echo, sixteen frames in
 one send, a fragmented message, Ping, Close, invalid UTF-8, an
-oversize frame, a keep-alive GET before the upgrade, a 1 MiB
+oversize frame, a keep-alive GET before the upgrade, an upgrade
+that arrives while a large response is still parked, a 1 MiB
 message in 64-byte fragments, /ws without Upgrade, and HTTP/1.1
 plus cleartext HTTP/2 while a WebSocket stays open. A server with
 no path ignores Upgrade. --ws-path and MURO_HTTP_WS_PATH name a
@@ -112,6 +113,21 @@ def connect(port):
     sock = socket.create_connection((HOST, port), timeout=3)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.settimeout(3)
+    return sock
+
+
+# Linux TCP_WINDOW_CLAMP. A small receive window parks a large response
+# until this socket reads it.
+TCP_WINDOW_CLAMP = getattr(socket, "TCP_WINDOW_CLAMP", 10)
+
+
+def connect_clamped(port):
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+    sock.setsockopt(socket.IPPROTO_TCP, TCP_WINDOW_CLAMP, 2048)
+    sock.settimeout(3)
+    sock.connect((HOST, port))
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return sock
 
 
@@ -467,6 +483,56 @@ def main():
             if proc.returncode not in (0, None):
                 raise Fail("workers exit %s" % proc.returncode)
 
+    def parked_upgrade():
+        get = b"GET /json/50?m=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        up = upgrade_req("/ws")
+
+        def wait_started(sock):
+            sock.setblocking(False)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    chunk = sock.recv(1, socket.MSG_PEEK)
+                except BlockingIOError:
+                    time.sleep(0.01)
+                    continue
+                if chunk:
+                    sock.settimeout(3)
+                    return
+            raise Fail("response did not start")
+
+        def finish(sock, srv):
+            try:
+                sock.settimeout(3)
+                status, _hdrs, body, rest = read_http(sock)
+                if status != 200 or len(body) < 8000:
+                    raise Fail("json %s len %s" % (status, len(body)))
+                status, hdrs, _body, rest = read_http(sock, rest)
+                if status != 101 or hdrs.get(b"sec-websocket-accept", b"").decode() != RFC_ACCEPT:
+                    raise Fail("upgrade %s" % status)
+                if rest:
+                    raise Fail("bytes after 101 %r" % rest[:40])
+                sock.sendall(mask_frame(True, 0x1, b"parked"))
+                op, payload = recv_frame(sock)
+                if op != 0x1 or payload != b"parked":
+                    raise Fail("echo %s %r" % (op, payload))
+                sock.close()
+            finally:
+                if srv.stop() != 0:
+                    raise Fail("server exit")
+
+        srv = Srv(json_bin, ["--dataset", dataset])
+        sock = connect_clamped(srv.port)
+        sock.sendall(get + up)
+        finish(sock, srv)
+
+        srv = Srv(json_bin, ["--dataset", dataset])
+        sock = connect_clamped(srv.port)
+        sock.sendall(get)
+        wait_started(sock)
+        sock.sendall(up)
+        finish(sock, srv)
+
     def tiny_fragments():
         srv = Srv(json_bin, ["--dataset", dataset])
         try:
@@ -500,6 +566,7 @@ def main():
     check("handshake-and-refusals", rfc_and_refusals)
     check("messages", messages)
     check("keep-alive-and-neighbors", keep_alive_and_neighbors)
+    check("parked-upgrade", parked_upgrade)
     check("tiny-fragments", tiny_fragments)
     check("config", no_option_and_flags)
 

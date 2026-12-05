@@ -136,7 +136,9 @@ The main host (`c/host.c`, poll, kqueue, or epoll) can serve one
 plain-TCP path the same way. `ws_path` is off unless the process
 sets it (`--ws-path` or `MURO_HTTP_WS_PATH`). A request on that path
 with `Upgrade: websocket` is handed to this engine after any earlier
-HTTP/1.1 response on the connection has been written. Anything else,
+HTTP/1.1 response on the connection has been written. Bytes of that
+upgrade that arrive while the response is still being written are
+held and scanned again when the connection is quiet. Anything else,
 including that path with no upgrade, stays on the HTTP/1.1 step.
 A TLS listener ignores the path. The idle rule is the host's
 `idle_ms`: the TCP connection closes, and no Close 1001 is sent.

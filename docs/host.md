@@ -527,12 +527,17 @@ that leaves it unset is unchanged. The path starts with `/`, it is
 at most 256 bytes, and it has no space, no control byte, and no `?`
 or `#`. An empty or invalid path makes `muro_http_serve` return -1.
 
-After the preface check has chosen HTTP/1.1, and only when the step
-is in read or idle with nothing left to write, the host looks at the
+After the preface check has chosen HTTP/1.1, the host looks at the
 bytes already read. The first complete request whose path equals the
 configured path and whose `Upgrade` field is `websocket` is the
 upgrade. Earlier complete requests on that connection are answered
-as HTTP/1.1. The upgrade and any bytes after it go to `c/host_ws.c`.
+as HTTP/1.1. If a response is still being written, the upgrade is
+set aside and taken when that response has left the socket, including
+when it arrived in the same segment as the request in front of it or
+in a later segment while the write was parked. The host looks again
+whenever the connection is quiet: after a write finishes, after the
+step is driven, and after a held tail is released. The upgrade and
+any bytes after it go to `c/host_ws.c`.
 The books there own the handshake, framing, masking, fragmentation,
 Close, Ping, Pong, and UTF-8. The host reads, writes, and applies
 backpressure. After each successful read it delivers every complete

@@ -154,6 +154,9 @@ typedef struct Slot {
      has been written. Not part of the step's in_len. */
   uint8_t *ws_hold;
   size_t ws_hold_len;
+  /* The peer closed while those bytes were still held. ws_enter
+     applies it once, then clears it. */
+  int ws_peer_eof;
 } Slot;
 
 typedef struct Server {
@@ -1154,6 +1157,8 @@ static void ws_pump(Server *sv, Slot *s) {
 static int ws_enter(Server *sv, Slot *s, const uint8_t *buf, size_t n) {
   WsConn *c;
   int took;
+  int peer_eof = s->ws_peer_eof;
+  s->ws_peer_eof = 0;
   c = calloc(1, sizeof *c);
   if (!c) {
     close_slot(sv, s);
@@ -1182,6 +1187,10 @@ static int ws_enter(Server *sv, Slot *s, const uint8_t *buf, size_t n) {
     }
   }
   ws_pump(sv, s);
+  if (s->used && peer_eof && s->ws) {
+    ws_conn_eof(s->ws);
+    ws_flush(sv, s);
+  }
   return s->used ? 0 : -1;
 }
 
@@ -1201,40 +1210,49 @@ static void ws_finish_hold(Server *sv, Slot *s) {
   free(hold);
 }
 
-/* 1 when the caller must not drive the step. The upgrade is taken
-   only at a request boundary. Bytes in front of it stay on the step
-   until that response has left the socket. */
-static int ws_prepare(Server *sv, Slot *s, int peer_eof) {
+/* Move a complete upgrade off the step buffer onto ws_hold.
+   1 when the buffer held only that upgrade (in_len is now 0).
+   0 when there is nothing to move, or a prefix request remains.
+   -1 when the slot was closed.
+   Quiet is not required. A response still going out must not see
+   these bytes when it finishes and the step parses whatever is left. */
+static int ws_snip(Server *sv, Slot *s) {
   uint8_t *p = NULL;
   size_t len = 0;
   size_t cap = 0;
   size_t off;
-  if (!ws_enabled(sv) || s->app != 1 || s->ws_hold || !ws_http_quiet(s)) return 0;
+  uint8_t *hold;
+  if (!s->used || !ws_enabled(sv) || s->app != 1 || s->ws_hold) return 0;
   muro_http_step_recv(&s->step, &p, &len, &cap);
   (void)cap;
   if (!p || len == 0) return 0;
   off = ws_upgrade_off(p, len, sv->ws_path);
   if (off >= len) return 0;
-  if (off == 0) {
-    if (ws_enter(sv, s, p, len) == 0 && peer_eof) {
-      ws_conn_eof(s->ws);
-      ws_flush(sv, s);
-    }
-    if (s->used) sync_watch(sv, s);
-    return 1;
+  hold = malloc(len - off);
+  if (!hold) {
+    close_slot(sv, s);
+    return -1;
   }
-  {
-    uint8_t *hold = malloc(len - off);
-    if (!hold) {
-      close_slot(sv, s);
-      return 1;
-    }
-    memcpy(hold, p + off, len - off);
-    s->ws_hold = hold;
-    s->ws_hold_len = len - off;
-    muro_http_step_set_in_len(&s->step, off);
-    return 0;
-  }
+  memcpy(hold, p + off, len - off);
+  s->ws_hold = hold;
+  s->ws_hold_len = len - off;
+  muro_http_step_set_in_len(&s->step, off);
+  return off == 0 ? 1 : 0;
+}
+
+/* Snip, then enter when the connection is quiet and nothing remains
+   in front of the upgrade.
+   1 when the caller must not feed BYTES to the step: the socket is a
+   WebSocket now, or the buffer was only an upgrade and those bytes
+   stay held until the response in front of them has left. */
+static int ws_consider(Server *sv, Slot *s) {
+  int only;
+  if (!s->used) return 1;
+  only = ws_snip(sv, s);
+  if (!s->used) return 1;
+  ws_finish_hold(sv, s);
+  if (!s->used || s->app == APP_WS) return 1;
+  return only ? 1 : 0;
 }
 
 static void ws_readable(Server *sv, Slot *s, int hangup) {
@@ -1312,15 +1330,15 @@ static void resume_write(Server *sv, Slot *s) {
     if (fr == 1) fr = tail_finish(sv, s);
     if (fr <= 0) {
       if (s->used) {
-        ws_finish_hold(sv, s);
-        sync_watch(sv, s);
+        ws_consider(sv, s);
+        if (s->used) sync_watch(sv, s);
       }
       return;
     }
   }
   if (!s->used || !s->pend || s->pend_len == 0) {
-    if (s->used && s->ws_hold) {
-      ws_finish_hold(sv, s);
+    if (s->used) {
+      ws_consider(sv, s);
       if (s->used) sync_watch(sv, s);
     }
     return;
@@ -1345,10 +1363,13 @@ static void resume_write(Server *sv, Slot *s) {
   s->pend_len = 0;
   s->pend_interim = 0;
   s->pend_cont = 0;
+  /* Pull a pipelined upgrade out before the finished response lets
+     the step parse whatever is still buffered. */
+  if (ws_snip(sv, s) < 0 || !s->used) return;
   drive(sv, s, &in);
   if (s->used) {
-    ws_finish_hold(sv, s);
-    sync_watch(sv, s);
+    ws_consider(sv, s);
+    if (s->used) sync_watch(sv, s);
   }
 }
 
@@ -1462,15 +1483,26 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
     }
     s->app = 1;
   }
-  if (s->app == 1 && ws_prepare(sv, s, hit_eof || hangup)) return;
+  if (s->app == 1) {
+    int peer = hit_eof || hangup;
+    /* A close that arrives with the upgrade has to survive until the
+       response in front of it has left. The step handles a close on
+       its own request, so drop the flag when nothing was held. */
+    if (peer) s->ws_peer_eof = 1;
+    if (ws_consider(sv, s)) {
+      if (s->used) sync_watch(sv, s);
+      return;
+    }
+    if (peer && s->used && !s->ws_hold) s->ws_peer_eof = 0;
+  }
   s->deadline = 0;
   memset(&in, 0, sizeof in);
   in.kind = (hit_eof || hangup) ? MURO_STEP_PEER_CLOSED : MURO_STEP_BYTES;
   in.empty_before = fresh;
   drive(sv, s, &in);
   if (s->used) {
-    ws_finish_hold(sv, s);
-    sync_watch(sv, s);
+    ws_consider(sv, s);
+    if (s->used) sync_watch(sv, s);
   }
 }
 
@@ -1540,11 +1572,25 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
   }
   /* An idle preface prefix is not HTTP/2: same as the EOF path. */
   if (s->app == APP_PROBE) s->app = 1;
+  if (s->app == 1) {
+    int skip = ws_consider(sv, s);
+    if (!s->used) return;
+    if (skip) {
+      /* Enter armed a fresh deadline. A hold that is not quiet yet
+         must not leave a deadline in the past and spin the timer. */
+      if (s->app != APP_WS) s->deadline = 0;
+      sync_watch(sv, s);
+      return;
+    }
+  }
   s->deadline = 0;
   memset(&in, 0, sizeof in);
   in.kind = MURO_STEP_NOW;
   drive(sv, s, &in);
-  if (s->used) sync_watch(sv, s);
+  if (s->used) {
+    ws_consider(sv, s);
+    if (s->used) sync_watch(sv, s);
+  }
 }
 
 /* These servers do not call muro_http_body_read while the image is
@@ -1654,6 +1700,8 @@ static int adopt_fd(Server *sv, int fd) {
   memset(&in, 0, sizeof in);
   in.kind = MURO_STEP_ACCEPTED;
   drive(sv, s, &in);
+  if (!s->used) return -1;
+  ws_consider(sv, s);
   if (!s->used) return -1;
   sync_watch(sv, s);
   if (sv->fatal) return -1;
