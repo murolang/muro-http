@@ -75,9 +75,14 @@ static int grow(uint8_t **buf, size_t *cap, size_t need) {
   return 0;
 }
 
+/* The scan frontier is an index into rbuf. Any change to rpos, or a
+   compacting move of the bytes, makes those indexes stale. */
+static void ingress_forget(WsConn *c) { c->scan_live = 0; }
+
 static void drop_input(WsConn *c) {
   c->rlen = c->rpos = 0;
   c->done = 0;
+  ingress_forget(c);
 }
 
 static muro__slice sl(const uint8_t *p, size_t n) { return muro__slice_of(p, n); }
@@ -155,28 +160,52 @@ static int message_too_big(size_t base, uint64_t len, size_t max_message) {
   return 0;
 }
 
+/* Remember where the room scan stopped so the next call does not walk
+   the complete frames again. off and mlen are the scan cursor. */
+static size_t ingress_stop(WsConn *c, size_t anchor, size_t anchor_mlen, size_t off, size_t mlen,
+                           size_t room) {
+  c->scan_live = 1;
+  c->scan_anchor = anchor;
+  c->scan_anchor_mlen = anchor_mlen;
+  c->scan_off = off;
+  c->scan_mlen = mlen;
+  return room;
+}
+
 /* Room for frames beginning at off, with the current reassembled
    message length mlen. 0 means the next header already refuses the
-   frame or the payload would exceed the limit. */
-static size_t frame_ingress_room(const WsConn *c, size_t off, size_t mlen) {
+   frame or the payload would exceed the limit. Complete frames are
+   skipped from the saved frontier, so a long run of tiny frames is
+   linear in the number of frames. */
+static size_t frame_ingress_room(WsConn *c, size_t off, size_t mlen) {
+  size_t anchor = off;
+  size_t anchor_mlen = mlen;
+  if (c->scan_live && c->scan_anchor == anchor && c->scan_anchor_mlen == anchor_mlen &&
+      c->scan_off >= off && c->scan_off <= c->rlen) {
+    off = c->scan_off;
+    mlen = c->scan_mlen;
+  }
   for (;;) {
     Head h;
     size_t avail = c->rlen - off;
     uint64_t code = 0;
     uint64_t need;
     int r;
-    if (avail == 0) return WS_MAX_HEADER;
+    if (avail == 0) return ingress_stop(c, anchor, anchor_mlen, off, mlen, WS_MAX_HEADER);
+    c->ingress_scanned += avail < (size_t)WS_MAX_HEADER ? avail : (size_t)WS_MAX_HEADER;
     r = look_head(c->rbuf + off, avail, c->cfg.max_frame, &h, &code);
-    if (r == 0) return WS_MAX_HEADER - avail;
-    if (r < 0) return 0;
-    if (h.hlen > avail) return h.hlen - avail;
+    if (r == 0) return ingress_stop(c, anchor, anchor_mlen, off, mlen, WS_MAX_HEADER - avail);
+    if (r < 0) return ingress_stop(c, anchor, anchor_mlen, off, mlen, 0);
+    if (h.hlen > avail) return ingress_stop(c, anchor, anchor_mlen, off, mlen, h.hlen - avail);
     if (!ws_frame_isControl(h.op)) {
       size_t base = (h.op == ws_frame_muro__tag_Op_opCont) ? mlen : 0;
-      if (message_too_big(base, h.len, c->cfg.max_message)) return 0;
+      if (message_too_big(base, h.len, c->cfg.max_message))
+        return ingress_stop(c, anchor, anchor_mlen, off, mlen, 0);
     }
     need = (uint64_t)h.hlen + h.len;
-    if (need < h.len) return 0;
-    if (need > (uint64_t)avail) return (size_t)(need - avail);
+    if (need < h.len) return ingress_stop(c, anchor, anchor_mlen, off, mlen, 0);
+    if (need > (uint64_t)avail)
+      return ingress_stop(c, anchor, anchor_mlen, off, mlen, (size_t)(need - avail));
     if (!ws_frame_isControl(h.op)) {
       if (h.op != ws_frame_muro__tag_Op_opCont) mlen = 0;
       mlen += (size_t)h.len;
@@ -191,7 +220,7 @@ static size_t frame_ingress_room(const WsConn *c, size_t off, size_t mlen) {
    refuses the frame. 0 means stop. During the handshake, the request
    is capped at max_request; bytes past a complete request are frames
    and use the frame cap. */
-static size_t ingress_room(const WsConn *c) {
+static size_t ingress_room(WsConn *c) {
   if (c->state == WS_CLOSED) return 0;
   if (c->state == WS_HANDSHAKE) {
     muro__slice s = sl(c->rbuf + c->rpos, c->rlen - c->rpos);
@@ -224,6 +253,7 @@ int ws_conn_input(WsConn *c, const uint8_t *p, size_t n) {
     size_t want, take;
     if (c->rpos > 0 && c->rpos == c->rlen) {
       c->rpos = c->rlen = 0;
+      ingress_forget(c);
     }
     want = ingress_room(c);
     if (want == 0) break;
@@ -236,6 +266,7 @@ int ws_conn_input(WsConn *c, const uint8_t *p, size_t n) {
       memmove(c->rbuf, c->rbuf + c->rpos, c->rlen - c->rpos);
       c->rlen -= c->rpos;
       c->rpos = 0;
+      ingress_forget(c);
     }
     if (grow(&c->rbuf, &c->rcap, c->rlen + take) < 0) {
       fail_hard(c);
@@ -251,6 +282,8 @@ int ws_conn_input(WsConn *c, const uint8_t *p, size_t n) {
 }
 
 size_t ws_conn_rbuf_cap(const WsConn *c) { return c ? c->rcap : 0; }
+
+uint64_t ws_conn_ingress_scanned(const WsConn *c) { return c ? c->ingress_scanned : 0; }
 
 /* ---------------------------------------------------------------- */
 /* Frames out. Encoding is host work: the server never masks. */
@@ -577,7 +610,44 @@ static int handshake(WsConn *c) {
   }
   /* Bytes past the request are the first frames. */
   c->rpos += (size_t)end;
+  ingress_forget(c);
   return 0;
+}
+
+size_t ws_upgrade_off(const uint8_t *buf, size_t n, const char *path) {
+  size_t off = 0;
+  size_t plen;
+  if (!path || !path[0] || (!buf && n > 0)) return n;
+  plen = strlen(path);
+  while (off < n) {
+    muro__slice s = sl(buf + off, n - off);
+    Status st;
+    uint64_t end;
+    int match = 0;
+    st = statusOf(s);
+    if (st != muro__tag_Status_statuszdok) {
+      muro_http_reset();
+      return n;
+    }
+    end = framedEnd(s);
+    if (end == 0 || end > s.n) {
+      muro_http_reset();
+      return n;
+    }
+    {
+      muro__slice req = sl(s.p, (size_t)end);
+      muro__slice pv = pathView(req);
+      Field up;
+      field_join(req, "upgrade", &up);
+      if (pv.n == plen && pv.p && memcmp(pv.p, path, plen) == 0 &&
+          ws_up_isUpgrade(sl(up.v, up.n)))
+        match = 1;
+    }
+    muro_http_reset();
+    if (match) return off;
+    off += (size_t)end;
+  }
+  return n;
 }
 
 /* ---------------------------------------------------------------- */
@@ -778,6 +848,7 @@ int ws_conn_next(WsConn *c, WsMessage *msg) {
     unmask(pay, h.key, pre, n);
     c->done = 0;
     c->rpos += h.hlen + n;
+    ingress_forget(c);
     if (ws_frame_isControl(h.op)) {
       if (h.op == ws_frame_muro__tag_Op_opPing) {
         /* Answer until a Close has been received (RFC 6455 5.5.2). */

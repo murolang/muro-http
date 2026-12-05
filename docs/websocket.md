@@ -132,6 +132,27 @@ HTTP/1.1, and one that offers only `h2` is rejected with
 `no_application_protocol` (RFC 7301). A client that offers no ALPN is
 served HTTP/1.1. RFC 8441 is not served.
 
+The main host (`c/host.c`, poll, kqueue, or epoll) can serve one
+plain-TCP path the same way. `ws_path` is off unless the process
+sets it (`--ws-path` or `MURO_HTTP_WS_PATH`). A request on that path
+with `Upgrade: websocket` is handed to this engine after any earlier
+HTTP/1.1 response on the connection has been written. Bytes of that
+upgrade that arrive while the response is still being written are
+held and scanned again when the connection is quiet. Anything else,
+including that path with no upgrade, stays on the HTTP/1.1 step.
+A TLS listener ignores the path. The idle rule is the host's
+`idle_ms`. After the opening handshake, an idle timeout sends Close
+1001 (`idle timeout`) and waits 2 seconds before the TCP connection
+closes. A stall before the handshake finishes drops the connection
+with no Close frame. `--ws-max-message` (`MURO_HTTP_WS_MAX_MESSAGE`)
+caps each message and each frame. The default is 67108864 bytes.
+A message over the cap is refused with Close 1009 before the payload
+is buffered.
+`examples/json/json.c` sets the path to `/ws` and echoes each text
+or binary message as one frame of the same opcode.
+`make c-ws-autobahn-main` runs this fuzzingclient against that route.
+`c/muro-ws-echo` and `make c-ws-autobahn` are unchanged.
+
 `make c-ws-check` (part of `make c-check`) checks that the generated
 WebSocket books neither call the operating system nor allocate, runs
 `c/test_ws` (scripted bytes fed whole, one octet at a time, and in

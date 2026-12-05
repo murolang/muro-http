@@ -9,11 +9,12 @@ ALL_CFLAGS = $(CFLAGS) $(DEPFLAGS)
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
-.PHONY: all c-check c-ws-check c-ws-sanitize c-ws-autobahn c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec
+.PHONY: all c-check c-ws-check c-ws-sanitize c-ws-autobahn c-ws-autobahn-main c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec
 
-# HTTPS is opt-in for the link: only the -tls targets compile
-# c/host_tls.c and link OpenSSL. Plain binaries do not. c-check builds
-# the -tls servers so the HTTP/2 ALPN tests run. pkg-config is the
+# c/host_tls.c and libssl are linked only by the -tls targets.
+# Plain binaries link libcrypto: c/host_ws.c computes
+# Sec-WebSocket-Accept. c-check builds the -tls servers so the
+# HTTP/2 ALPN tests run. pkg-config is the
 # usual discovery. A Homebrew prefix fills in when pkg-config has
 # nothing, which is the macOS layout. Override either variable when
 # both are wrong, e.g. OPENSSL_LIBS="-lssl -lcrypto".
@@ -174,7 +175,7 @@ c/json.o: examples/json/json.c examples/json/json_arena.h c/muro_http.h
 CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o
 # HTTP/2 books plus the connection engine. No OpenSSL in these objects.
 H2OBJS = c/host_h2.o c/h2.o c/hpack.o c/h2sem.o
-HOST_COMMON = c/host.o c/host_poll.o c/host_timer.o c/host_render.o c/host_date.o c/host_stream.o c/h2c.o c/host_gzip.o c/render.o $(H2OBJS) $(CORE)
+HOST_COMMON = c/host.o c/host_poll.o c/host_timer.o c/host_render.o c/host_date.o c/host_stream.o c/h2c.o c/host_gzip.o c/render.o $(H2OBJS) $(CORE) c/host_ws.o $(WSBOOKS)
 
 c/host_gzip.o: c/host_gzip.c c/host_gzip.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/host_gzip.c
@@ -281,6 +282,12 @@ c-ws-sanitize:
 c-ws-autobahn: c/muro-ws-echo
 	bash c/ws_autobahn.sh c/muro-ws-echo
 
+# The same fuzzingclient against the plain JSON server's /ws.
+# --idle-ms matches the poll echo server's window. The JSON server's
+# own default idle is shorter than a full Autobahn run needs.
+c-ws-autobahn-main: c/muro-json
+	bash c/ws_autobahn.sh c/muro-json --path /ws -- --dataset examples/json/dataset.json --idle-ms 60000
+
 # Same host as c/host_h2.o, plus allocation-failure hooks. The macro
 # is not defined on the server objects.
 c/host_h2_test.o: c/host_h2.c c/host_h2.h
@@ -329,19 +336,19 @@ c/test_hello: c/test_hello.o
 	$(CC) $(LDFLAGS) -o $@ c/test_hello.o
 
 c/test_serve: c/test_serve.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_serve.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_serve.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/test_workers: c/test_workers.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_workers.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_workers.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/test_transport: c/test_transport.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_transport.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_transport.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-httpd: c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST) $(ZLIB_LIBS) -lsqlite3
+	$(CC) $(LDFLAGS) -o $@ c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) -lsqlite3
 
 c/muro-hello: c/hello.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/hello.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 # c/step_book.c compiled with -DMURO_STEP_BOOK exports muro_http_step
 # and the rest of the step API. c/step_book.o (no macro) is the same
@@ -351,25 +358,25 @@ c/step_book_host.o: c/step_book.c c/step_book.h c/step.h c/host_render.h c/host_
 	$(CC) $(ALL_CFLAGS) -DMURO_STEP_BOOK -c -o $@ c/step_book.c
 
 c/test_book_host: c/test_book_host.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_book_host.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_book_host.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/test_delay_host: c/test_delay_host.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_delay_host.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_delay_host.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/test_delay_host_ref: c/test_delay_host.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_delay_host.o $(REF_HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_delay_host.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/test_pull_end: c/test_pull_end.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_pull_end.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_pull_end.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/test_pull_end_ref: c/test_pull_end.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_pull_end.o $(REF_HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_pull_end.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-stream: c/stream.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/stream.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/stream.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-json: c/json.o c/json_arena.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/json.o c/json_arena.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/json.o c/json_arena.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/test_http11: c/test_http11.o
 	$(CC) $(LDFLAGS) -o $@ c/test_http11.o
@@ -378,20 +385,20 @@ c/test_pipebatch: c/test_pipebatch.o
 	$(CC) $(LDFLAGS) -o $@ c/test_pipebatch.o
 
 c/test_step: c/mem_adapter.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/test_step_ref: c/mem_adapter.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(REF_HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 # The reference servers: the same programs on the handwritten step.
 c/muro-hello-ref: c/hello.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello.o $(REF_HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/hello.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-count: c/count.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/count.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/count.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-count-ref: c/count.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/count.o $(REF_HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/count.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 # The book defines onBufV, the clock-free read verdict. Rename that
 # definition so every call, including the one in onBuf, goes through
@@ -410,7 +417,7 @@ c/step_slice_memo.o: c/step_slice_memo.c c/generated/step_slice.h c/shim.h
 # adapter and the slice. Links REF_HOST, plus the adapter without
 # -DMURO_STEP_BOOK so the two do not collide.
 c/test_step_slice: c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 # TLS builds. Same host and book objects as the plain servers. The
 # transport is chosen at run time: no --tls-cert, no TLS.
@@ -436,7 +443,7 @@ c/test_gzip.o: c/test_gzip.c c/host_gzip.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/test_gzip.c
 
 c/test_gzip: c/test_gzip.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_gzip.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_gzip.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/count_tls.o: examples/count/count.c c/host_tls.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/count/count.c
@@ -463,7 +470,7 @@ c/test_static_cache: c/test_static_cache.o c/static_cache.o
 	$(CC) $(LDFLAGS) -o $@ c/test_static_cache.o c/static_cache.o
 
 c/muro-static: c/static.o c/static_serve.o c/static_http.o c/static_cache.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/static.o c/static_serve.o c/static_http.o c/static_cache.o $(HOST) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/static.o c/static_serve.o c/static_http.o c/static_cache.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-static-tls: c/static_tls.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/static_tls.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
@@ -561,6 +568,7 @@ c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/tes
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-tls c/muro-hello
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-ref-tls c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_json_arena.py c/muro-json c/muro-json-tls examples/json/dataset.json
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_ws_host.py c/muro-json c/muro-hello examples/json/dataset.json
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_arena.py c/muro-arena examples/json/dataset.json
 	sh c/test_h2c_curl.sh c/muro-json examples/json/dataset.json
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_delay.py c/muro-json examples/json/dataset.json

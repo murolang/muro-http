@@ -6,6 +6,10 @@
 #   bash c/ws_autobahn.sh c/muro-ws-echo                       # docker
 #   WSTEST=/path/to/wstest bash c/ws_autobahn.sh c/muro-ws-echo  # local wstest
 #   AUTOBAHN_CASES='["1.*","2.*"]' bash c/ws_autobahn.sh c/muro-ws-echo
+#   bash c/ws_autobahn.sh c/muro-json --path /ws -- --dataset examples/json/dataset.json
+#
+# --path is appended to the ws:// URL (include the leading slash).
+# Arguments after -- are passed to the server.
 #
 # Cases 12.* and 13.* (permessage-deflate) are excluded: no extension
 # is negotiated. The full report is left in $AUTOBAHN_OUT (default
@@ -14,7 +18,32 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SERVER="$(cd "$(dirname "${1:-c/muro-ws-echo}")" && pwd)/$(basename "${1:-c/muro-ws-echo}")"
+BIN="${1:-c/muro-ws-echo}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+WS_PATH=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --path)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "autobahn: --path needs a value" >&2
+        exit 1
+      fi
+      WS_PATH="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      echo "autobahn: unknown argument $1" >&2
+      exit 1
+      ;;
+  esac
+done
+SERVER="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 OUT="${AUTOBAHN_OUT:-$ROOT/c/autobahn-out}"
 IMAGE="${AUTOBAHN_IMAGE:-crossbario/autobahn-testsuite:25.10.1}"
 CASES="${AUTOBAHN_CASES:-[\"*\"]}"
@@ -56,7 +85,7 @@ if [[ -z "$WSTEST" && "$(uname -s)" == Darwin ]]; then
   DOCKER_HOST_NET=0
 fi
 
-"$SERVER" --bind "$BIND" --port 0 >"$OUT/server.out" 2>"$OUT/server.err" &
+"$SERVER" --bind "$BIND" --port 0 "$@" >"$OUT/server.out" 2>"$OUT/server.err" &
 pid=$!
 port=""
 for _ in $(seq 1 200); do
@@ -66,7 +95,7 @@ for _ in $(seq 1 200); do
   sleep 0.05
 done
 if [[ -z "$port" ]]; then
-  echo "autobahn: muro-ws-echo did not start" >&2
+  echo "autobahn: server did not start" >&2
   cat "$OUT/server.err" >&2
   exit 1
 fi
@@ -74,14 +103,14 @@ fi
 cat >"$OUT/fuzzingclient.json" <<JSON
 {
   "outdir": "./reports",
-  "servers": [{ "agent": "muro-http", "url": "ws://${URL_HOST}:${port}" }],
+  "servers": [{ "agent": "muro-http", "url": "ws://${URL_HOST}:${port}${WS_PATH}" }],
   "cases": ${CASES},
   "exclude-cases": ${EXCLUDE},
   "exclude-agent-cases": {}
 }
 JSON
 
-echo "autobahn: muro-ws-echo on port $port; running fuzzingclient..."
+echo "autobahn: server on port $port path ${WS_PATH:-/}; running fuzzingclient..."
 if [[ -n "$WSTEST" ]]; then
   (cd "$OUT" && "$WSTEST" -m fuzzingclient -s fuzzingclient.json >"$OUT/wstest.log" 2>&1)
 else
@@ -96,13 +125,23 @@ else
   fi
 fi
 
-python3 - "$OUT/reports/index.json" <<'PY'
-import collections, json, sys
-idx = json.load(open(sys.argv[1]))
+python3 - "$OUT/reports/index.json" "$OUT/wstest.log" <<'PY'
+import collections, json, re, sys
+idx_path, log_path = sys.argv[1], sys.argv[2]
+idx = json.load(open(idx_path))
 bad = 0
 if not idx or not any(idx.values()):
     print("autobahn: no results (see wstest.log)", file=sys.stderr)
     sys.exit(1)
+log = open(log_path, errors="replace").read()
+fails = re.findall(r"^Connection to .* failed.*$", log, re.M)
+planned = None
+m = re.search(r"^Cases = (\[.*\])\s*$", log, re.M)
+if m:
+    try:
+        planned = json.loads(m.group(1).replace("'", '"'))
+    except json.JSONDecodeError:
+        planned = None
 for agent, cases in idx.items():
     counts = collections.Counter(c["behavior"] for c in cases.values())
     close = collections.Counter(c["behaviorClose"] for c in cases.values())
@@ -124,5 +163,16 @@ for agent, cases in idx.items():
                  if c["behavior"] in ("OK", "INFORMATIONAL")
                  and c["behaviorClose"] in ("OK", "INFORMATIONAL"))
     print(f"  passed {passed}/{total}, failed {total - passed}")
+    if planned is not None and total < len(planned):
+        missing = [c for c in planned if c not in cases]
+        print(f"  incomplete: {total} of {len(planned)} planned cases", file=sys.stderr)
+        if missing:
+            extra = "..." if len(missing) > 20 else ""
+            print("  missing: " + ", ".join(missing[:20]) + extra, file=sys.stderr)
+        bad += 1
+if fails:
+    for line in fails:
+        print("autobahn: " + line, file=sys.stderr)
+    bad += 1
 sys.exit(1 if bad else 0)
 PY
