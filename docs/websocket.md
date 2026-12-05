@@ -141,7 +141,10 @@ upgrade that arrive while the response is still being written are
 held and scanned again when the connection is quiet. Anything else,
 including that path with no upgrade, stays on the HTTP/1.1 step.
 A TLS listener ignores the path. The idle rule is the host's
-`idle_ms`: the TCP connection closes, and no Close 1001 is sent.
+`idle_ms`. After the opening handshake, an idle timeout sends Close
+1001 (`idle timeout`) and waits 2 seconds before the TCP connection
+closes. A stall before the handshake finishes drops the connection
+with no Close frame.
 `examples/json/json.c` sets the path to `/ws` and echoes each text
 or binary message as one frame of the same opcode.
 `make c-ws-autobahn-main` runs this fuzzingclient against that route.

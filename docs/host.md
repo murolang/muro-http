@@ -559,8 +559,11 @@ A TLS listener ignores `ws_path`. WebSocket is not served on it.
 
 An open WebSocket uses the same `idle_ms` window as any other
 connection. The window refreshes when input is accepted or a write
-makes progress. When it expires the TCP connection closes. No Close
-1001 is sent. On SIGINT or SIGTERM, a WebSocket with nothing queued
+makes progress. When it expires the host sends Close 1001 with
+reason `idle timeout` and waits 2 seconds for the peer's Close
+before it drops the TCP connection. A connection that has not
+finished the opening handshake is dropped with no Close frame.
+On SIGINT or SIGTERM, a WebSocket with nothing queued
 and no unread bytes is idle and closes at once. One that still has
 output queued, or unread bytes, is not idle. A full idle window with
 no write progress still closes it.

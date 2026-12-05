@@ -9,7 +9,8 @@ JSON server loads. The checks are one listener: the RFC sample
 handshake, refused upgrades, text and binary echo, sixteen frames in
 one send, a fragmented message, Ping, Close, invalid UTF-8, an
 oversize frame, a keep-alive GET before the upgrade, an upgrade
-that arrives while a large response is still parked, a 1 MiB
+that arrives while a large response is still parked, Close 1001
+on idle, a 1 MiB
 message in 64-byte fragments, /ws without Upgrade, and HTTP/1.1
 plus cleartext HTTP/2 while a WebSocket stays open. A server with
 no path ignores Upgrade. --ws-path and MURO_HTTP_WS_PATH name a
@@ -533,6 +534,35 @@ def main():
         sock.sendall(up)
         finish(sock, srv)
 
+    def idle_close():
+        srv = Srv(json_bin, ["--dataset", dataset, "--idle-ms", "400"])
+        try:
+            sock = handshake(srv.port)
+            sock.settimeout(3)
+            t0 = time.monotonic()
+            op, payload = recv_frame(sock)
+            dt = time.monotonic() - t0
+            if op != 0x8 or close_code(payload) != 1001 or not payload.endswith(b"idle timeout"):
+                raise Fail("close %s %r after %.3fs" % (op, payload, dt))
+            if dt < 0.2:
+                raise Fail("closed too soon %.3fs" % dt)
+            sock.settimeout(4)
+            t1 = time.monotonic()
+            try:
+                extra = sock.recv(64)
+            except socket.timeout:
+                raise Fail("stayed open after close")
+            if extra:
+                raise Fail("bytes after close %r" % extra)
+            wait = time.monotonic() - t1
+            print("idle-close frame %.3fs tcp %.3fs" % (dt, wait))
+            if wait < 1.0:
+                raise Fail("tcp dropped too soon %.3fs" % wait)
+            sock.close()
+        finally:
+            if srv.stop() != 0:
+                raise Fail("server exit")
+
     def tiny_fragments():
         srv = Srv(json_bin, ["--dataset", dataset])
         try:
@@ -567,6 +597,7 @@ def main():
     check("messages", messages)
     check("keep-alive-and-neighbors", keep_alive_and_neighbors)
     check("parked-upgrade", parked_upgrade)
+    check("idle-close", idle_close)
     check("tiny-fragments", tiny_fragments)
     check("config", no_option_and_flags)
 

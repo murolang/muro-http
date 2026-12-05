@@ -51,7 +51,9 @@ enum {
   /* Cleartext connection: the preface is not decided yet. */
   APP_PROBE = 3,
   /* Plain TCP, after the upgrade request left the HTTP/1.1 step. */
-  APP_WS = 4
+  APP_WS = 4,
+  /* After Close 1001, wait this long for the peer's Close. */
+  WS_CLOSE_WAIT_MS = 2000
 };
 
 static volatile sig_atomic_t stop_flag;
@@ -157,6 +159,9 @@ typedef struct Slot {
   /* The peer closed while those bytes were still held. ws_enter
      applies it once, then clears it. */
   int ws_peer_eof;
+  /* Idle timeout already queued Close 1001. The deadline is the
+     close window and must not be pushed back by later I/O. */
+  int ws_bye;
 } Slot;
 
 typedef struct Server {
@@ -1090,6 +1095,7 @@ static int ws_send_cb(void *ws, int op, const uint8_t *p, size_t n) {
 }
 
 static void ws_arm(Server *sv, Slot *s) {
+  if (s->ws_bye) return;
   s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
 }
 
@@ -1552,8 +1558,22 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
     s->body_idle = 1;
     return;
   }
-  /* Same idle window as HTTP/1.1. No Close 1001: the TCP connection closes. */
+  /* Same idle window as HTTP/1.1. An open socket gets Close 1001
+     and a short wait for the peer's Close. The opening handshake
+     has no Close to send, so that stall drops the TCP connection. */
   if (s->app == APP_WS) {
+    static const char why[] = "idle timeout";
+    if (s->ws && s->ws->state == WS_OPEN && !s->ws_bye) {
+      s->ws_bye = 1;
+      if (ws_conn_close(s->ws, WS_CLOSE_GOING_AWAY, why, sizeof why - 1) < 0) {
+        close_slot(sv, s);
+        return;
+      }
+      s->deadline = now + (uint64_t)WS_CLOSE_WAIT_MS;
+      ws_flush(sv, s);
+      if (s->used) sync_watch(sv, s);
+      return;
+    }
     close_slot(sv, s);
     return;
   }
@@ -2021,7 +2041,10 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "the WebSocket engine. Any other request, including that path\n"
           "without the upgrade, stays HTTP/1.1. A TLS listener ignores\n"
           "the path. An open WebSocket uses the same idle-ms window.\n"
-          "When it expires the TCP connection closes, with no Close frame.\n"
+          "When it expires the host sends Close 1001 (\"idle timeout\")\n"
+          "and waits 2 seconds for the peer's Close before it drops the\n"
+          "TCP connection. A stall before the opening handshake finishes\n"
+          "drops the connection with no Close frame.\n"
           "The default bind host is 127.0.0.1. One worker is one process.\n"
           "max-connections is per worker. SIGINT and SIGTERM stop\n"
           "accepting, finish an in-flight request, and close idle\n"
