@@ -120,6 +120,28 @@ def run_fail(binary, args, timeout=3):
     return proc.returncode, out, err
 
 
+def affinity_count():
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 1
+    if n < 1:
+        n = 1
+    if n > 64:
+        n = 64
+    return n
+
+
+def child_pids(pid):
+    listed = subprocess.run(
+        ["pgrep", "-P", str(pid)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    if listed.returncode not in (0, 1):
+        raise Fail("pgrep -P %s exited %s" % (pid, listed.returncode))
+    return [int(x) for x in listed.stdout.split()]
+
+
 class Srv:
     def __init__(self, binary, ports, cert, key, dataset, static_dir, workers=1):
         self.ports = ports
@@ -548,14 +570,10 @@ def main():
             ports2 = [free_port() for _ in range(4)]
             srv2 = Srv(binary, ports2, cert, key, dataset_path, static_dir)
             try:
-                listed = subprocess.run(
-                    ["pgrep", "-P", str(srv2.proc.pid)],
-                    stdout=subprocess.PIPE, text=True,
-                )
-                kids = listed.stdout.split()
-                if listed.returncode not in (0, 1) or len(kids) < 1:
+                kids = child_pids(srv2.proc.pid)
+                if len(kids) < 1:
                     raise Fail("no children")
-                os.kill(int(kids[0]), signal.SIGKILL)
+                os.kill(kids[0], signal.SIGKILL)
                 try:
                     rc = srv2.proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -571,9 +589,27 @@ def main():
         check("listener death", child_dies)
 
         def workers_default():
+            want = affinity_count()
             ports3 = [free_port() for _ in range(4)]
             srv3 = Srv(binary, ports3, cert, key, dataset_path, static_dir, workers=None)
             try:
+                deadline = time.time() + 5
+                counts = []
+                listeners = []
+                while time.time() < deadline:
+                    listeners = child_pids(srv3.proc.pid)
+                    counts = [len(child_pids(lid)) for lid in listeners]
+                    if len(listeners) == 4:
+                        if want == 1 and all(c == 0 for c in counts):
+                            break
+                        if want > 1 and all(c == want for c in counts):
+                            break
+                    time.sleep(0.05)
+                else:
+                    raise Fail(
+                        "affinity %d listeners %s worker children %s"
+                        % (want, listeners, counts)
+                    )
                 port = Port(ports3[0], "h1", cert, use_h2=False)
                 status, hdrs, body = port.req("GET", "/pipeline")
                 require(status, hdrs, body, 200, b"ok")
