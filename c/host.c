@@ -1238,7 +1238,7 @@ static int ws_prepare(Server *sv, Slot *s, int peer_eof) {
 }
 
 static void ws_readable(Server *sv, Slot *s, int hangup) {
-  uint8_t buf[16384];
+  uint8_t buf[65536];
   int got = 0;
   int hit_eof = 0;
   if (!s->ws) {
@@ -1258,7 +1258,10 @@ static void ws_readable(Server *sv, Slot *s, int hangup) {
       /* A short take is a frame the engine already refused, or a
          request that filled its cap. The rest is not kept. */
       if ((size_t)took < (size_t)n) break;
-      if ((size_t)n < sizeof buf && (!s->xc || !sv->xt || !sv->xt->pending(s->xc))) break;
+      /* Keep reading until EAGAIN so a burst of frames is drained
+         in this turn, the same way the poll echo server does. A
+         short read usually means the socket is empty, but more
+         bytes can arrive before the next wait. */
       continue;
     }
     if (n == 0) {
