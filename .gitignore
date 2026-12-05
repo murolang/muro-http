@@ -51,10 +51,12 @@ c/muro-json-tls
 /bench/h2o-hello/h2o-hello
 __pycache__/
 *.o
+*.d
 c/conn.patched.c
 c/step_slice.patched.c
 fuzz/step_fuzz
 fuzz/step_fuzz_ref
+fuzz/obj/
 fuzz/work/
 
 .muro-books-ok/

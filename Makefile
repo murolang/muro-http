@@ -1,7 +1,11 @@
 # Host objects and the emitted books. -include supplies muro__ALLOC.
 CC ?= cc
 OPT ?= -O2
+DEPFLAGS = -MMD -MP
 CFLAGS ?= -Wall -Wextra -Werror -std=c11 $(OPT) -D_GNU_SOURCE -I c -I c/generated -include c/shim.h
+# Appended in every compile recipe so a command-line CFLAGS= override
+# still writes .d files.
+ALL_CFLAGS = $(CFLAGS) $(DEPFLAGS)
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
@@ -50,7 +54,7 @@ ifeq ($(ZLIB_LIBS),)
 endif
 
 bench/loadgen: bench/loadgen.c
-	$(CC) -Wall -Wextra -Werror -std=c11 -O2 -o $@ bench/loadgen.c -pthread
+	$(CC) -Wall -Wextra -Werror -std=c11 -O2 $(DEPFLAGS) -o $@ bench/loadgen.c -pthread
 
 SAN_CFLAGS = -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE -I c -I c/generated -include c/shim.h -g -fno-omit-frame-pointer -fsanitize=address,undefined
 SAN_LDFLAGS = -fsanitize=address,undefined
@@ -58,10 +62,10 @@ SAN_LDFLAGS = -fsanitize=address,undefined
 all: c/muro-httpd c/muro-hello c/muro-stream c/muro-json c/muro-static c/muro-static-tls c/test_classify c/test_conn c/test_sess c/test_render c/test_e2e c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_scan_cache c/test_step_slice c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_static c/test_pull_end c/test_pull_end_ref
 
 c/%.o: c/%.c
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
 c/test_jwt.o c/test_body.o c/tag_pin.o c/test_store.o c/test_json.o c/test_e2e.o: c/%.o: c/%.c
-	$(CC) $(CFLAGS) $(CHALLENGE_INC) -c -o $@ $<
+	$(CC) $(ALL_CFLAGS) $(CHALLENGE_INC) -c -o $@ $<
 
 # The book defines scan and crlfEnd. Rename those definitions so every
 # call, including the ones in this file, goes through c/scan_cache.c.
@@ -87,82 +91,82 @@ c/conn.patched.c: c/generated/conn.c
 	grep -q '^muro__slice bodyView_uncached(muro__slice s)' $@
 
 c/conn.o: c/conn.patched.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/conn.patched.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/conn.patched.c
 
 c/session.o: c/generated/session.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/session.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/session.c
 
 c/admit.o: c/generated/admit.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/admit.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/admit.c
 
 c/h2.o: c/generated/h2.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/h2.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/h2.c
 
 c/hpack.o: c/generated/hpack.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/hpack.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/hpack.c
 
 c/h2sem.o: c/generated/h2sem.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/h2sem.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/h2sem.c
 
 c/request.o: c/generated/request.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/request.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/request.c
 
 c/render.o: c/generated/render.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/render.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/render.c
 
 c/body.o: c/generated/body.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/body.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/body.c
 
 c/route.o: c/generated/route.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/route.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/route.c
 
 c/decide.o: c/generated/decide.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/decide.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/decide.c
 
 c/store.o: examples/challenge/store.c
-	$(CC) $(CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/store.c
+	$(CC) $(ALL_CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/store.c
 
 c/jwt.o: examples/challenge/jwt.c
-	$(CC) $(CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/jwt.c
+	$(CC) $(ALL_CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/jwt.c
 
 c/json_text.o: examples/challenge/json_text.c
-	$(CC) $(CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/json_text.c
+	$(CC) $(ALL_CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/json_text.c
 
 c/host_body.o: examples/challenge/host_body.c
-	$(CC) $(CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/host_body.c
+	$(CC) $(ALL_CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/host_body.c
 
 c/httpd.o: examples/challenge/httpd.c
-	$(CC) $(CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/httpd.c
+	$(CC) $(ALL_CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/httpd.c
 
 c/app.o: examples/challenge/app.c
-	$(CC) $(CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/app.c
+	$(CC) $(ALL_CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/app.c
 
 c/route_glue.o: examples/challenge/route_glue.c
-	$(CC) $(CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/route_glue.c
+	$(CC) $(ALL_CFLAGS) $(CHALLENGE_INC) -c -o $@ examples/challenge/route_glue.c
 
 c/hello.o: examples/hello/hello.c
-	$(CC) $(CFLAGS) -c -o $@ examples/hello/hello.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ examples/hello/hello.c
 
 c/count.o: examples/count/count.c
-	$(CC) $(CFLAGS) -c -o $@ examples/count/count.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ examples/count/count.c
 
 c/mem_adapter.o: examples/adapter/mem.c
-	$(CC) $(CFLAGS) -c -o $@ examples/adapter/mem.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ examples/adapter/mem.c
 
 c/stream.o: examples/stream/stream.c
-	$(CC) $(CFLAGS) -c -o $@ examples/stream/stream.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ examples/stream/stream.c
 
 c/static_http.o: examples/static/static_http.c examples/static/static_http.h
-	$(CC) $(CFLAGS) -I examples/static -c -o $@ examples/static/static_http.c
+	$(CC) $(ALL_CFLAGS) -I examples/static -c -o $@ examples/static/static_http.c
 
 c/test_static.o: c/test_static.c examples/static/static_http.h
-	$(CC) $(CFLAGS) -I examples/static -c -o $@ c/test_static.c
+	$(CC) $(ALL_CFLAGS) -I examples/static -c -o $@ c/test_static.c
 
 c/test_static: c/test_static.o c/static_http.o
 	$(CC) $(LDFLAGS) -o $@ c/test_static.o c/static_http.o
 
 c/json.o: examples/json/json.c c/muro_http.h
-	$(CC) $(CFLAGS) -c -o $@ examples/json/json.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ examples/json/json.c
 
 CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o
 # HTTP/2 books plus the connection engine. No OpenSSL in these objects.
@@ -170,7 +174,7 @@ H2OBJS = c/host_h2.o c/h2.o c/hpack.o c/h2sem.o
 HOST_COMMON = c/host.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/h2c.o c/host_gzip.o c/render.o $(H2OBJS) $(CORE)
 
 c/host_gzip.o: c/host_gzip.c c/host_gzip.h c/muro_http.h
-	$(CC) $(CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/host_gzip.c
+	$(CC) $(ALL_CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/host_gzip.c
 # The default host. The generated step slice plus the buffer adapter
 # (c/step_book.c) decide each HTTP/1.1 connection fact, so every
 # server below and the -tls builds link this step.
@@ -231,25 +235,25 @@ WSBOOKS = c/ws_frame.o c/ws_utf8.o c/ws_upgrade.o
 WSHOST = c/host_ws.o $(WSBOOKS) c/request.o c/host_date.o c/shim.o
 
 c/ws_frame.o: c/generated/ws_frame.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/ws_frame.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/ws_frame.c
 
 c/ws_utf8.o: c/generated/ws_utf8.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/ws_utf8.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/ws_utf8.c
 
 c/ws_upgrade.o: c/generated/ws_upgrade.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/ws_upgrade.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/ws_upgrade.c
 
 c/host_ws.o: c/host_ws.c c/host_ws.h c/host_date.h c/generated/ws_frame.h c/generated/ws_utf8.h c/generated/ws_upgrade.h c/generated/request.h
-	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -c -o $@ c/host_ws.c
+	$(CC) $(ALL_CFLAGS) $(OPENSSL_CFLAGS) -c -o $@ c/host_ws.c
 
 c/test_ws.o: c/test_ws.c c/host_ws.h
-	$(CC) $(CFLAGS) -c -o $@ c/test_ws.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/test_ws.c
 
 c/test_ws: c/test_ws.o $(WSHOST)
 	$(CC) $(LDFLAGS) -o $@ c/test_ws.o $(WSHOST) $(OPENSSL_LIBS)
 
 c/ws_echo.o: examples/ws/echo.c c/host_ws.h c/host_tls.h c/muro_http.h
-	$(CC) $(CFLAGS) -c -o $@ examples/ws/echo.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ examples/ws/echo.c
 
 c/muro-ws-echo: c/ws_echo.o c/host_tls.o $(WSHOST)
 	$(CC) $(LDFLAGS) -o $@ c/ws_echo.o c/host_tls.o $(WSHOST) $(OPENSSL_LIBS)
@@ -277,10 +281,10 @@ c-ws-autobahn: c/muro-ws-echo
 # Same host as c/host_h2.o, plus allocation-failure hooks. The macro
 # is not defined on the server objects.
 c/host_h2_test.o: c/host_h2.c c/host_h2.h
-	$(CC) $(CFLAGS) -DMURO_H2_TEST_HOOKS -c -o $@ c/host_h2.c
+	$(CC) $(ALL_CFLAGS) -DMURO_H2_TEST_HOOKS -c -o $@ c/host_h2.c
 
 c/test_h2_host.o: c/test_h2_host.c c/host_h2.h
-	$(CC) $(CFLAGS) -DMURO_H2_TEST_HOOKS -c -o $@ c/test_h2_host.c
+	$(CC) $(ALL_CFLAGS) -DMURO_H2_TEST_HOOKS -c -o $@ c/test_h2_host.c
 
 c/test_h2_host: c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o c/host_gzip.o
 	$(CC) $(LDFLAGS) -o $@ c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o c/host_gzip.o $(ZLIB_LIBS)
@@ -338,7 +342,7 @@ c/muro-hello: c/hello.o $(HOST)
 # adapter for the differential driver c/test_step_slice, which links it
 # next to the reference step.
 c/step_book_host.o: c/step_book.c c/step_book.h c/step.h c/host_render.h c/host_stream.h c/host_gzip.h c/generated/step_slice.h
-	$(CC) $(CFLAGS) -DMURO_STEP_BOOK -c -o $@ c/step_book.c
+	$(CC) $(ALL_CFLAGS) -DMURO_STEP_BOOK -c -o $@ c/step_book.c
 
 c/test_book_host: c/test_book_host.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/test_book_host.o $(HOST) $(ZLIB_LIBS)
@@ -385,10 +389,10 @@ c/step_slice.patched.c: c/generated/step_slice.c
 	grep -q '^http_step_Out http_step_onBufV_uncached(uint64_t fin, uint64_t sent, muro__slice s, uint64_t max, uint64_t hend, uint64_t te, uint64_t sawCL, uint64_t cl)' $@
 
 c/step_slice.o: c/step_slice.patched.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/step_slice.patched.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/step_slice.patched.c
 
 c/step_slice_memo.o: c/step_slice_memo.c c/generated/step_slice.h c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/step_slice_memo.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/step_slice_memo.c
 
 # Differential driver: the reference step (muro_http_step) against the
 # adapter and the slice. Links REF_HOST, plus the adapter without
@@ -399,13 +403,13 @@ c/test_step_slice: c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step
 # TLS builds. Same host and book objects as the plain servers. The
 # transport is chosen at run time: no --tls-cert, no TLS.
 c/host_tls.o: c/host_tls.c c/host_tls.h c/muro_http.h
-	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -c -o $@ c/host_tls.c
+	$(CC) $(ALL_CFLAGS) $(OPENSSL_CFLAGS) -c -o $@ c/host_tls.c
 
 c/hello_tls.o: examples/hello/hello.c c/host_tls.h c/muro_http.h
-	$(CC) $(CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/hello/hello.c
+	$(CC) $(ALL_CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/hello/hello.c
 
 c/json_tls.o: examples/json/json.c c/host_tls.h c/muro_http.h
-	$(CC) $(CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/json/json.c
+	$(CC) $(ALL_CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/json/json.c
 
 c/muro-json-tls: c/json_tls.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/json_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
@@ -417,22 +421,22 @@ c/muro-hello-ref-tls: c/hello_tls.o c/host_tls.o $(REF_HOST)
 	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/test_gzip.o: c/test_gzip.c c/host_gzip.h c/muro_http.h
-	$(CC) $(CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/test_gzip.c
+	$(CC) $(ALL_CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/test_gzip.c
 
 c/test_gzip: c/test_gzip.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/test_gzip.o $(HOST) $(ZLIB_LIBS)
 
 c/count_tls.o: examples/count/count.c c/host_tls.h c/muro_http.h
-	$(CC) $(CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/count/count.c
+	$(CC) $(ALL_CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/count/count.c
 
 c/muro-count-tls: c/count_tls.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/static.o: examples/static/static.c examples/static/static_http.h c/muro_http.h
-	$(CC) $(CFLAGS) -I examples/static -c -o $@ examples/static/static.c
+	$(CC) $(ALL_CFLAGS) -I examples/static -c -o $@ examples/static/static.c
 
 c/static_tls.o: examples/static/static.c examples/static/static_http.h c/muro_http.h c/host_tls.h
-	$(CC) $(CFLAGS) -I examples/static -DMURO_HTTP_TLS -c -o $@ examples/static/static.c
+	$(CC) $(ALL_CFLAGS) -I examples/static -DMURO_HTTP_TLS -c -o $@ examples/static/static.c
 
 c/muro-static: c/static.o c/static_http.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/static.o c/static_http.o $(HOST) $(ZLIB_LIBS)
@@ -532,10 +536,15 @@ c-sanitize:
 
 clean:
 	rm -f c/muro-hello-book c/muro-hello-book-tls
-	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_pull_end c/test_pull_end_ref bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
+	rm -rf fuzz/obj
+	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_pull_end c/test_pull_end_ref bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
-# c-sanitize keep using $(CC). Objects are not written into c/.
+# c-sanitize keep using $(CC). Objects stay under fuzz/obj/, not c/,
+# and each translation unit is compiled on its own so -MMD writes one
+# .d file per object. The default and reference targets use separate
+# object directories because the default recipe passes -DMURO_STEP_BOOK
+# to every file.
 FUZZ_CC = clang
 FUZZ_SAN = -fsanitize=fuzzer,address,undefined
 FUZZ_CFLAGS = -std=c11 -g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=undefined $(FUZZ_SAN) -Wall -Wextra -Werror -D_GNU_SOURCE -I c -I c/generated -include c/shim.h
@@ -548,12 +557,32 @@ FUZZ_CFLAGS = -std=c11 -g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=unde
 FUZZ_COMMON = c/shim.c c/proto.c c/admit_glue.c c/host_render.c c/host_stream.c c/host_gzip.c c/conn.patched.c c/scan_cache.c c/step_memo.c c/view_memo.c c/generated/session.c c/generated/admit.c c/generated/render.c
 FUZZ_SRCS = fuzz/step_fuzz.c c/step_book.c c/step_slice.patched.c c/step_slice_memo.c $(FUZZ_COMMON)
 FUZZ_REF_SRCS = fuzz/step_fuzz.c c/step.c $(FUZZ_COMMON)
+FUZZ_OBJDIR_BOOK = fuzz/obj/book
+FUZZ_OBJDIR_REF = fuzz/obj/ref
+fuzz_obj = $(addprefix $(1)/,$(notdir $(2:.c=.o)))
+FUZZ_BOOK_OBJS = $(call fuzz_obj,$(FUZZ_OBJDIR_BOOK),$(FUZZ_SRCS))
+FUZZ_REF_OBJS = $(call fuzz_obj,$(FUZZ_OBJDIR_REF),$(FUZZ_REF_SRCS))
 
-fuzz/step_fuzz: $(FUZZ_SRCS) c/step.h c/step_book.h c/shim.h c/host_stream.h c/host_render.h c/host_gzip.h c/generated/step_slice.h
-	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -DMURO_STEP_BOOK -o $@ $(FUZZ_SRCS) $(ZLIB_LIBS)
+define FUZZ_BOOK_RULE
+$(FUZZ_OBJDIR_BOOK)/$(notdir $(1:.c=.o)): $(1) | $(FUZZ_OBJDIR_BOOK)
+	$$(FUZZ_CC) $$(FUZZ_CFLAGS) $$(DEPFLAGS) $$(ZLIB_CFLAGS) -DMURO_STEP_BOOK -c -o $$@ $$<
+endef
+$(foreach src,$(FUZZ_SRCS),$(eval $(call FUZZ_BOOK_RULE,$(src))))
 
-fuzz/step_fuzz_ref: $(FUZZ_REF_SRCS) c/step.h c/shim.h c/host_stream.h c/host_render.h c/host_gzip.h
-	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -o $@ $(FUZZ_REF_SRCS) $(ZLIB_LIBS)
+define FUZZ_REF_RULE
+$(FUZZ_OBJDIR_REF)/$(notdir $(1:.c=.o)): $(1) | $(FUZZ_OBJDIR_REF)
+	$$(FUZZ_CC) $$(FUZZ_CFLAGS) $$(DEPFLAGS) $$(ZLIB_CFLAGS) -c -o $$@ $$<
+endef
+$(foreach src,$(FUZZ_REF_SRCS),$(eval $(call FUZZ_REF_RULE,$(src))))
+
+$(FUZZ_OBJDIR_BOOK) $(FUZZ_OBJDIR_REF):
+	mkdir -p $@
+
+fuzz/step_fuzz: $(FUZZ_BOOK_OBJS)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -DMURO_STEP_BOOK -o $@ $(FUZZ_BOOK_OBJS) $(ZLIB_LIBS)
+
+fuzz/step_fuzz_ref: $(FUZZ_REF_OBJS)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -o $@ $(FUZZ_REF_OBJS) $(ZLIB_LIBS)
 
 fuzz: fuzz/step_fuzz
 
@@ -574,3 +603,12 @@ fuzz-smoke-ref: fuzz/step_fuzz_ref
 # targets. Same checks as `mix muro.gen --check`.
 books-check:
 	sh scripts/check-books.sh
+
+# Rebuild an object when a header it includes changes.
+# -MMD -MP writes a .d file next to each .o, including the per-TU
+# fuzz objects under fuzz/obj/ and bench/loadgen.d. Compile-flag
+# changes are not recorded there; the sanitizer targets run
+# make clean first so they do not mix flag sets.
+-include $(wildcard c/*.d)
+-include $(wildcard fuzz/obj/*/*.d)
+-include $(wildcard bench/*.d)
