@@ -1036,6 +1036,176 @@ def test_h2_behavior(port, ctx, files, root):
         conn.s.close()
 
 
+def head_block(path):
+    return (
+        h2.enc_lit(2, b"HEAD")
+        + h2.enc_indexed(7)
+        + h2.enc_lit(1, b"127.0.0.1")
+        + h2.enc_lit(4, path)
+    )
+
+
+def test_h2_head_get(port, ctx, files):
+    conn = h2_open(port, ctx)
+    try:
+        blob = b"".join(
+            [
+                h2.headers(1, head_block(b"/static/app.js"), end_stream=True),
+                h2.headers(3, h2_block("/static/app.js"), end_stream=True),
+                h2.headers(5, head_block(b"/static/vendor.js"), end_stream=True),
+                h2.headers(7, h2_block("/static/vendor.js"), end_stream=True),
+            ]
+        )
+        conn.send(blob)
+
+        def done():
+            for sid in (1, 3, 5, 7):
+                st = conn.streams.get(sid) or {}
+                if not st.get("end") or not st.get("headers"):
+                    return False
+            return True
+
+        must(conn.until(done, 15), "head/get did not finish goaway %s" % (conn.goaway,))
+        for sid, name in ((1, "app.js"), (5, "vendor.js")):
+            st = conn.streams[sid]
+            must(h2.status_of(st) == 200, "head %s status %s" % (name, h2.status_of(st)))
+            must(st["data"] == b"", "head %s sent %d body bytes" % (name, len(st["data"])))
+            must(
+                h2.field(st["headers"], b"content-length") == str(len(files[name])).encode(),
+                "head %s len %s" % (name, h2.field(st["headers"], b"content-length")),
+            )
+        for sid, name in ((3, "app.js"), (7, "vendor.js")):
+            st = conn.streams[sid]
+            must(h2.status_of(st) == 200 and st["data"] == files[name], "get %s" % name)
+            must(
+                h2.field(st["headers"], b"content-length") == str(len(files[name])).encode(),
+                "get %s len %s" % (name, h2.field(st["headers"], b"content-length")),
+            )
+    finally:
+        conn.s.close()
+
+
+def test_h2_many(tls_bin, cert, key, root):
+    srv = Srv(
+        tls_bin,
+        [
+            "--static-dir", root,
+            "--workers", "1",
+            "--max-connections", "32",
+            "--h2-max-streams", "100",
+            "--tls-cert", cert,
+            "--tls-key", key,
+        ],
+    )
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.set_alpn_protocols(["h2"])
+    conns = []
+    try:
+        for _ in range(12):
+            raw = socket.create_connection((HOST, srv.port), 5)
+            sock = ctx.wrap_socket(raw, server_hostname=HOST)
+            conn = h2.H2(sock)
+            conn.send(h2.PREFACE + h2.settings([(4, 1)]) + h2.window_update(0, 1 << 20))
+            frames = b""
+            for i in range(100):
+                frames += h2.headers(1 + 2 * i, h2_block("/static/tick.txt"), end_stream=True)
+            conn.send(frames)
+            conns.append(conn)
+        for conn in conns:
+            must(
+                conn.until(
+                    lambda c=conn: sum(
+                        1 for i in range(100) if (c.streams.get(1 + 2 * i) or {}).get("headers")
+                    )
+                    == 100,
+                    15,
+                ),
+                "many headers goaway %s" % (conn.goaway,),
+            )
+        for conn in conns:
+            wu = h2.window_update(0, 1 << 20)
+            for i in range(100):
+                wu += h2.window_update(1 + 2 * i, 1 << 20)
+            conn.send(wu)
+
+            def finished(c=conn):
+                for i in range(100):
+                    st = c.streams.get(1 + 2 * i) or {}
+                    if not st.get("end"):
+                        return False
+                return True
+
+            must(conn.until(finished, 15), "many bodies goaway %s" % (conn.goaway,))
+            for i in range(100):
+                st = conn.streams[1 + 2 * i]
+                must(
+                    h2.status_of(st) == 200 and st["data"] == b"tick\n" and not st.get("rst"),
+                    "stream %d status %s rst %s len %d"
+                    % (i, h2.status_of(st), st.get("rst"), len(st["data"] or b"")),
+                )
+    finally:
+        for conn in conns:
+            try:
+                conn.s.close()
+            except Exception:
+                pass
+        srv.stop()
+
+
+def test_over_max_body(plain_bin, tls_bin, cert, key):
+    tmp = tempfile.TemporaryDirectory()
+    root = os.path.join(tmp.name, "static")
+    os.mkdir(root)
+    blob = bytes((i * 17 + 3) & 0xFF for i in range(2 * 1024 * 1024))
+    with open(os.path.join(root, "big.bin"), "wb") as f:
+        f.write(blob)
+    plain = Srv(plain_bin, ["--static-dir", root, "--max-body", "1024"])
+    tls = Srv(
+        tls_bin,
+        ["--static-dir", root, "--max-body", "1024", "--tls-cert", cert, "--tls-key", key],
+    )
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.set_alpn_protocols(["h2"])
+    try:
+        st, hdrs, body = one(plain.port, "GET", "/static/big.bin", timeout=20)
+        must(
+            st == 200 and hdrs.get("content-length") == str(len(blob)) and body == blob,
+            "h1 big %s %d" % (st, len(body)),
+        )
+        # The shared opener grants a 1 MiB stream window. This file is
+        # larger, so the stream window has to cover the whole body.
+        raw = socket.create_connection((HOST, tls.port), 5)
+        sock = ctx.wrap_socket(raw, server_hostname=HOST)
+        conn = h2.H2(sock)
+        try:
+            conn.send(h2.PREFACE + h2.settings([(4, 8 << 20)]) + h2.window_update(0, 32 << 20))
+            conn.send(h2.headers(1, h2_block("/static/big.bin"), end_stream=True))
+            ok = conn.until(
+                lambda: (conn.streams.get(1) or {}).get("end") and (conn.streams.get(1) or {}).get("headers"),
+                20,
+            )
+            stream = conn.streams.get(1) or h2.new_stream()
+            must(
+                ok and h2.status_of(stream) == 200 and stream["data"] == blob and not conn.goaway,
+                "h2 big status %s end %s goaway %s len %d"
+                % (h2.status_of(stream), stream.get("end"), conn.goaway, len(stream.get("data") or b"")),
+            )
+            must(
+                h2.field(stream["headers"], b"content-length") == str(len(blob)).encode(),
+                "h2 len %s" % h2.field(stream["headers"], b"content-length"),
+            )
+        finally:
+            conn.s.close()
+    finally:
+        plain.stop()
+        tls.stop()
+        tmp.cleanup()
+
+
 def main():
     if len(sys.argv) != 3:
         print("usage: test_static.py PLAIN_BIN TLS_BIN", file=sys.stderr)
@@ -1073,6 +1243,9 @@ def main():
         check("tls-h1", lambda: test_tls_h1_alpn(tls_h1.port, ctx_h1, files))
         check("h2-20", lambda: test_h2_files(tls_h2.port, ctx_h2, files, br))
         check("h2-behavior", lambda: test_h2_behavior(tls_h2.port, ctx_h2, files, root))
+        check("h2-head-get", lambda: test_h2_head_get(tls_h2.port, ctx_h2, files))
+        check("h2-many", lambda: test_h2_many(tls_bin, cert, key, root))
+        check("over-max-body", lambda: test_over_max_body(plain_bin, tls_bin, cert, key))
         check("fd-loop", lambda: test_fd_loop(plain.port, plain.proc.pid))
     finally:
         for srv in (plain, tls_h1, tls_h2):

@@ -1,0 +1,507 @@
+#include "static_cache.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/inotify.h>
+#endif
+
+#define CACHE_BUCKETS 128
+#define CACHE_WATCHES 64
+
+#if defined(__linux__)
+#define CACHE_WATCH_MASK                                                                     \
+  (IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MODIFY |         \
+   IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO | IN_ONLYDIR)
+#endif
+
+typedef struct Entry Entry;
+
+struct Entry {
+  StaticCache *cache;
+  char *rel;
+  StaticBlob id, br, gz;
+  size_t bytes;
+  int refs;
+  int stale;
+  Entry *hash_next;
+  Entry *lru_next;
+  Entry *lru_prev;
+};
+
+typedef struct Watch {
+  int wd;
+  char *dir;
+} Watch;
+
+struct StaticCache {
+  int dirfd;
+  int infd;
+  int stat_check;
+  size_t max_file;
+  size_t max_bytes;
+  size_t used;
+  Entry *bucket[CACHE_BUCKETS];
+  Entry *lru_head;
+  Entry *lru_tail;
+  Watch watch[CACHE_WATCHES];
+  int nwatch;
+};
+
+static uint64_t mtime_ns_of(const struct stat *st) {
+#if defined(__APPLE__)
+  return (uint64_t)st->st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st->st_mtimespec.tv_nsec;
+#else
+  return (uint64_t)st->st_mtim.tv_sec * 1000000000ull + (uint64_t)st->st_mtim.tv_nsec;
+#endif
+}
+
+static unsigned hash_rel(const char *s) {
+  unsigned h = 5381;
+  while (*s) h = ((h << 5) + h) + (unsigned char)*s++;
+  return h % CACHE_BUCKETS;
+}
+
+static void blob_clear(StaticBlob *b) { memset(b, 0, sizeof *b); }
+
+static void hit_clear(StaticHit *hit) { memset(hit, 0, sizeof *hit); }
+
+static void blob_from_stat(StaticBlob *b, const struct stat *st, uint8_t *p, size_t n) {
+  blob_clear(b);
+  b->present = 1;
+  b->p = p;
+  b->n = n;
+  b->dev = (uint64_t)st->st_dev;
+  b->ino = (uint64_t)st->st_ino;
+  b->size = (uint64_t)st->st_size;
+  b->mtime_ns = mtime_ns_of(st);
+  b->mtime_sec = st->st_mtime;
+}
+
+static int read_all(int fd, size_t n, uint8_t **out) {
+  uint8_t *b;
+  size_t off = 0;
+  if (n == 0) {
+    *out = NULL;
+    return 0;
+  }
+  b = malloc(n);
+  if (!b) return -1;
+  while (off < n) {
+    ssize_t r = pread(fd, b + off, n - off, (off_t)off);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      free(b);
+      return -1;
+    }
+    off += (size_t)r;
+  }
+  *out = b;
+  return 0;
+}
+
+static void lru_unlink(StaticCache *c, Entry *e) {
+  if (e->lru_prev) e->lru_prev->lru_next = e->lru_next;
+  else c->lru_head = e->lru_next;
+  if (e->lru_next) e->lru_next->lru_prev = e->lru_prev;
+  else c->lru_tail = e->lru_prev;
+  e->lru_next = NULL;
+  e->lru_prev = NULL;
+}
+
+static void lru_push(StaticCache *c, Entry *e) {
+  e->lru_prev = NULL;
+  e->lru_next = c->lru_head;
+  if (c->lru_head) c->lru_head->lru_prev = e;
+  else c->lru_tail = e;
+  c->lru_head = e;
+}
+
+static void hash_unlink(StaticCache *c, Entry *e) {
+  unsigned h = hash_rel(e->rel);
+  Entry **pp = &c->bucket[h];
+  while (*pp) {
+    if (*pp == e) {
+      *pp = e->hash_next;
+      e->hash_next = NULL;
+      return;
+    }
+    pp = &(*pp)->hash_next;
+  }
+}
+
+static Entry *hash_find(StaticCache *c, const char *rel) {
+  Entry *e = c->bucket[hash_rel(rel)];
+  while (e) {
+    if (!e->stale && strcmp(e->rel, rel) == 0) return e;
+    e = e->hash_next;
+  }
+  return NULL;
+}
+
+static void entry_free(Entry *e) {
+  StaticCache *c = e->cache;
+  if (c->used >= e->bytes) c->used -= e->bytes;
+  else c->used = 0;
+  free((void *)e->id.p);
+  free((void *)e->br.p);
+  free((void *)e->gz.p);
+  free(e->rel);
+  free(e);
+}
+
+static void entry_drop(StaticCache *c, Entry *e) {
+  hash_unlink(c, e);
+  lru_unlink(c, e);
+  e->stale = 1;
+  if (e->refs == 0) entry_free(e);
+}
+
+static void drop_all(StaticCache *c) {
+  int i;
+  for (i = 0; i < CACHE_BUCKETS; i++) {
+    Entry *e = c->bucket[i];
+    while (e) {
+      Entry *next = e->hash_next;
+      entry_drop(c, e);
+      e = next;
+    }
+  }
+}
+
+#if defined(__linux__)
+static void invalidate_rel(StaticCache *c, const char *rel) {
+  Entry *e = hash_find(c, rel);
+  if (e) entry_drop(c, e);
+}
+
+static void invalidate_prefix(StaticCache *c, const char *prefix) {
+  size_t n = strlen(prefix);
+  int i;
+  for (i = 0; i < CACHE_BUCKETS; i++) {
+    Entry *e = c->bucket[i];
+    while (e) {
+      Entry *next = e->hash_next;
+      if (!e->stale &&
+          (strcmp(e->rel, prefix) == 0 ||
+           (strncmp(e->rel, prefix, n) == 0 && e->rel[n] == '/')))
+        entry_drop(c, e);
+      e = next;
+    }
+  }
+}
+
+static int ensure_watch(StaticCache *c, const char *dir) {
+  int i, fd = -1, wd;
+  char proc[64];
+  if (c->infd < 0) return 0;
+  for (i = 0; i < c->nwatch; i++) {
+    if (strcmp(c->watch[i].dir, dir) == 0) return 0;
+  }
+  if (c->nwatch >= CACHE_WATCHES) return -1;
+  if (dir[0] == 0) {
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", c->dirfd);
+  } else {
+    fd = openat(c->dirfd, dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  }
+  wd = inotify_add_watch(c->infd, proc, CACHE_WATCH_MASK);
+  if (fd >= 0) close(fd);
+  if (wd < 0) return -1;
+  c->watch[c->nwatch].wd = wd;
+  c->watch[c->nwatch].dir = strdup(dir);
+  if (!c->watch[c->nwatch].dir) return -1;
+  c->nwatch++;
+  return 0;
+}
+
+static int watch_parents(StaticCache *c, const char *rel) {
+  const char *slash = rel;
+  while ((slash = strchr(slash, '/')) != NULL) {
+    char dir[4096];
+    size_t n = (size_t)(slash - rel);
+    if (n == 0 || n >= sizeof dir) return -1;
+    memcpy(dir, rel, n);
+    dir[n] = 0;
+    if (ensure_watch(c, dir) < 0) return -1;
+    slash++;
+  }
+  return 0;
+}
+
+static const char *watch_dir(const StaticCache *c, int wd) {
+  int i;
+  for (i = 0; i < c->nwatch; i++) {
+    if (c->watch[i].wd == wd) return c->watch[i].dir;
+  }
+  return NULL;
+}
+
+static void note_name(StaticCache *c, const char *dir, const char *name) {
+  char rel[4096];
+  size_t dn = strlen(dir);
+  size_t nn = strlen(name);
+  size_t n;
+  if (dn == 0) {
+    if (nn >= sizeof rel) return;
+    memcpy(rel, name, nn + 1);
+  } else {
+    if (dn + 1 + nn >= sizeof rel) return;
+    memcpy(rel, dir, dn);
+    rel[dn] = '/';
+    memcpy(rel + dn + 1, name, nn + 1);
+  }
+  invalidate_rel(c, rel);
+  n = strlen(rel);
+  if (n > 3 && (strcmp(rel + n - 3, ".br") == 0 || strcmp(rel + n - 3, ".gz") == 0)) {
+    rel[n - 3] = 0;
+    invalidate_rel(c, rel);
+  }
+}
+
+static void apply_event(StaticCache *c, const struct inotify_event *ev) {
+  const char *dir;
+  if (ev->mask & IN_Q_OVERFLOW) {
+    drop_all(c);
+    return;
+  }
+  dir = watch_dir(c, ev->wd);
+  if (!dir) return;
+  if (ev->len == 0 || (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED))) {
+    if (dir[0] == 0) drop_all(c);
+    else invalidate_prefix(c, dir);
+    return;
+  }
+  if (ev->mask & IN_ISDIR) {
+    char child[4096];
+    size_t dn = strlen(dir);
+    size_t nn = strlen(ev->name);
+    if (dn == 0) {
+      if (nn >= sizeof child) return;
+      memcpy(child, ev->name, nn + 1);
+    } else {
+      if (dn + 1 + nn >= sizeof child) return;
+      memcpy(child, dir, dn);
+      child[dn] = '/';
+      memcpy(child + dn + 1, ev->name, nn + 1);
+    }
+    invalidate_prefix(c, child);
+    return;
+  }
+  note_name(c, dir, ev->name);
+}
+
+static void poll_inotify(StaticCache *c) {
+  char buf[4096];
+  if (c->infd < 0) return;
+  for (;;) {
+    ssize_t n = read(c->infd, buf, sizeof buf);
+    size_t off = 0;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return;
+    }
+    if (n == 0) return;
+    while (off < (size_t)n) {
+      struct inotify_event *ev;
+      size_t step;
+      if ((size_t)n - off < sizeof *ev) return;
+      ev = (struct inotify_event *)(buf + off);
+      step = sizeof *ev + ev->len;
+      if (off + step > (size_t)n) return;
+      apply_event(c, ev);
+      off += step;
+    }
+  }
+}
+#endif
+
+static int same_file(int dirfd, const char *path, const StaticBlob *b) {
+  struct stat st;
+  int rc = fstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW);
+  if (!b->present) return !(rc == 0 && S_ISREG(st.st_mode));
+  if (rc < 0 || !S_ISREG(st.st_mode)) return 0;
+  if ((uint64_t)st.st_dev != b->dev || (uint64_t)st.st_ino != b->ino) return 0;
+  if ((uint64_t)st.st_size != b->size) return 0;
+  if (mtime_ns_of(&st) != b->mtime_ns) return 0;
+  return 1;
+}
+
+static int entry_fresh(StaticCache *c, Entry *e) {
+  char path[4096];
+  size_t n;
+  if (!c->stat_check) return 1;
+  if (!same_file(c->dirfd, e->rel, &e->id)) return 0;
+  n = strlen(e->rel);
+  if (n + 4 >= sizeof path) return 0;
+  memcpy(path, e->rel, n);
+  memcpy(path + n, ".br", 4);
+  if (!same_file(c->dirfd, path, &e->br)) return 0;
+  memcpy(path + n, ".gz", 4);
+  if (!same_file(c->dirfd, path, &e->gz)) return 0;
+  return 1;
+}
+
+static void touch(StaticCache *c, Entry *e) {
+  if (c->lru_head == e) return;
+  lru_unlink(c, e);
+  lru_push(c, e);
+}
+
+static int fill_blob(int fd, const struct stat *st, size_t max_file, StaticBlob *b, size_t *bytes) {
+  uint8_t *p = NULL;
+  if (fd < 0 || !st) {
+    blob_clear(b);
+    return 0;
+  }
+  if (st->st_size < 0 || (uint64_t)st->st_size > (uint64_t)SIZE_MAX) return -1;
+  if ((size_t)st->st_size > max_file) return 1;
+  if (read_all(fd, (size_t)st->st_size, &p) < 0) return -1;
+  blob_from_stat(b, st, p, (size_t)st->st_size);
+  *bytes += (size_t)st->st_size;
+  return 0;
+}
+
+static void evict_until(StaticCache *c, size_t need) {
+  while (c->used + need > c->max_bytes) {
+    Entry *e = c->lru_tail;
+    while (e && e->refs != 0) e = e->lru_prev;
+    if (!e) return;
+    entry_drop(c, e);
+  }
+}
+
+int static_cache_open(StaticCache **out, int dirfd, size_t max_file, size_t max_bytes) {
+  StaticCache *c;
+  if (!out || dirfd < 0 || max_file == 0 || max_bytes == 0) return -1;
+  c = calloc(1, sizeof *c);
+  if (!c) return -1;
+  c->dirfd = dirfd;
+  c->infd = -1;
+  c->stat_check = 1;
+  c->max_file = max_file;
+  c->max_bytes = max_bytes;
+#if defined(__linux__)
+  c->infd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (c->infd >= 0 && ensure_watch(c, "") == 0) c->stat_check = 0;
+  else c->stat_check = 1;
+#endif
+  *out = c;
+  return 0;
+}
+
+void static_cache_close(StaticCache *c) {
+  int i;
+  if (!c) return;
+  drop_all(c);
+  for (i = 0; i < c->nwatch; i++) free(c->watch[i].dir);
+  if (c->infd >= 0) close(c->infd);
+  free(c);
+}
+
+void static_cache_poll(StaticCache *c) {
+  if (!c) return;
+#if defined(__linux__)
+  poll_inotify(c);
+#else
+  (void)c;
+#endif
+}
+
+int static_cache_find(StaticCache *c, const char *rel, StaticHit *hit) {
+  Entry *e;
+  if (hit) hit_clear(hit);
+  if (!c || !rel || !hit) return 0;
+  e = hash_find(c, rel);
+  if (!e) return 0;
+  if (!entry_fresh(c, e)) {
+    entry_drop(c, e);
+    return 0;
+  }
+  e->refs++;
+  touch(c, e);
+  hit->id = e->id;
+  hit->br = e->br;
+  hit->gz = e->gz;
+  hit->hold = e;
+  return 1;
+}
+
+int static_cache_store(StaticCache *c, const char *rel, int fd, const struct stat *id, int fd_br,
+                       const struct stat *br, int fd_gz, const struct stat *gz, StaticHit *hit) {
+  Entry *e;
+  size_t bytes = 0;
+  int rc;
+  if (hit) hit_clear(hit);
+  if (!c || !rel || !rel[0] || fd < 0 || !id || !hit) return -1;
+  if (id->st_size < 0 || (uint64_t)id->st_size > c->max_file) return 0;
+  if (fd_br >= 0 && br && (br->st_size < 0 || (uint64_t)br->st_size > c->max_file)) return 0;
+  if (fd_gz >= 0 && gz && (gz->st_size < 0 || (uint64_t)gz->st_size > c->max_file)) return 0;
+#if defined(__linux__)
+  if (!c->stat_check && watch_parents(c, rel) < 0) return 0;
+#endif
+  e = calloc(1, sizeof *e);
+  if (!e) return -1;
+  e->cache = c;
+  e->rel = strdup(rel);
+  if (!e->rel) {
+    free(e);
+    return -1;
+  }
+  rc = fill_blob(fd, id, c->max_file, &e->id, &bytes);
+  if (rc == 0) rc = fill_blob(fd_br, br, c->max_file, &e->br, &bytes);
+  if (rc == 0) rc = fill_blob(fd_gz, gz, c->max_file, &e->gz, &bytes);
+  if (rc != 0) {
+    free((void *)e->id.p);
+    free((void *)e->br.p);
+    free((void *)e->gz.p);
+    free(e->rel);
+    free(e);
+    return rc < 0 ? -1 : 0;
+  }
+  e->bytes = bytes;
+  if (bytes > c->max_bytes) {
+    free((void *)e->id.p);
+    free((void *)e->br.p);
+    free((void *)e->gz.p);
+    free(e->rel);
+    free(e);
+    return 0;
+  }
+  evict_until(c, bytes);
+  if (c->used + bytes > c->max_bytes) {
+    free((void *)e->id.p);
+    free((void *)e->br.p);
+    free((void *)e->gz.p);
+    free(e->rel);
+    free(e);
+    return 0;
+  }
+  {
+    Entry *old = hash_find(c, rel);
+    if (old) entry_drop(c, old);
+  }
+  e->refs = 1;
+  e->hash_next = c->bucket[hash_rel(rel)];
+  c->bucket[hash_rel(rel)] = e;
+  lru_push(c, e);
+  c->used += bytes;
+  hit->id = e->id;
+  hit->br = e->br;
+  hit->gz = e->gz;
+  hit->hold = e;
+  return 1;
+}
+
+void static_cache_release(void *hold) {
+  Entry *e = hold;
+  if (!e) return;
+  if (e->refs > 0) e->refs--;
+  if (e->refs == 0 && e->stale) entry_free(e);
+}

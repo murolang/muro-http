@@ -11,6 +11,7 @@
 #include "host_date.h"
 #include "host_gzip.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,6 +100,16 @@ typedef struct H2Stream {
      made; resp_enc is 1 once resp_block holds the block. */
   int resp_status, resp_send_len, resp_enc;
   size_t resp_clen, resp_extra_len;
+  /* Response bytes still to be pulled. max_body limits the request
+     body only. pull_known means the handler set content_length and
+     pull_left is the remainder. drop_src runs pull_end once. These
+     sit in front of fstr so releasing the slot clears them. */
+  MuroHttpPull pull;
+  void *pull_user;
+  MuroHttpPullEnd pull_end;
+  int pull_live;
+  int pull_known;
+  uint64_t pull_left;
   /* Kept when the slot is reused (up to H2_KEEP_MAX), freed with the
      connection. fstr holds the decoded names and values fields[]
      points into; hdr the open header block; h1 the request image;
@@ -430,7 +441,24 @@ static void keep_or_free(uint8_t **b, size_t *cap) {
   }
 }
 
+/* One pull_end for a pull this connection still holds. Idempotent. */
+static void drop_src(H2Stream *s) {
+  MuroHttpPullEnd end;
+  void *user;
+  if (!s || !s->pull_live) return;
+  s->pull_live = 0;
+  end = s->pull_end;
+  user = s->pull_user;
+  s->pull = NULL;
+  s->pull_user = NULL;
+  s->pull_end = NULL;
+  s->pull_known = 0;
+  s->pull_left = 0;
+  if (end) end(user);
+}
+
 static void stream_release(H2Stream *s) {
+  drop_src(s);
   free(s->req_body);
   keep_or_free(&s->fstr, &s->fstr_cap);
   keep_or_free(&s->hdr, &s->hdr_cap);
@@ -442,6 +470,8 @@ static void stream_release(H2Stream *s) {
 }
 
 static void stream_drop(H2Stream *s) {
+  if (!s) return;
+  drop_src(s);
   free(s->req_body);
   free(s->fstr);
   free(s->hdr);
@@ -502,7 +532,9 @@ static void emit_rst(HostH2 *c, uint64_t sid, uint64_t code) {
    in reply to a bare peer RST_STREAM. */
 static void stream_rst(HostH2 *c, H2Stream *s, uint64_t code) {
   h2_Fault f;
-  if (!s || s->rst_out || c->goaway) return;
+  if (!s) return;
+  drop_src(s);
+  if (s->rst_out || c->goaway) return;
   f = h2_fault(s->st, h2_muro__tag_Event_evSendRst);
   if (f == h2_muro__tag_Fault_fNone)
     s->st = h2_next(s->st, h2_muro__tag_Event_evSendRst);
@@ -869,7 +901,7 @@ static int has_crlf(const uint8_t *p, size_t n) {
 
 static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int send_len,
                           size_t clen, const uint8_t *body, size_t body_len, const char *extra,
-                          size_t extra_len);
+                          size_t extra_len, int stream_body);
 
 static void maybe_respond(HostH2 *c, H2Stream *s);
 
@@ -1187,36 +1219,6 @@ static int method_is(const H2Stream *s, const char *m) {
   return s->method_n == n && s->h1_n && memcmp(s->h1 + s->method_off, m, n) == 0;
 }
 
-static int read_pull(MuroHttpPull pull, void *user, uint64_t max_body, uint8_t **out, size_t *out_n) {
-  uint8_t *b = NULL;
-  size_t n = 0, cap = 0;
-  uint8_t tmp[4096];
-  if (!pull) {
-    *out = NULL;
-    *out_n = 0;
-    return 0;
-  }
-  for (;;) {
-    int r = pull(tmp, sizeof tmp, user);
-    if (r < 0) {
-      free(b);
-      return -1;
-    }
-    if (r == 0) break;
-    if ((size_t)r > max_body || n > max_body - (size_t)r) {
-      free(b);
-      return -1;
-    }
-    if (grow(&b, &n, &cap, tmp, (size_t)r) < 0) {
-      free(b);
-      return -1;
-    }
-  }
-  *out = b;
-  *out_n = n;
-  return 0;
-}
-
 /* Copy n octets and a NUL into a buffer the connection keeps. NULL if
    it could not grow. */
 static uint8_t *keep_copy(uint8_t **b, size_t *cap, const void *p, size_t n) {
@@ -1236,7 +1238,6 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   int send_len = 1;
   size_t clen;
   uint8_t *body = NULL;
-  uint8_t *pulled = NULL;
   size_t body_n = 0;
   char *extra = NULL;
   size_t extra_n = 0;
@@ -1322,44 +1323,101 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
       if (pull_end) pull_end(pull_user);
     }
     if (owe) {
-      if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
+      if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway)
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     } else
       stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return;
   }
+  head = method_is(s, "HEAD");
+  no_body = head || status == 204 || status == 304;
+  /* HEAD, 204, and 304 do not call pull. A HEAD with has_length sends
+     that content-length. A HEAD with an unknown length omits it.
+     max_body is not consulted: it limits the request body only. */
+  if (pull && no_body) {
+    if (!ended) {
+      ended = 1;
+      if (pull_end) pull_end(pull_user);
+    }
+    send_len = 0;
+    clen = 0;
+    if (head && resp.has_length) {
+      if (resp.content_length > (uint64_t)SIZE_MAX) {
+        if (owe) {
+          if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway)
+            goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+        } else
+          stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+        keep_or_free(&c->xh, &c->xh_cap);
+        keep_or_free(&c->xb, &c->xb_cap);
+        return;
+      }
+      send_len = 1;
+      clen = (size_t)resp.content_length;
+    }
+    if (queue_response(c, s, status, 1, send_len, clen, NULL, 0, extra, extra_n, 0) < 0 && !c->goaway)
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    keep_or_free(&c->xh, &c->xh_cap);
+    keep_or_free(&c->xb, &c->xb_cap);
+    return;
+  }
   if (pull) {
-    body = NULL;
-    body_n = 0;
-    if (read_pull(pull, pull_user, c->max_body, &pulled, &body_n) < 0) {
+    int known = resp.has_length ? 1 : 0;
+    uint64_t left = known ? resp.content_length : 0;
+    if (known && left > (uint64_t)SIZE_MAX) {
       if (!ended) {
         ended = 1;
         if (pull_end) pull_end(pull_user);
       }
       if (owe) {
-        if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
+        if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway)
           goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       } else
         stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      keep_or_free(&c->xh, &c->xh_cap);
+      keep_or_free(&c->xb, &c->xb_cap);
       return;
     }
-    body = pulled;
+    if (known && left == 0) {
+      if (!ended) {
+        ended = 1;
+        if (pull_end) pull_end(pull_user);
+      }
+      if (queue_response(c, s, status, 1, 1, 0, NULL, 0, extra, extra_n, 0) < 0 && !c->goaway)
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      keep_or_free(&c->xh, &c->xh_cap);
+      keep_or_free(&c->xb, &c->xb_cap);
+      return;
+    }
+    s->pull = pull;
+    s->pull_user = pull_user;
+    s->pull_end = pull_end;
+    s->pull_known = known;
+    s->pull_left = left;
+    s->pull_live = 1;
+    ended = 1;
+    clen = known ? (size_t)left : 0;
+    send_len = known ? 1 : 0;
+    if (queue_response(c, s, status, 0, send_len, clen, NULL, 0, extra, extra_n, 1) < 0 && !c->goaway)
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    if (c->goaway || !s->resp_ready) drop_src(s);
+    keep_or_free(&c->xh, &c->xh_cap);
+    keep_or_free(&c->xb, &c->xb_cap);
+    return;
   }
   if (!ended) {
     ended = 1;
     if (pull_end) pull_end(pull_user);
   }
-  head = method_is(s, "HEAD");
-  no_body = head || status == 204 || status == 304;
   clen = body_n;
   if (status == 204 || status == 304) send_len = 0;
   if (no_body) {
     body = NULL;
     body_n = 0;
   }
-  if (queue_response(c, s, status, no_body, send_len, clen, body, body_n, extra, extra_n) < 0 && !c->goaway)
+  if (queue_response(c, s, status, no_body, send_len, clen, body, body_n, extra, extra_n, 0) < 0 &&
+      !c->goaway)
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
-  free(pulled);
   keep_or_free(&c->xh, &c->xh_cap);
   keep_or_free(&c->xb, &c->xb_cap);
 }
@@ -1571,7 +1629,8 @@ static int encode_response(HostH2 *c, H2Stream *s) {
 }
 
 static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int send_len, size_t clen,
-                          const uint8_t *body, size_t body_len, const char *extra, size_t extra_len) {
+                          const uint8_t *body, size_t body_len, const char *extra, size_t extra_len,
+                          int stream_body) {
   size_t body_n = 0;
   size_t extra_n = 0;
   if (!s || s->responded || s->rst_sent || c->goaway) return 0;
@@ -1586,6 +1645,9 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
     }
+  } else if (!no_body && stream_body) {
+    /* Bytes arrive later from the stream pull, one window at a time. */
+    body_n = 0;
   } else {
     no_body = 1;
   }
@@ -1605,6 +1667,119 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
   return 0;
 }
 
+/* Room for n more output bytes. out_len stays put, so the caller can
+   fill the tail itself. */
+static int out_reserve(HostH2 *c, size_t n) {
+  size_t fake;
+  size_t cap;
+  uint8_t *b;
+  if (n > (size_t)-1 - c->out_len) return -1;
+  if (c->out_cap >= c->out_len + n) return 0;
+  fake = c->out_len;
+  cap = c->out_cap;
+  b = c->outb;
+  if (grow(&b, &fake, &cap, NULL, n) < 0) return -1;
+  c->outb = b;
+  c->out_cap = cap;
+  return 0;
+}
+
+static void write_hdr(uint8_t *hdr, uint64_t len, uint64_t ty, uint64_t flags, uint64_t sid) {
+  uint64_t i;
+  for (i = 0; i < 9; i++) hdr[i] = h2_encOctet(len, ty, flags, sid, i);
+}
+
+/* Empty DATA with END_STREAM. The pull is already finished. */
+static int end_pull_frame(HostH2 *c, H2Stream *s) {
+  h2sem_Acct a;
+  drop_src(s);
+  a = h2sem_dataSend(c->send_conn, s->send_win, c->peer_max_frame, 0);
+  if (h2sem_acctClass(a) != h2sem_clsOkW() || apply_event(s, h2_muro__tag_Event_evSendDataEnd) != 0) {
+    s->resp_ready = 0;
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return 0;
+  }
+  if (put_frame(c, 0, (uint64_t)h2_muro__tag_FrameType_ftData, h2_flagEndStream(), s->id, NULL) < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return 0;
+  }
+  s->resp_ready = 0;
+  return 1;
+}
+
+/* One DATA frame from the stream pull. The size is h2sem_sendable,
+   also capped by the unwritten output budget. A known length that
+   ends short, or a pull that returns -1, resets the stream. An
+   unknown length ends when pull returns 0. */
+static int send_pull(HostH2 *c, H2Stream *s) {
+  uint64_t room;
+  size_t space;
+  int r;
+  int last;
+  int evr;
+  h2sem_Acct a;
+  h2_Event ev;
+  uint64_t flags;
+  if (!s->pull_live || !s->pull) {
+    drop_src(s);
+    s->resp_ready = 0;
+    return 0;
+  }
+  if (s->pull_known && s->pull_left == 0) return end_pull_frame(c, s);
+  room = h2sem_sendable(c->send_conn, s->send_win, c->peer_max_frame);
+  if (room == 0 || c->out_len + 9 >= H2_OUT_PAUSE) return 0;
+  space = H2_OUT_PAUSE - c->out_len - 9;
+  if (room > space) room = space;
+  if (s->pull_known && s->pull_left < room) room = s->pull_left;
+  if (room > (uint64_t)INT_MAX) room = (uint64_t)INT_MAX;
+  if (room == 0) return 0;
+  if (out_reserve(c, 9 + (size_t)room) < 0) {
+    drop_src(s);
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return 0;
+  }
+  r = s->pull(c->outb + c->out_len + 9, (size_t)room, s->pull_user);
+  if (r < 0 || (uint64_t)r > room) {
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return 0;
+  }
+  if (r == 0) {
+    if (s->pull_known && s->pull_left != 0) {
+      stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return 0;
+    }
+    return end_pull_frame(c, s);
+  }
+  last = s->pull_known && (uint64_t)r == s->pull_left;
+  a = h2sem_dataSend(c->send_conn, s->send_win, c->peer_max_frame, (uint64_t)r);
+  if (h2sem_acctClass(a) != h2sem_clsOkW()) {
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return 0;
+  }
+  ev = last ? h2_muro__tag_Event_evSendDataEnd : h2_muro__tag_Event_evSendData;
+  evr = apply_event(s, ev);
+  if (evr != 0) {
+    if (evr < 0) {
+      drop_src(s);
+      s->resp_ready = 0;
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    } else
+      stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return 0;
+  }
+  c->send_conn = h2sem_acctConn(a);
+  s->send_win = h2sem_acctStream(a);
+  if (s->pull_known) s->pull_left -= (uint64_t)r;
+  flags = last ? h2_flagEndStream() : 0;
+  write_hdr(c->outb + c->out_len, (uint64_t)r, (uint64_t)h2_muro__tag_FrameType_ftData, flags, s->id);
+  c->out_len += 9 + (size_t)r;
+  if (last) {
+    drop_src(s);
+    s->resp_ready = 0;
+  }
+  return 1;
+}
+
 static int send_one(HostH2 *c, H2Stream *s) {
   if (!s->used || !s->resp_ready || s->rst_sent || c->goaway) return 0;
   if (!s->resp_hdr_sent || s->resp_block_off < s->resp_block_len) {
@@ -1620,15 +1795,18 @@ static int send_one(HostH2 *c, H2Stream *s) {
          500 that ends the stream. */
       if (h2_fault(s->st, h2_muro__tag_Event_evSendHeaders) != h2_muro__tag_Fault_fNone ||
           h2_fault(s->st, h2_muro__tag_Event_evSendHeadersEnd) != h2_muro__tag_Fault_fNone) {
+        drop_src(s);
         s->resp_ready = 0;
         return 0;
       }
       if (encode_response(c, s) < 0) return 0;
+      if (s->resp_no_body) drop_src(s);
     }
     es = s->resp_no_body;
     ev = es ? h2_muro__tag_Event_evSendHeadersEnd : h2_muro__tag_Event_evSendHeaders;
     if (apply_event(s, ev) != 0) {
       /* Checked above; the block is already in the table. */
+      drop_src(s);
       s->resp_ready = 0;
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return 0;
@@ -1653,6 +1831,7 @@ static int send_one(HostH2 *c, H2Stream *s) {
     if (es) s->resp_ready = 0;
     return 1;
   }
+  if (s->pull_live) return send_pull(c, s);
   if (s->resp_body && s->resp_body_off < s->resp_body_len) {
     uint64_t room = h2sem_sendable(c->send_conn, s->send_win, c->peer_max_frame);
     size_t left = s->resp_body_len - s->resp_body_off;
@@ -1782,7 +1961,7 @@ static int append_body(HostH2 *c, H2Stream *s, const uint8_t *p, size_t n) {
   if (!n || s->discard || s->rst_sent || s->responded) return 0;
   if (n > c->max_body || s->req_len > c->max_body - n) {
     s->discard = 1;
-    if (queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
+    if (queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway)
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return c->goaway ? -1 : 0;
   }
@@ -2073,6 +2252,7 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
       return -1;
     }
     if (s) {
+      drop_src(s);
       s->rst_sent = 1;
       s->resp_ready = 0;
     }

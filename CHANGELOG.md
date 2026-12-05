@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Static files keep a process-local cache of each file up to 1 MiB
+  and of its `.br` and `.gz` siblings, bounded to 32 MiB in that
+  process. A hit serves the cached bytes and does not open the file.
+  Linux drops an entry when the directory watch sees the file or a
+  sibling change. Other platforms compare mtime, size, and inode on
+  lookup. A larger file is still streamed with `pread`. HTTP/2 pulls
+  a response body into the next DATA frame, sized by the peer max
+  frame and the connection and stream windows. It does not buffer
+  the whole pull, and `max_body` does not limit it. `HEAD` carries
+  `content_length` on its own pull state. The host does not call
+  `pull` for `HEAD`. A pull allocation failure is 500. The cache
+  and handler live in `static_serve.c` and are used by `c/muro-static`
+  and `c/muro-arena`.
 - `c/muro-arena` (`examples/arena/arena.c`) is the one binary an
   HttpArena entry builds. It listens on 8080 and 8082 (plaintext
   HTTP/1.1 and HTTP/2 prior knowledge, gzip), 8081 (TLS, ALPN

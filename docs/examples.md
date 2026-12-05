@@ -371,7 +371,8 @@ timeout, a bad request, half-close, bare FIN, and a chunk.
 
 ## The static example
 
-`examples/static/static.c` serves files for `GET` and `HEAD /static/<name>`.
+`examples/static/static_serve.c` serves files for `GET` and `HEAD /static/<name>`.
+`c/muro-static`, `c/muro-static-tls`, and `c/muro-arena` all link it, so they share the cache and the HTTP/2 streaming pull.
 `make` builds `c/muro-static` and `c/muro-static-tls`. The directory is
 `--static-dir`, then `MURO_HTTP_STATIC_DIR`, then `/data/static`. The
 process opens that directory once at startup and exits 2 if the open
@@ -406,7 +407,6 @@ without `--http1-only`.
 | 406 | identity is forbidden and no acceptable precompressed sibling exists |
 | 412 | `If-Match` or `If-Unmodified-Since` fails |
 | 416 | a well-formed range that is not satisfiable. Body `range not satisfiable\n` |
-| 503 | the 1024 pull slots are all in use. Body `busy\n` |
 
 Path checks run before the method table, so `POST /static/../x` is 404
 and `POST /static/%` is 400. A 4xx or 5xx response closes the
@@ -420,7 +420,7 @@ no content-length and no DATA for those two statuses. Error bodies are
 `bad request\n`, `not found\n`, `method\n`, `not acceptable\n`,
 `precondition failed\n`, `range not satisfiable\n`, and `busy\n`, with
 `Content-Type: text/plain; charset=utf-8`. A rare header-build failure
-is 500 with body `busy\n`.
+is 500 with body `busy\n`. A failed pull allocation is the same 500.
 
 `Content-Type` comes from the extension of the requested name, not
 from a symlink target. The comparison is case-insensitive. `js` is
@@ -543,38 +543,46 @@ malformed date is ignored. A future date is not special for
 `If-Range` must be the strong ETag or the `Last-Modified` second, or
 the range is ignored and the whole original is sent.
 
-The handler opens the file once, takes the length from `fstat` on
-that fd, and streams with `pread` through `pull`. It does not read
-the file into its own buffer, and it does not keep a cache of bytes.
-Replacing or deleting a file is visible on the next request,
-including on a keep-alive connection. `pull_end` closes the fd when
-the host drops the pull, including a client that goes away mid-body.
-A `pread` that returns no bytes while some of the announced length
-is still unread returns -1, and the host closes instead of padding.
-`HEAD` closes the real fd in the handler. HTTP/1.1 does not call
-`pull` for `HEAD`. HTTP/2 pulls until it sees 0 and uses that count
-as the content-length, then sends no DATA, so `HEAD` supplies that
-many zero bytes from a counter.
+A file and its `.br` and `.gz` siblings are cached in the worker
+when each of them is at most 1 MiB and the process total stays
+within 32 MiB. A hit points the response pull at those bytes, so
+the request does not open, stat, or read the file. Linux watches
+the directory and drops an entry when the file or a sibling
+changes, including a sibling that appears. Other platforms `fstat`
+the path on lookup and drop the entry when mtime, size, or inode
+differs. A file above 1 MiB, or a set that does not fit because
+live responses still hold the budget, is not cached. That request
+opens the file and streams it with `pread`. `pull_end` releases
+the cache entry or closes the fd, including when the client goes
+away mid-body. Replacing or deleting a file is visible on the next
+request, including on a keep-alive connection. A `pread` that
+returns no bytes while some of the announced length is still
+unread returns -1, and the host closes instead of padding. Each
+response, including `HEAD`, has its own pull state. `HEAD` sets
+`has_length` and `content_length` and the host does not call
+`pull`.
 
 HTTP/1.1 writes each pull window as the socket accepts it. HTTP/2
-copies the whole pull into memory, up to `max_body` (default
-8388608), before the first DATA frame. A static file larger than
-that cap is reset on HTTP/2. The example does not change the cap.
-A shrink while HTTP/2 is still copying the pull resets the stream,
-because the handler does not set `owe_status`. A shrink after that
-copy does not change the buffered body. On HTTP/1.1 the headers are
-already written, so a shrink closes the connection after a short
-body. TLS writes go through OpenSSL, including a partial
-`WANT_WRITE`. There is no kernel `sendfile` and no kTLS.
+pulls only what the peer window and the peer max frame allow into
+the next DATA frame. `max_body` limits the request body and does
+not limit a static response, so a file larger than `--max-body`
+is sent whole on both protocols. A shrink while a known length is
+still unread resets the HTTP/2 stream, because the handler does
+not set `owe_status`. On HTTP/1.1 the headers are already written,
+so a shrink closes the connection after a short body. TLS writes
+go through OpenSSL, including a partial `WANT_WRITE`. There is no
+kernel `sendfile` and no kTLS.
 
 The host write buffer is 69632 bytes. The receive buffer is 65536.
-The request-line cap is 16384. The pull pool is 1024. One worker is
-the default. The directory fd is inherited across workers and is not
-closed.
+The request-line cap is 16384. One worker is the default. The
+directory fd is inherited across workers and is not closed. The
+cache is opened in the worker on the first request, so it is not
+shared across processes.
 
 This server does not compress on the fly, does not emit a multipart
-range, does not list directories, does not use kTLS, does not cache
-file bytes, and does not use `sendfile`. `c/test_static.c` checks
-percent-decoding, path checks, `Accept-Encoding`, ranges, HTTP-date,
-and ETag matching. `c/test_static.py` drives both binaries.
+range, does not list directories, does not use kTLS, and does not
+use `sendfile`. `c/test_static.c` checks percent-decoding, path
+checks, `Accept-Encoding`, ranges, HTTP-date, and ETag matching.
+`c/test_static_cache.c` checks the cache. `c/test_static.py`
+drives both binaries.
 
