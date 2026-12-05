@@ -548,10 +548,12 @@ def main():
             ports2 = [free_port() for _ in range(4)]
             srv2 = Srv(binary, ports2, cert, key, dataset_path, static_dir)
             try:
-                kids = subprocess.check_output(
-                    ["ps", "-o", "pid=", "--ppid", str(srv2.proc.pid)], text=True
-                ).split()
-                if len(kids) < 1:
+                listed = subprocess.run(
+                    ["pgrep", "-P", str(srv2.proc.pid)],
+                    stdout=subprocess.PIPE, text=True,
+                )
+                kids = listed.stdout.split()
+                if listed.returncode not in (0, 1) or len(kids) < 1:
                     raise Fail("no children")
                 os.kill(int(kids[0]), signal.SIGKILL)
                 try:
