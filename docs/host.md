@@ -14,24 +14,26 @@ It does not carry a database path or a JWT key.
 `muro_http_config_init` sets port 8080, 5000 ms, 128 connections,
 a max body of 8388608, a drain of 1000 ms, 1 worker, an HTTP/2
 concurrent stream limit of 100, gzip off, a gzip minimum of 256
-bytes, and zlib level 1. WebSocket is off.
+bytes, and zlib level 1. WebSocket is off. The WebSocket message
+cap is 67108864 bytes.
 `muro_http_config_env` reads `MURO_HTTP_BIND`, `MURO_HTTP_PORT`,
 `MURO_HTTP_IDLE_MS`, `MURO_HTTP_MAX_CONNECTIONS`,
 `MURO_HTTP_MAX_BODY`, `MURO_HTTP_DRAIN_MS`, `MURO_HTTP_WORKERS`,
 `MURO_HTTP_H2_MAX_STREAMS`, `MURO_HTTP_WAIT`, `MURO_HTTP_GZIP`,
-`MURO_HTTP_GZIP_MIN_BYTES`, `MURO_HTTP_GZIP_LEVEL`, and
-`MURO_HTTP_WS_PATH`.
+`MURO_HTTP_GZIP_MIN_BYTES`, `MURO_HTTP_GZIP_LEVEL`,
+`MURO_HTTP_WS_PATH`, and `MURO_HTTP_WS_MAX_MESSAGE`.
 `muro_http_config_arg` consumes `--bind`, `--port`, `--idle-ms`,
 `--max-connections`, `--max-body`, `--drain-ms`, `--workers`,
 `--h2-max-streams`, `--wait`, `--gzip`, `--gzip-min-bytes`,
-`--gzip-level`, `--ws-path`, and `--help`. A
+`--gzip-level`, `--ws-path`, `--ws-max-message`, and `--help`. A
 bind host longer than 15 characters, or one `inet_pton` rejects,
 makes `muro_http_serve` return -2. A connection cap outside
 1..1024, a worker count outside 1..64, more than one worker on
 port 0, a negative max body or drain time, an `h2_max_streams`
 outside 0..256 (0 is the default of 100), a wait name this OS
 cannot open, a `ws_path` that is set and is not a request path,
-or a listen failure, returns -1. SIGINT and SIGTERM
+a negative `ws_max_message`, or a listen failure, returns -1.
+SIGINT and SIGTERM
 drain and return 0. Every successful listen prints
 `listening <host> <port>`, including port 0. More than one worker
 prints one line per listening socket.
@@ -567,6 +569,11 @@ On SIGINT or SIGTERM, a WebSocket with nothing queued
 and no unread bytes is idle and closes at once. One that still has
 output queued, or unread bytes, is not idle. A full idle window with
 no write progress still closes it.
+
+`--ws-max-message` (`MURO_HTTP_WS_MAX_MESSAGE`) is the largest
+message and the largest frame, in bytes. The default is 67108864.
+A value outside 1 through 2147483647 is rejected. A message over
+the cap is refused with Close 1009 before the payload is buffered.
 
 `make c-h2spec` runs [h2spec](https://github.com/summerwind/h2spec)
 2.6.0 against `c/muro-hello-tls` and `c/muro-hello-ref-tls`, and

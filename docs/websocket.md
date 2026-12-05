@@ -144,7 +144,10 @@ A TLS listener ignores the path. The idle rule is the host's
 `idle_ms`. After the opening handshake, an idle timeout sends Close
 1001 (`idle timeout`) and waits 2 seconds before the TCP connection
 closes. A stall before the handshake finishes drops the connection
-with no Close frame.
+with no Close frame. `--ws-max-message` (`MURO_HTTP_WS_MAX_MESSAGE`)
+caps each message and each frame. The default is 67108864 bytes.
+A message over the cap is refused with Close 1009 before the payload
+is buffered.
 `examples/json/json.c` sets the path to `/ws` and echoes each text
 or binary message as one frame of the same opcode.
 `make c-ws-autobahn-main` runs this fuzzingclient against that route.

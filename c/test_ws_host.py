@@ -10,7 +10,7 @@ handshake, refused upgrades, text and binary echo, sixteen frames in
 one send, a fragmented message, Ping, Close, invalid UTF-8, an
 oversize frame, a keep-alive GET before the upgrade, an upgrade
 that arrives while a large response is still parked, Close 1001
-on idle, a 1 MiB
+on idle, `--ws-max-message`, a 1 MiB
 message in 64-byte fragments, /ws without Upgrade, and HTTP/1.1
 plus cleartext HTTP/2 while a WebSocket stays open. A server with
 no path ignores Upgrade. --ws-path and MURO_HTTP_WS_PATH name a
@@ -563,6 +563,38 @@ def main():
             if srv.stop() != 0:
                 raise Fail("server exit")
 
+    def max_message():
+        def one(args, env, n, expect_close):
+            srv = Srv(json_bin, ["--dataset", dataset] + args, env=env)
+            try:
+                sock = handshake(srv.port)
+                sock.settimeout(3)
+                payload = bytes((i * 131) & 0xFF for i in range(n))
+                sock.sendall(mask_frame(True, 0x2, payload))
+                op, got = recv_frame(sock)
+                sock.close()
+                if expect_close:
+                    if op != 0x8 or close_code(got) != 1009:
+                        raise Fail("over %s %r" % (op, got[:8]))
+                elif op != 0x2 or got != payload:
+                    raise Fail("echo %s len %s" % (op, len(got)))
+            finally:
+                if srv.stop() != 0:
+                    raise Fail("server exit")
+
+        one(["--ws-max-message", "1000"], None, 1000, False)
+        one(["--ws-max-message", "1000"], None, 1001, True)
+        one([], {"MURO_HTTP_WS_MAX_MESSAGE": "1000"}, 1001, True)
+        code, out, err = run_fail(json_bin, ["--ws-max-message", "0"])
+        if code != 2 or b"listening" in out:
+            raise Fail("zero %s %r %r" % (code, out, err[:200]))
+        code, out, err = run_fail(json_bin, [], env={"MURO_HTTP_WS_MAX_MESSAGE": "0"})
+        if code != 2 or b"listening" in out:
+            raise Fail("zero env %s %r %r" % (code, out, err[:200]))
+        code, out, _err = run_fail(json_bin, ["--help"])
+        if code != 0 or b"--ws-max-message" not in out or b"MURO_HTTP_WS_MAX_MESSAGE" not in out:
+            raise Fail("help %s %r" % (code, out[:500]))
+
     def tiny_fragments():
         srv = Srv(json_bin, ["--dataset", dataset])
         try:
@@ -598,6 +630,7 @@ def main():
     check("keep-alive-and-neighbors", keep_alive_and_neighbors)
     check("parked-upgrade", parked_upgrade)
     check("idle-close", idle_close)
+    check("max-message", max_message)
     check("tiny-fragments", tiny_fragments)
     check("config", no_option_and_flags)
 

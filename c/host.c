@@ -195,6 +195,8 @@ typedef struct Server {
   const char *ws_path; /* NULL, or ignored when xt is set: WebSocket off */
   MuroHttpWsHandler ws_on_message;
   void *ws_user;
+  /* Positive. 0 is filled from the config default before serve. */
+  int ws_max_message;
 } Server;
 
 /* The body reader re-enters this loop. NULL outside muro_http_serve. */
@@ -1164,13 +1166,19 @@ static int ws_enter(Server *sv, Slot *s, const uint8_t *buf, size_t n) {
   WsConn *c;
   int took;
   int peer_eof = s->ws_peer_eof;
+  WsConfig wcfg;
+  int cap;
   s->ws_peer_eof = 0;
   c = calloc(1, sizeof *c);
   if (!c) {
     close_slot(sv, s);
     return -1;
   }
-  if (ws_conn_init(c, NULL) < 0) {
+  ws_config_init(&wcfg);
+  cap = sv->ws_max_message > 0 ? sv->ws_max_message : (64 << 20);
+  wcfg.max_message = (size_t)cap;
+  wcfg.max_frame = (uint64_t)cap;
+  if (ws_conn_init(c, &wcfg) < 0) {
     free(c);
     close_slot(sv, s);
     return -1;
@@ -1984,6 +1992,7 @@ void muro_http_config_init(MuroHttpConfig *cfg) {
   cfg->ws_path = NULL;
   cfg->ws_on_message = NULL;
   cfg->ws_user = NULL;
+  cfg->ws_max_message = 64 << 20;
 }
 
 /* A request-target path: one slash, then no space, control byte, '?' or '#'. */
@@ -2021,13 +2030,15 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "  --gzip-min-bytes N     smallest body to gzip. default 256\n"
           "  --gzip-level N         zlib level, 1 through 9. default 1\n"
           "  --ws-path PATH         plain-TCP WebSocket path. default off\n"
+          "  --ws-max-message N     WebSocket message cap in bytes. default 67108864\n"
           "\n"
           "Environment, used when the flag is absent: MURO_HTTP_BIND,\n"
           "MURO_HTTP_PORT, MURO_HTTP_IDLE_MS, MURO_HTTP_MAX_CONNECTIONS,\n"
           "MURO_HTTP_MAX_BODY, MURO_HTTP_DRAIN_MS, MURO_HTTP_WORKERS,\n"
           "MURO_HTTP_H2_MAX_STREAMS, MURO_HTTP_WAIT, MURO_HTTP_TLS_CERT,\n"
           "MURO_HTTP_TLS_KEY, MURO_HTTP_GZIP, MURO_HTTP_GZIP_MIN_BYTES,\n"
-          "MURO_HTTP_GZIP_LEVEL, MURO_HTTP_WS_PATH.\n"
+          "MURO_HTTP_GZIP_LEVEL, MURO_HTTP_WS_PATH,\n"
+          "MURO_HTTP_WS_MAX_MESSAGE.\n"
           "Gzip is off unless --gzip or MURO_HTTP_GZIP=1 (0 or 1 only).\n"
           "br in Accept-Encoding is ignored. The server links zlib.\n"
           "HTTPS needs a -tls build (OpenSSL). It is TLS 1.2 or newer\n"
@@ -2045,6 +2056,10 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "and waits 2 seconds for the peer's Close before it drops the\n"
           "TCP connection. A stall before the opening handshake finishes\n"
           "drops the connection with no Close frame.\n"
+          "--ws-max-message is the largest WebSocket message and the\n"
+          "largest frame, in bytes. The default is 67108864. A value\n"
+          "outside 1..2147483647 is rejected. A message over the cap is\n"
+          "refused with Close 1009 before the payload is buffered.\n"
           "The default bind host is 127.0.0.1. One worker is one process.\n"
           "max-connections is per worker. SIGINT and SIGTERM stop\n"
           "accepting, finish an in-flight request, and close idle\n"
@@ -2111,6 +2126,8 @@ int muro_http_config_env(MuroHttpConfig *cfg) {
   if (take_env_i(cfg, "MURO_HTTP_GZIP_MIN_BYTES", 0, 2147483647L, &cfg->gzip_min_bytes) < 0)
     return -1;
   if (take_env_i(cfg, "MURO_HTTP_GZIP_LEVEL", 1, 9, &cfg->gzip_level) < 0) return -1;
+  if (take_env_i(cfg, "MURO_HTTP_WS_MAX_MESSAGE", 1, 2147483647L, &cfg->ws_max_message) < 0)
+    return -1;
   {
     const char *ws = getenv("MURO_HTTP_WS_PATH");
     if (ws) {
@@ -2239,6 +2256,10 @@ int muro_http_config_arg(MuroHttpConfig *cfg, int *index, int argc, char **argv)
     slot = &cfg->gzip_level;
     lo = 1;
     hi = 9;
+  } else if (strcmp(a, "--ws-max-message") == 0) {
+    slot = &cfg->ws_max_message;
+    lo = 1;
+    hi = 2147483647L;
   } else {
     return 0;
   }
@@ -2539,7 +2560,8 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
      struct directly gets the same refusal, before any allocation. */
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
       cfg->max_conn < 1 || cfg->max_conn > 1024 || cfg->max_body < 0 || cfg->drain_ms < 0 ||
-      cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS)
+      cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS ||
+      cfg->ws_max_message < 0)
     return -1;
   if (cfg->ws_path && !ws_path_ok(cfg->ws_path)) {
     fprintf(stderr, "%s: bad ws path\n", cfg_name(cfg));
@@ -2571,6 +2593,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   sv.ws_path = cfg->ws_path;
   sv.ws_on_message = cfg->ws_on_message;
   sv.ws_user = cfg->ws_user;
+  sv.ws_max_message = cfg->ws_max_message > 0 ? cfg->ws_max_message : (64 << 20);
   if (sv.write_log && !sv.write_log[0]) sv.write_log = NULL;
   name = cfg_name(cfg);
   snprintf(sv.name, sizeof sv.name, "%s", name);
@@ -3286,7 +3309,8 @@ int muro_http_serve(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *us
   struct in_addr probe;
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
       cfg->max_conn < 1 || cfg->max_conn > 1024 || cfg->max_body < 0 || cfg->drain_ms < 0 ||
-      cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS)
+      cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS ||
+      cfg->ws_max_message < 0)
     return -1;
   if (cfg->ws_path && !ws_path_ok(cfg->ws_path)) {
     fprintf(stderr, "%s: bad ws path\n", cfg_name(cfg));

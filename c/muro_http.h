@@ -201,6 +201,12 @@ typedef struct MuroHttpConfig {
   const char *ws_path;
   MuroHttpWsHandler ws_on_message;
   void *ws_user;
+  /* Largest WebSocket message and frame, in bytes. 0 is the default
+     67108864. Negative makes serve return -1. --ws-max-message or
+     MURO_HTTP_WS_MAX_MESSAGE accepts 1..2147483647. A message over
+     the cap is refused with Close 1009 before the payload is stored.
+     Appended at the end so existing initializers keep their order. */
+  int ws_max_message;
 } MuroHttpConfig;
 
 void muro_http_config_init(MuroHttpConfig *cfg);
@@ -216,8 +222,8 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg);
    or drain_ms has passed. -1 if listen or setup fails, if max_conn
    is outside 1..1024, if workers is outside 1..64, if h2_max_streams
    is outside 0..256, if workers is above 1 and the port is 0, or if
-   max_body or drain_ms is negative, or gzip is on and zlib setup
-   fails, or ws_path is set and is not a request path.
+   max_body, drain_ms, or ws_max_message is negative, or gzip is on
+   and zlib setup fails, or ws_path is set and is not a request path.
    -2 if the bind host is empty or not an IPv4 address. Every
    successful listen prints "listening <host> <port>", including
    port 0. workers above 1 prints one line per listening socket.
