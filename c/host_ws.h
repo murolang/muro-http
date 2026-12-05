@@ -92,6 +92,21 @@ typedef struct WsConn {
   unsigned peer_code;
   /* Close code this end sent, 0 if none. */
   unsigned sent_code;
+  /* Ingress-room scan frontier. When scan_live is set, a scan that
+     started at (scan_anchor, scan_anchor_mlen) has already accounted
+     for every complete frame before scan_off, and scan_mlen is the
+     running reassembled length at that point. The next room check
+     resumes there. Cleared when rpos changes or the buffer is
+     compacted, because those moves change what the offsets mean. */
+  size_t scan_anchor;
+  size_t scan_anchor_mlen;
+  size_t scan_off;
+  size_t scan_mlen;
+  int scan_live;
+  /* Header octets the ingress-room scan has handed to the frame
+     parser since init. Many tiny frames should make this grow in
+     proportion to the frame count. */
+  uint64_t ingress_scanned;
 } WsConn;
 
 /* 0 ok. cfg NULL takes ws_config_init. */
@@ -152,5 +167,8 @@ int ws_accept_key(const uint8_t *key, size_t key_n, char out[29]);
 /* Capacity of the inbound buffer, in bytes. Tests use this to check
    an oversize frame is refused before the payload is buffered. */
 size_t ws_conn_rbuf_cap(const WsConn *c);
+
+/* See WsConn.ingress_scanned. */
+uint64_t ws_conn_ingress_scanned(const WsConn *c);
 
 #endif

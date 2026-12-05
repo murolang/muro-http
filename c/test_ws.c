@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "host_ws.h"
 
@@ -860,6 +861,88 @@ int main(void) {
       size_t pn = strlen(partial);
       CHECK(ws_upgrade_off((const uint8_t *)partial, pn, "/ws") == pn, "partial headers stay put");
     }
+  }
+
+  /* 4 MiB as 64-byte fragments. The ingress scan used to walk every
+     buffered frame on each input, which is quadratic in the fragment
+     count. With or without ws_conn_next between inputs, the header
+     bytes examined stay proportional to the fragment count, and a
+     wall clock well under the quadratic time. Interleaved delivery
+     also keeps the inbound buffer from growing with the message. */
+  {
+    enum { CHUNK = 64, NFRAG = (4 * 1024 * 1024) / CHUNK };
+    unsigned char *pay = malloc((size_t)NFRAG * CHUNK);
+    size_t *foff = malloc((size_t)NFRAG * sizeof(size_t));
+    size_t *flen = malloc((size_t)NFRAG * sizeof(size_t));
+    int pass;
+    Buf frag = {0};
+    size_t i;
+    CHECK(pay && foff && flen, "fragment fixture allocated");
+    if (pay && foff && flen) {
+      for (i = 0; i < (size_t)NFRAG * CHUNK; i++) pay[i] = (unsigned char)(i * 131u);
+      for (i = 0; i < (size_t)NFRAG; i++) {
+        size_t k = CHUNK;
+        int fin = i + 1 == (size_t)NFRAG;
+        foff[i] = frag.n;
+        frame(&frag, fin, i == 0 ? 2 : 0, pay + i * CHUNK, k);
+        flen[i] = frag.n - foff[i];
+      }
+      for (pass = 0; pass < 2; pass++) {
+        WsConn c;
+        WsMessage m;
+        struct timespec t0, t1;
+        memset(&m, 0, sizeof m);
+        uint64_t scanned0, scanned, ms;
+        size_t rpeak = 0;
+        int nmsg = 0;
+        ws_conn_init(&c, NULL);
+        ws_conn_input(&c, (const unsigned char *)UPGRADE, strlen(UPGRADE));
+        CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_OPEN, "fragment pass %d open", pass);
+        scanned0 = ws_conn_ingress_scanned(&c);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (i = 0; i < (size_t)NFRAG; i++) {
+          int took = ws_conn_input(&c, frag.p + foff[i], flen[i]);
+          size_t cap;
+          CHECK(took == (int)flen[i], "fragment %zu accepted %d", i, took);
+          cap = ws_conn_rbuf_cap(&c);
+          if (cap > rpeak) rpeak = cap;
+          if (pass == 1) {
+            int nx = ws_conn_next(&c, &m);
+            if (i + 1 < (size_t)NFRAG) {
+              CHECK(nx == 0 && c.state == WS_OPEN, "mid fragment %zu next %d state %d", i, nx,
+                    c.state);
+            } else if (nx == 1) {
+              nmsg++;
+            }
+          }
+        }
+        if (pass == 0) {
+          while (ws_conn_next(&c, &m) == 1) nmsg++;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        ms = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000u +
+             (uint64_t)(t1.tv_nsec - t0.tv_nsec) / 1000000u;
+        scanned = ws_conn_ingress_scanned(&c) - scanned0;
+        CHECK(nmsg == 1 && m.n == (size_t)NFRAG * CHUNK && m.p &&
+                  memcmp(m.p, pay, m.n) == 0,
+              "fragment pass %d message %d len %zu", pass, nmsg, m.n);
+        /* A few header parses per fragment. The old scan was about
+           nfrag^2 / 2 header walks, thousands of times this budget. */
+        CHECK(scanned < (uint64_t)NFRAG * 64u, "fragment pass %d scanned %llu", pass,
+              (unsigned long long)scanned);
+        CHECK(ms < 8000u, "fragment pass %d took %llu ms", pass, (unsigned long long)ms);
+        if (pass == 1) {
+          CHECK(rpeak <= 8192, "interleaved rbuf cap %zu", rpeak);
+        }
+        printf("fragment-ingress pass %d scanned %llu ms %llu rbuf %zu\n", pass,
+               (unsigned long long)scanned, (unsigned long long)ms, rpeak);
+        ws_conn_free(&c);
+      }
+    }
+    free(pay);
+    free(foff);
+    free(flen);
+    free(frag.p);
   }
 
   if (failures) {
