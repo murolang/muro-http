@@ -121,18 +121,21 @@ def run_fail(binary, args, timeout=3):
 
 
 class Srv:
-    def __init__(self, binary, ports, cert, key, dataset, static_dir):
+    def __init__(self, binary, ports, cert, key, dataset, static_dir, workers=1):
         self.ports = ports
         self.cert = cert
         self.err_path = os.path.join(os.path.dirname(cert), "srv-%s.err" % ports[0])
         self.err = open(self.err_path, "w")
-        args = [
-            binary, "--bind", HOST, "--workers", "1", "--drain-ms", "200",
+        args = [binary, "--bind", HOST]
+        if workers is not None:
+            args.extend(["--workers", str(workers)])
+        args.extend([
+            "--drain-ms", "200",
             "--cert", cert, "--key", key, "--dataset", dataset,
             "--static-dir", static_dir,
             "--port-h1", str(ports[0]), "--port-tls", str(ports[1]),
             "--port-h2c", str(ports[2]), "--port-h2", str(ports[3]),
-        ]
+        ])
         self.proc = subprocess.Popen(
             args, stdout=subprocess.PIPE, stderr=self.err, env=clean_env(),
             start_new_session=True,
@@ -564,6 +567,22 @@ def main():
                     srv2.stop()
 
         check("listener death", child_dies)
+
+        def workers_default():
+            ports3 = [free_port() for _ in range(4)]
+            srv3 = Srv(binary, ports3, cert, key, dataset_path, static_dir, workers=None)
+            try:
+                port = Port(ports3[0], "h1", cert, use_h2=False)
+                status, hdrs, body = port.req("GET", "/pipeline")
+                require(status, hdrs, body, 200, b"ok")
+                rc = srv3.stop()
+                if rc != 0:
+                    raise Fail("default workers SIGTERM exit %s" % rc)
+            except Exception:
+                srv3.stop()
+                raise
+
+        check("default workers", workers_default)
     finally:
         shutil.rmtree(parent, ignore_errors=True)
 
