@@ -1,6 +1,6 @@
 # Examples
 
-The hello, stream, JSON, challenge, and static servers on `c/muro_http.h`.
+The hello, stream, JSON, challenge, static, and arena servers on `c/muro_http.h`.
 These sections used to live in the root README.
 
 ## The challenge example
@@ -180,6 +180,36 @@ Without those flags the binary is plain HTTP.
 `(1,3)`, `(5,7)`, `(10,2)`, `(15,5)`, `(25,4)`, `(40,8)`, `(50,6)`,
 and others, against `examples/json/dataset.json`, plus the error
 statuses, the dataset path, and HTTP/1.1 over TLS.
+
+## The arena server
+
+`c/muro-arena` is the one binary an HttpArena entry builds with
+`make c/muro-arena` and runs. Each port is its own `muro_http_serve`
+process group.
+
+- 8080 and 8082: plaintext HTTP/1.1 and HTTP/2 prior knowledge, gzip on
+- 8081: TLS, ALPN `http/1.1` only, gzip off
+- 8443: TLS, ALPN `h2` then `http/1.1`, gzip on
+
+Every port serves `GET`, `HEAD`, and `POST /baseline11` and
+`/baseline2` (a missing or non-numeric `a` or `b` counts as 0, and a
+`POST` adds an integer body), `GET /pipeline`, `POST /echo`,
+`GET /json/{count}?m=`, `GET` and `HEAD /static/<name>`, `/spec`, and
+`/spec/headers`. The JSON example's `/baseline2` stays strict.
+
+Flags are `--base-port` (N through N+3), `--port-h1`, `--port-tls`,
+`--port-h2c`, `--port-h2`, `--cert`, `--key`, `--dataset`, and
+`--static-dir`, plus the usual host flags. Defaults are those ports,
+`/certs/server.crt`, `/certs/server.key`, `/data/dataset.json`,
+`/data/static`, and bind `0.0.0.0`. The same values are
+`MURO_HTTP_BASE_PORT`, `MURO_HTTP_PORT_H1`, `MURO_HTTP_PORT_TLS`,
+`MURO_HTTP_PORT_H2C`, `MURO_HTTP_PORT_H2`, `MURO_HTTP_TLS_CERT`,
+`MURO_HTTP_TLS_KEY`, `MURO_HTTP_DATASET`, and `MURO_HTTP_STATIC_DIR`.
+Workers default to one per CPU in the affinity mask, capped at 64.
+`max-connections` defaults to 1024 per worker. `--gzip` does not
+turn gzip on for the HTTP/1.1 TLS port. Gzip encodes a buffered
+`/json` body when the client sends `Accept-Encoding: gzip`. A
+response that already has `Content-Encoding` is left as it is.
 
 ## The stream example
 

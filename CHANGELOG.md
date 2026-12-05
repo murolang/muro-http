@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `c/muro-arena` (`examples/arena/arena.c`) is the one binary an
+  HttpArena entry builds. It listens on 8080 (plaintext, gzip),
+  8081 (TLS, ALPN `http/1.1` only, gzip off), 8082 (plaintext, gzip),
+  and 8443 (TLS, ALPN `h2` then `http/1.1`, gzip). Each port is its
+  own `muro_http_serve` process group. Routes are lenient
+  `/baseline11` and `/baseline2`, `/pipeline`, `/echo`, `/json`,
+  `/static`, and `/spec`. Ports, the certificate, the key, the
+  dataset, and the static directory are flags or `MURO_HTTP_*`
+  variables. A response that already carries `Content-Encoding`,
+  including a precompressed static file, is not gzipped again.
+
 - A cleartext listener serves HTTP/2 when the first bytes of the
   connection are the 24-octet connection preface (prior knowledge).
   A strict prefix waits for more bytes, including a preface split
