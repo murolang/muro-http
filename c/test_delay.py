@@ -22,6 +22,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 HOST = "127.0.0.1"
@@ -397,7 +398,8 @@ def t_drain(binary, dataset):
 
 def t_h2_refuses(port):
     """HTTP/2 (h2c prior knowledge) does not defer: the stream is
-    refused, quickly, and never answered with a body."""
+    refused with 500 or RST_STREAM, quickly, and never answered
+    with the delayed body."""
     curl = shutil.which("curl")
     if not curl:
         print("SKIP h2 refuses: no curl")
@@ -406,13 +408,29 @@ def t_h2_refuses(port):
     if "HTTP2" not in feat:
         print("SKIP h2 refuses: curl without HTTP/2")
         return
+    body = os.path.join(tempfile.gettempdir(), "muro-delay-h2-refuse-%d" % os.getpid())
     t0 = time.monotonic()
-    p = subprocess.run([curl, "-s", "--http2-prior-knowledge", "-o", "-", "-w", "%{http_code}",
-                        "--max-time", "5", "http://%s:%d/delay/2000" % (HOST, port)],
-                       capture_output=True)
+    try:
+        p = subprocess.run([curl, "-s", "--http2-prior-knowledge", "-o", body, "-w", "%{http_code}",
+                            "--max-time", "5", "http://%s:%d/delay/2000" % (HOST, port)],
+                           capture_output=True)
+        try:
+            data = open(body, "rb").read()
+        except OSError:
+            data = b""
+    finally:
+        try:
+            os.unlink(body)
+        except OSError:
+            pass
     el = time.monotonic() - t0
-    if p.stdout.startswith(b"2000"):
-        raise Fail("HTTP/2 answered a deferred response: %r" % p.stdout[:40])
+    code = p.stdout.decode("ascii", "replace").strip()
+    if data.startswith(b"2000") or code == "200":
+        raise Fail("HTTP/2 answered a deferred response: code %s %r" % (code, data[:40]))
+    rst = p.returncode != 0 and code in ("", "0", "000")
+    if code != "500" and not rst:
+        raise Fail("HTTP/2 refusal was code %s rc %d %r, not 500 or RST_STREAM"
+                   % (code, p.returncode, data[:40]))
     if el > 1.5:
         raise Fail("HTTP/2 refusal took %.1f s" % el)
     p = subprocess.run([curl, "-s", "--http2-prior-knowledge", "-o", "-", "--max-time", "5",

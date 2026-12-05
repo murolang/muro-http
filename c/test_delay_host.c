@@ -247,11 +247,7 @@ static void run(const char *wait) {
   ask(port, "error status", "/bad/120", 0, "HTTP/1.1 503", 120, 1500);
   ask(port, "over max", "/over", 0, NULL, 0, 0);
   ask(port, "over max owed", "/over-owe", 0, "HTTP/1.1 500", 0, 500);
-#ifndef POLLRDHUP
-  /* poll without POLLRDHUP cannot see a FIN on a close-only watch. */
-  if (!wait || strcmp(wait, "poll") != 0)
-#endif
-    cancel_fin(port);
+  cancel_fin(port);
   ask(port, "after cancel", "/d/0", 0, "HTTP/1.1 200", 0, 500);
   kill(pid, SIGTERM);
   if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) fail("exit", "status");

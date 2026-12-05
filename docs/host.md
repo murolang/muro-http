@@ -109,7 +109,8 @@ books need no new state and their guarantees hold unchanged. While
 it waits, the connection reads and steps nothing, so pipelined
 requests behind it are answered after it, in order, and each later
 delay counts from its own handler run. Bytes of an earlier batch that
-the socket had not taken yet still go out first. The deadline is one
+the socket had not taken yet still go out first, and `idle_ms` still
+bounds those unsent bytes. The deadline is one
 millisecond past the handler's clock sample plus `delay_ms`, because
 that sample is truncated to the millisecond, so no response leaves
 early. Each worker keeps the deadlines in one min-heap whose capacity
@@ -117,11 +118,15 @@ is `max_conn`, and a connection holds at most one, so the timer count
 per worker is bounded by its connection cap. The earliest deadline
 feeds the wait timeout (epoll, kqueue, or poll), so a held
 connection costs no wakeups until it is due. The socket is watched
-only for the peer going away (`EPOLLRDHUP` on epoll, `POLLRDHUP` on
-Linux poll): bytes from the peer do not wake the wait, and a FIN or
-reset closes the connection and drops the held response. kqueue has
-no close-only filter, so there a peer close is found when the
-response is written. A drain waits for a held response like any
+only for the peer going away: `EPOLLRDHUP` on epoll, `EVFILT_READ`
+with `NOTE_LOWAT` past any receive buffer and `EV_CLEAR` on kqueue,
+and `POLLRDHUP` on Linux poll. Bytes from the peer do not wake the
+wait, and a FIN or reset closes the connection and drops the held
+response. poll without `POLLRDHUP` arms `POLLIN` and uses `MSG_PEEK`
+to tell a FIN from pending bytes. Pending bytes drop `POLLIN` until
+the hold is released, so the wait does not spin and those bytes are
+not consumed. A half-close FIN that arrives behind unread bytes is
+then only seen after the hold is released. A drain waits for a held response like any
 in-flight request until `drain_ms`. A connection closed while held
 sends nothing, not even an owed status, because that status would
 leave early. `delay_ms` above `MURO_HTTP_DELAY_MAX_MS` (600000) is a

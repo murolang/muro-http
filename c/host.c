@@ -1100,7 +1100,14 @@ static int h1_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *
             (unsigned)MURO_HTTP_DELAY_MAX_MS);
     return -1;
   }
-  at = host_poll_now_ms() + (uint64_t)resp->delay_ms + 1;
+  {
+    uint64_t now = host_poll_now_ms();
+    uint64_t d = (uint64_t)resp->delay_ms;
+    /* now + delay_ms + 1, saturating: the clock is truncated to the
+       millisecond, and a wrap would fire at once. */
+    if (now > UINT64_MAX - 1 - d) at = UINT64_MAX;
+    else at = now + d + 1;
+  }
   if (host_timers_push(sv->holds, (int)(s - sv->slots), at) < 0) {
     fprintf(stderr, "%s: hold failed\n", sv->name);
     return -1;
@@ -1437,8 +1444,12 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
   StepIn in;
   if (!s->used || s->deadline == 0 || s->deadline > now) return;
   /* The hold deadline is the timer heap. The step's own deadline
-     waits until the held span is out. */
-  if (s->hold_at) return;
+     waits until the held span is out. Unsent bytes from before the
+     hold are still bounded by idle_ms. */
+  if (s->hold_at) {
+    if (tail_owed(s)) close_slot(sv, s);
+    return;
+  }
   /* The peer has not taken the rest of a batch in a whole idle
      window. The step is past those bytes and cannot be stepped. */
   if (tail_owed(s)) {
@@ -1738,7 +1749,8 @@ static void arm_soonest(Server *sv) {
   int any = 0;
   for (i = 0; i < sv->max_conn; i++) {
     Slot *s = &sv->slots[i];
-    if (!s->used || s->deadline == 0 || s->hold_at) continue;
+    if (!s->used || s->deadline == 0) continue;
+    if (s->hold_at && !tail_owed(s)) continue;
     if (!any || s->deadline < soon) {
       soon = s->deadline;
       any = 1;

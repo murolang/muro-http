@@ -727,8 +727,9 @@ static void check_kq_rollback_fail(void) {
 
 /* Read interest 2 watches for the peer going away, not for bytes.
    Bytes from the peer must not wake the wait (a held response would
-   spin on them). A FIN must, as hangup. poll needs POLLRDHUP for
-   that, so a poll build without it skips. */
+   spin on them). A FIN must, as hangup. poll without POLLRDHUP
+   cannot see a half-close FIN behind unread bytes; it still sees a
+   FIN on an empty receive buffer, via MSG_PEEK. */
 static void check_close_only(void) {
   HostPoll *p = host_poll_open();
   HostEv evs[4];
@@ -736,15 +737,15 @@ static void check_close_only(void) {
   int n;
   int i;
   int saw;
+#ifndef POLLRDHUP
+  int poll_no_rdhup;
+#endif
   if (!p) {
     fail("close_only", "open");
     return;
   }
 #ifndef POLLRDHUP
-  if (strcmp(host_poll_backend(p), "poll") == 0) {
-    host_poll_close(p);
-    return;
-  }
+  poll_no_rdhup = strcmp(host_poll_backend(p), "poll") == 0;
 #endif
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) < 0) {
     fail("close_only", "socketpair");
@@ -766,6 +767,44 @@ static void check_close_only(void) {
     if (evs[i].fd == sp[0]) saw = 1;
   }
   if (saw) fail("close_only", "bytes woke a close-only watch");
+#ifndef POLLRDHUP
+  if (poll_no_rdhup) {
+    /* Pending bytes stay in the socket. A plain read must see them. */
+    if (host_poll_watch(p, sp[0], 1, 0) < 0) fail("close_only", "rewatch");
+    host_poll_arm(p, 1000);
+    n = wait_retry(p, evs, 4);
+    saw = 0;
+    for (i = 0; i < n; i++) {
+      if (evs[i].fd == sp[0] && evs[i].readable) saw = 1;
+    }
+    if (!saw) fail("close_only", "plain read after close-only");
+    drop_fd(p, sp[0]);
+    close_pair(sp[0], sp[1]);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) < 0) {
+      fail("close_only", "socketpair empty");
+      host_poll_close(p);
+      return;
+    }
+    if (host_poll_watch(p, sp[0], 2, 0) < 0) {
+      fail("close_only", "watch empty");
+      close_pair(sp[0], sp[1]);
+      host_poll_close(p);
+      return;
+    }
+    if (shutdown(sp[1], SHUT_WR) < 0) fail("close_only", "shutdown empty");
+    host_poll_arm(p, 1000);
+    n = wait_retry(p, evs, 4);
+    saw = 0;
+    for (i = 0; i < n; i++) {
+      if (evs[i].fd == sp[0] && evs[i].hangup) saw = 1;
+    }
+    if (!saw) fail("close_only", "FIN did not report hangup");
+    drop_fd(p, sp[0]);
+    close_pair(sp[0], sp[1]);
+    host_poll_close(p);
+    return;
+  }
+#endif
   if (shutdown(sp[1], SHUT_WR) < 0) fail("close_only", "shutdown");
   host_poll_arm(p, 1000);
   n = wait_retry(p, evs, 4);

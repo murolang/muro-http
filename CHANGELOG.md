@@ -11,8 +11,14 @@
   heap holds at most one deadline per connection, so at most
   `max_conn` per worker. Pipelined responses behind a held one keep
   their order. A peer FIN or reset while held closes the connection
-  and drops the response (`EPOLLRDHUP` or `POLLRDHUP` alone, so peer
-  bytes do not wake the wait). A held response never leaves early,
+  and drops the response. epoll arms `EPOLLRDHUP` alone, kqueue arms
+  `EVFILT_READ` with `NOTE_LOWAT` past any receive buffer and
+  `EV_CLEAR`, and Linux poll arms `POLLRDHUP` alone, so peer bytes
+  do not wake the wait. poll without `POLLRDHUP` arms `POLLIN` and
+  uses `MSG_PEEK`: a FIN on an empty receive buffer cancels the hold,
+  and pending bytes drop `POLLIN` until the hold is released. A
+  half-close FIN behind unread bytes is then visible only after
+  that. A held response never leaves early,
   including on close or drain. `delay_ms` above
   `MURO_HTTP_DELAY_MAX_MS` (600000) is a handler failure. HTTP/2
   streams refuse a deferred response instead of answering early.

@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -43,6 +44,8 @@ struct Watch {
 struct HostPoll {
   const char *backend;
   struct pollfd *pf;
+  int *rd; /* poll: 0, 1, or 2, parallel to pf */
+  unsigned char *co_pend; /* poll: close-only saw pending bytes */
   struct Watch *w;
   int n;
   int cap;
@@ -99,7 +102,11 @@ static int find_fd(const HostPoll *p, int fd) {
 
 static void drop_at(HostPoll *p, int i) {
   p->n -= 1;
-  if (i < p->n) p->pf[i] = p->pf[p->n];
+  if (i < p->n) {
+    p->pf[i] = p->pf[p->n];
+    p->rd[i] = p->rd[p->n];
+    p->co_pend[i] = p->co_pend[p->n];
+  }
   if (p->n <= 0) p->next_scan = 0;
   else if (p->next_scan >= p->n) p->next_scan = 0;
 }
@@ -109,6 +116,8 @@ static short interest(int read, int write) {
   if (read == 2) {
 #ifdef POLLRDHUP
     ev = (short)(ev | POLLRDHUP);
+#else
+    ev = (short)(ev | POLLIN);
 #endif
   } else if (read) {
     ev = (short)(ev | POLLIN);
@@ -123,12 +132,27 @@ static short interest(int read, int write) {
 static int grow_pf(HostPoll *p) {
   int cap = p->cap < 8 ? 8 : p->cap * 2;
   struct pollfd *np;
+  int *nrd;
+  unsigned char *npend;
   /* Room for every connection plus the listen socket and the wake pipe. */
   if (cap > MURO_HTTP_MAX_CONN + 8) cap = MURO_HTTP_MAX_CONN + 8;
   if (p->cap >= MURO_HTTP_MAX_CONN + 8) return -1;
   np = realloc(p->pf, (size_t)cap * sizeof *np);
   if (!np) return -1;
+  nrd = realloc(p->rd, (size_t)cap * sizeof *nrd);
+  if (!nrd) {
+    p->pf = np;
+    return -1;
+  }
+  npend = realloc(p->co_pend, (size_t)cap * sizeof *npend);
+  if (!npend) {
+    p->pf = np;
+    p->rd = nrd;
+    return -1;
+  }
   p->pf = np;
+  p->rd = nrd;
+  p->co_pend = npend;
   p->cap = cap;
   return 0;
 }
@@ -188,6 +212,40 @@ static void fill_poll(HostEv *e, const struct pollfd *pf) {
   if (e->hangup && !(pf->events & POLLIN) && !e->writable) e->error = 1;
 }
 
+#ifndef POLLRDHUP
+/* Close-only poll without POLLRDHUP. POLLIN is armed so a FIN is
+   visible. MSG_PEEK tells a FIN (0) from pending bytes. Pending
+   bytes drop POLLIN and set *pend so a later watch with read 2
+   does not re-arm it and the wait does not spin. Those bytes are
+   not consumed. 1 means report *e, 0 means skip this fd. */
+static int close_only_fill(struct pollfd *pf, unsigned char *pend, HostEv *e) {
+  uint8_t b;
+  ssize_t n;
+  fill_poll(e, pf);
+  if (!(pf->events & POLLIN) || !(pf->revents & POLLIN)) return 1;
+  n = recv(pf->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+  if (n == 0) {
+    e->readable = 0;
+    e->hangup = 1;
+    return 1;
+  }
+  if (n < 0) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+      e->readable = 0;
+      return e->writable || e->hangup || e->error;
+    }
+    e->readable = 0;
+    e->hangup = 1;
+    e->error = 1;
+    return 1;
+  }
+  pf->events = (short)(pf->events & ~POLLIN);
+  *pend = 1;
+  e->readable = 0;
+  return e->writable || e->hangup || e->error;
+}
+#endif
+
 static int timer_due(const HostPoll *p) {
   return p->timer_on && host_poll_now_ms() >= p->timer_at;
 }
@@ -219,11 +277,18 @@ static int poll_watch(HostPoll *p, int fd, int read, int write) {
   }
   ev = interest(read, write);
   if (i >= 0) {
+    if (read != 2) p->co_pend[i] = 0;
+#ifndef POLLRDHUP
+    if (read == 2 && p->co_pend[i]) ev = (short)(ev & ~POLLIN);
+#endif
+    p->rd[i] = read;
     p->pf[i].events = ev;
     p->pf[i].revents = 0;
     return 0;
   }
   if (p->n == p->cap && grow_pf(p) < 0) return -1;
+  p->rd[p->n] = read;
+  p->co_pend[p->n] = 0;
   p->pf[p->n].fd = fd;
   p->pf[p->n].events = ev;
   p->pf[p->n].revents = 0;
@@ -264,7 +329,12 @@ static int poll_wait(HostPoll *p, HostEv *out, int max) {
       i = start + seen;
       if (i >= p->n) i -= p->n;
       if (p->pf[i].revents == 0) continue;
-      fill_poll(&out[count], &p->pf[i]);
+#ifndef POLLRDHUP
+      if (p->rd[i] == 2) {
+        if (!close_only_fill(&p->pf[i], &p->co_pend[i], &out[count])) continue;
+      } else
+#endif
+        fill_poll(&out[count], &p->pf[i]);
       count += 1;
     }
     p->next_scan = start + seen;
@@ -626,7 +696,12 @@ static HostPoll *new_poll(void) {
   p->kq = -1;
   p->cap = 8;
   p->pf = calloc((size_t)p->cap, sizeof *p->pf);
-  if (!p->pf) {
+  p->rd = calloc((size_t)p->cap, sizeof *p->rd);
+  p->co_pend = calloc((size_t)p->cap, sizeof *p->co_pend);
+  if (!p->pf || !p->rd || !p->co_pend) {
+    free(p->pf);
+    free(p->rd);
+    free(p->co_pend);
     free(p);
     return NULL;
   }
@@ -703,6 +778,8 @@ void host_poll_close(HostPoll *p) {
   if (!p) return;
   if (p->kq >= 0) close(p->kq);
   free(p->pf);
+  free(p->rd);
+  free(p->co_pend);
   free(p->w);
   free(p);
 }
