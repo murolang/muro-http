@@ -14,22 +14,26 @@ It does not carry a database path or a JWT key.
 `muro_http_config_init` sets port 8080, 5000 ms, 128 connections,
 a max body of 8388608, a drain of 1000 ms, 1 worker, an HTTP/2
 concurrent stream limit of 100, gzip off, a gzip minimum of 256
-bytes, and gzip level 1.
+bytes, and gzip level 1. WebSocket is off. The WebSocket message
+cap is 67108864 bytes.
 `muro_http_config_env` reads `MURO_HTTP_BIND`, `MURO_HTTP_PORT`,
 `MURO_HTTP_IDLE_MS`, `MURO_HTTP_MAX_CONNECTIONS`,
 `MURO_HTTP_MAX_BODY`, `MURO_HTTP_DRAIN_MS`, `MURO_HTTP_WORKERS`,
 `MURO_HTTP_H2_MAX_STREAMS`, `MURO_HTTP_WAIT`, `MURO_HTTP_GZIP`,
-`MURO_HTTP_GZIP_MIN_BYTES`, and `MURO_HTTP_GZIP_LEVEL`.
+`MURO_HTTP_GZIP_MIN_BYTES`, `MURO_HTTP_GZIP_LEVEL`,
+`MURO_HTTP_WS_PATH`, and `MURO_HTTP_WS_MAX_MESSAGE`.
 `muro_http_config_arg` consumes `--bind`, `--port`, `--idle-ms`,
 `--max-connections`, `--max-body`, `--drain-ms`, `--workers`,
 `--h2-max-streams`, `--wait`, `--gzip`, `--gzip-min-bytes`,
-`--gzip-level`, and `--help`. A
+`--gzip-level`, `--ws-path`, `--ws-max-message`, and `--help`. A
 bind host longer than 15 characters, or one `inet_pton` rejects,
 makes `muro_http_serve` return -2. A connection cap outside
 1..65536, a worker count outside 1..64, more than one worker on
 port 0, a negative max body or drain time, an `h2_max_streams`
 outside 0..256 (0 is the default of 100), a wait name this OS
-cannot open, or a listen failure, returns -1. SIGINT and SIGTERM
+cannot open, a `ws_path` that is set and is not a request path,
+a negative `ws_max_message`, or a listen failure, returns -1.
+SIGINT and SIGTERM
 drain and return 0. Every successful listen prints
 `listening <host> <port>`, including port 0. More than one worker
 prints one line per listening socket.
@@ -552,6 +556,58 @@ mechanism was not widely deployed, and only prior knowledge is
 supported. There is no flag to turn prior knowledge off. A TLS
 listener is unchanged: ALPN selects `h2` or `http/1.1`, and this
 check does not run on a connection that has a handshake.
+
+A plain-TCP listener can name one WebSocket path with `ws_path`,
+`--ws-path`, or `MURO_HTTP_WS_PATH`. The default is off, and a server
+that leaves it unset is unchanged. The path starts with `/`, it is
+at most 256 bytes, and it has no space, no control byte, and no `?`
+or `#`. An empty or invalid path makes `muro_http_serve` return -1.
+
+After the preface check has chosen HTTP/1.1, the host looks at the
+bytes already read. The first complete request whose path equals the
+configured path and whose `Upgrade` field is `websocket` is the
+upgrade. Earlier complete requests on that connection are answered
+as HTTP/1.1. If a response is still being written, the upgrade is
+set aside and taken when that response has left the socket, including
+when it arrived in the same segment as the request in front of it or
+in a later segment while the write was parked. The host looks again
+whenever the connection is quiet: after a write finishes, after the
+step is driven, and after a held tail is released. The upgrade and
+any bytes after it go to `c/host_ws.c`.
+The books there own the handshake, framing, masking, fragmentation,
+Close, Ping, Pong, and UTF-8. The host reads, writes, and applies
+backpressure. After each successful read it delivers every complete
+message before reading again, and one readiness turn reads at most
+256 KiB. A level-triggered wait reports bytes still queued, so one
+connection cannot hold the loop for a whole burst. A short write stops
+further reads until the queue drains. The write interest is the same
+one HTTP/1.1 uses. Poll, kqueue, and epoll share that interest.
+There is no backend-specific WebSocket path.
+
+`ws_on_message` runs for each complete text or binary message. The
+send function is valid only for that call, and the message bytes are
+valid only until the call returns. A null callback accepts the
+upgrade and sends no data frames. The host still answers Ping and
+Close. A refused upgrade is the HTTP response `c/host_ws.c`
+produces, and then the connection closes.
+
+A TLS listener ignores `ws_path`. WebSocket is not served on it.
+
+An open WebSocket uses the same `idle_ms` window as any other
+connection. The window refreshes when input is accepted or a write
+makes progress. When it expires the host sends Close 1001 with
+reason `idle timeout` and waits 2 seconds for the peer's Close
+before it drops the TCP connection. A connection that has not
+finished the opening handshake is dropped with no Close frame.
+On SIGINT or SIGTERM, a WebSocket with nothing queued
+and no unread bytes is idle and closes at once. One that still has
+output queued, or unread bytes, is not idle. A full idle window with
+no write progress still closes it.
+
+`--ws-max-message` (`MURO_HTTP_WS_MAX_MESSAGE`) is the largest
+message and the largest frame, in bytes. The default is 67108864.
+A value outside 1 through 2147483647 is rejected. A message over
+the cap is refused with Close 1009 before the payload is buffered.
 
 `make c-h2spec` runs [h2spec](https://github.com/summerwind/h2spec)
 2.6.0 against `c/muro-hello-tls` and `c/muro-hello-ref-tls`, and
