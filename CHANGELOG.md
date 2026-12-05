@@ -12,7 +12,20 @@
   frame and the connection and stream windows. It does not buffer
   the whole pull, and `max_body` does not limit it. `HEAD` carries
   `content_length` on its own pull state. The host does not call
-  `pull` for `HEAD`. A pull allocation failure is 500.
+  `pull` for `HEAD`. A pull allocation failure is 500. The cache
+  and handler live in `static_serve.c` and are used by `c/muro-static`
+  and `c/muro-arena`.
+- `c/muro-arena` (`examples/arena/arena.c`) is the one binary an
+  HttpArena entry builds. It listens on 8080 and 8082 (plaintext
+  HTTP/1.1 and HTTP/2 prior knowledge, gzip), 8081 (TLS, ALPN
+  `http/1.1` only, gzip off), and 8443 (TLS, ALPN `h2` then
+  `http/1.1`, gzip). Each port is its
+  own `muro_http_serve` process group. Routes are lenient
+  `/baseline11` and `/baseline2`, `/pipeline`, `/echo`, `/json`,
+  `/static`, and `/spec`. Ports, the certificate, the key, the
+  dataset, and the static directory are flags or `MURO_HTTP_*`
+  variables. A response that already carries `Content-Encoding`,
+  including a precompressed static file, is not gzipped again.
 
 - Deferred responses. `MuroHttpResponse.delay_ms` (appended at the end
   of the struct) above 0 makes the host frame the response as usual
