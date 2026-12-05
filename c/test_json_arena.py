@@ -324,6 +324,78 @@ def main():
             version, status, hdrs, body = one(srv.port, "/json/5?x=1&m=3")
             assert_ok(dataset, version, status, hdrs, body, 5, 3)
 
+        def baseline():
+            def plain(path, status, body):
+                version, st, hdrs, got = one(srv.port, path)
+                if version != "HTTP/1.1" or st != status or got != body:
+                    raise Fail("%s -> %s %s %r" % (path, version, st, got))
+                if "text/plain" not in hdrs.get("content-type", ""):
+                    raise Fail("%s type %r" % (path, hdrs.get("content-type")))
+                if status == 400 and got != b"bad\n":
+                    raise Fail("%s body %r" % (path, got))
+
+            plain("/baseline2?a=1&b=1", 200, b"2")
+            plain("/baseline2?b=3&a=-1", 200, b"2")
+            plain("/baseline2?a=-0&b=1", 200, b"1")
+            plain("/baseline2?a=0&b=0", 200, b"0")
+            plain("/baseline2?a=-5&b=3", 200, b"-2")
+            plain("/baseline2?a=9223372036854775807&b=0", 200, b"9223372036854775807")
+            plain("/baseline2?a=-9223372036854775808&b=0", 200, b"-9223372036854775808")
+            for path in (
+                "/baseline2",
+                "/baseline2?",
+                "/baseline2?a=1",
+                "/baseline2?b=1",
+                "/baseline2?a=1&b=1&c=2",
+                "/baseline2?a=1&b=1&a=2",
+                "/baseline2?a=1&b=2&b=3",
+                "/baseline2?a=01&b=1",
+                "/baseline2?a=+1&b=1",
+                "/baseline2?a=&b=1",
+                "/baseline2?a=1&b=",
+                "/baseline2?a=1&&b=2",
+                "/baseline2?a=1&b=2&",
+                "/baseline2?&a=1&b=2",
+                "/baseline2?a=1&b=1&m=3",
+                "/baseline2?a=9223372036854775807&b=1",
+                "/baseline2?a=-9223372036854775808&b=-1",
+                "/baseline2?a=1.5&b=1",
+                "/baseline2?a=x&b=1",
+            ):
+                plain(path, 400, b"bad\n")
+            for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS"):
+                status, _hdrs, body = http_status(srv.port, method, "/baseline2?a=1&b=1")
+                if status != 405 or body != b"method\n":
+                    raise Fail("%s /baseline2 -> %s %r" % (method, status, body))
+            for path in ("/baseline2/", "/baseline2x", "/baseline2/1"):
+                status, _hdrs, body = http_status(srv.port, "GET", path)
+                if status != 404 or body != b"missing\n":
+                    raise Fail("%s -> %s %r" % (path, status, body))
+            raw = socket.create_connection((HOST, srv.port), timeout=3)
+            try:
+                raw.sendall(get("/baseline2?a=1&b=1") + get("/baseline2?a=10&b=-3"))
+                version, status, _hdrs, body, rest = read_resp(raw)
+                if version != "HTTP/1.1" or status != 200 or body != b"2":
+                    raise Fail("pipe first %s %s %r" % (version, status, body))
+                version, status, _hdrs, body, rest = read_resp(raw, rest)
+                if version != "HTTP/1.1" or status != 200 or body != b"7":
+                    raise Fail("pipe second %s %s %r" % (version, status, body))
+                if rest:
+                    raise Fail("pipe trailing %r" % rest[:40])
+                raw.sendall(b"HEAD /baseline2?a=1&b=1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    b = raw.recv(65536)
+                    if not b:
+                        raise Fail("HEAD eof")
+                    buf += b
+                head, rest = buf.split(b"\r\n\r\n", 1)
+                status = int(head.split(b"\r\n", 1)[0].split()[1])
+                if status != 405 or b"content-length: 7" not in head.lower() or rest:
+                    raise Fail("HEAD %s %r rest %r" % (status, head, rest))
+            finally:
+                raw.close()
+
         def errors():
             cases = [
                 ("GET", "/json", 400),
@@ -405,6 +477,7 @@ def main():
         check("pairs", pairs)
         check("keepalive", keepalive)
         check("extra-query", extra_query)
+        check("baseline", baseline)
         check("errors", errors)
         check("overflow", overflow)
     finally:

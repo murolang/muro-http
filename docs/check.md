@@ -35,9 +35,10 @@ seed corpus, and fuzzes for 45 seconds. The macOS job runs
 which starts the hello server with `--wait epoll`.
 
 `make c-h2spec` runs h2spec 2.6.0 (the default suite, then
-`--strict`) against both `-tls` servers through `c/h2spec.sh`. It
-needs h2spec on `PATH`, or `H2SPEC` naming the binary, and the
-openssl CLI. It is not part of `make c-check`. See
+`--strict`) against both `-tls` servers and, with `--cleartext`,
+against both plain hello servers, through `c/h2spec.sh`. It
+needs h2spec on `PATH`, or `H2SPEC` naming the binary. The TLS
+runs also need the openssl CLI. It is not part of `make c-check`. See
 [host.md](host.md).
 
 `make c-h2-check` builds and runs `c/test_h2` on `c/generated/h2.c`,
@@ -70,8 +71,8 @@ step: `c/step_book.c` over the generated slice. The `-ref` servers
 reference step in `c/step.c`, which stays as the oracle for
 `c/test_step_slice`. The `-tls` link needs OpenSSL. Plain binaries
 do not link it. The target also runs `c/test_h2_tls.py` against
-both TLS servers (and the matching plain server for a cleartext
-preface), `c/test_json_arena.py` against `c/muro-json` and
+both TLS servers (and the matching plain server, where a cleartext
+preface is prior-knowledge HTTP/2), `c/test_json_arena.py` against `c/muro-json` and
 `c/muro-json-tls` (the HttpArena `/json` body, error statuses, the
 dataset path, and HTTP/1.1 over TLS), and `make c-ws-check`
 (`c/test_ws` and `c/test_ws.py`).

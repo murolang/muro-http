@@ -19,6 +19,7 @@ echo under backpressure stays up and a stalled handshake closes.
 """
 
 import base64
+import errno
 import hashlib
 import os
 import shutil
@@ -579,11 +580,30 @@ def idle_progress_and_backpressure(binary):
             prefix = b"GET /chat HTTP/1.1\r\nHost: h\r\nX: "
             req = prefix + b"y" * (65536 - len(prefix))
             expect(len(req) == 65536, "request length %d" % len(req))
-            s.sendall(req)
-            s.settimeout(0.05)
-            t0 = time.time()
+            # The server may answer 431 and close once the 64 KiB cap
+            # is in its buffer. A close with unread octets is a RST,
+            # which can arrive while this write is still finishing.
             data = b""
             closed = False
+            try:
+                s.sendall(req)
+            except (BrokenPipeError, ConnectionResetError, OSError) as e:
+                if not isinstance(e, (BrokenPipeError, ConnectionResetError)) and e.errno not in (
+                    errno.ECONNRESET, errno.EPIPE, errno.ECONNABORTED
+                ):
+                    raise
+                closed = True
+                s.settimeout(0.2)
+                try:
+                    while True:
+                        more = s.recv(4096)
+                        if not more:
+                            break
+                        data += more
+                except (socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+                    pass
+            s.settimeout(0.05)
+            t0 = time.time()
             while time.time() - t0 < 3:
                 try:
                     s.sendall(b"z")

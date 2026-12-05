@@ -9,7 +9,8 @@
    That span points at the connection's own send buffer. One
    response is written from that pointer. Several HTTP/1.1 responses
    already produced from the bytes in hand are copied and written
-   together. HTTP/2 is unchanged. */
+   together. HTTP/2 framing is c/host_h2.c. A cleartext connection
+   whose first bytes are the connection preface uses that engine. */
 
 #include "shim.h"
 #include "conn.h"
@@ -20,6 +21,7 @@
 #include "host_date.h"
 #include "host_stream.h"
 #include "host_h2.h"
+#include "h2c.h"
 #include "step.h"
 #include "host_gzip.h"
 
@@ -42,7 +44,9 @@
 
 enum {
   IN_CAP = 65536,
-  OUT_CAP = 69632
+  OUT_CAP = 69632,
+  /* Cleartext connection: the preface is not decided yet. */
+  APP_PROBE = 3
 };
 
 static volatile sig_atomic_t stop_flag;
@@ -138,7 +142,7 @@ typedef struct Slot {
   int tail_rd; /* what the step asked for after the tail */
   int tail_wr;
   uint64_t tail_deadline;
-  int app; /* 0 handshake, 1 HTTP/1.1, 2 HTTP/2 after ALPN "h2" */
+  int app; /* 0 TLS handshake, 1 HTTP/1.1, 2 HTTP/2, 3 cleartext preface probe */
   struct HostH2 *h2;
 } Slot;
 
@@ -1103,6 +1107,32 @@ static void resume_write(Server *sv, Slot *s) {
   if (s->used) sync_watch(sv, s);
 }
 
+/* The first 24 octets matched the preface. Feed the HTTP/2 engine
+   from byte 0, including frames that arrived in this same read.
+   The step does not see those bytes. */
+static void promote_h2c(Server *sv, Slot *s, const uint8_t *buf, size_t len, int got, int hit_eof,
+                        int hangup) {
+  s->h2 = host_h2_new(sv->handler, sv->user, sv->max_body, sv->h2_streams);
+  if (!s->h2) {
+    close_slot(sv, s);
+    return;
+  }
+  s->app = 2;
+  s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+  s->want_read = 1;
+  if (len > 0 && host_h2_input(s->h2, buf, len) < 0) s->want_read = 0;
+  muro_http_step_set_in_len(&s->step, 0);
+  if (hit_eof || hangup) {
+    host_h2_peer_closed(s->h2);
+    if (got && !host_h2_closing(s->h2))
+      s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+    h2_flush(sv, s);
+    if (s->used) sync_watch(sv, s);
+    return;
+  }
+  h2_readable(sv, s, 0);
+}
+
 static void on_readable(Server *sv, Slot *s, int hangup) {
   uint8_t *p = NULL;
   size_t len = 0;
@@ -1164,6 +1194,24 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
   if (!got && !hit_eof && !hangup) {
     if (len >= cap) close_slot(sv, s);
     return;
+  }
+  if (s->app == APP_PROBE) {
+    int dec = h2c_decide(p, len);
+    if (dec == H2C_HTTP2) {
+      promote_h2c(sv, s, p, len, got, hit_eof, hangup);
+      return;
+    }
+    /* A strict prefix stays here. Eighteen octets of the preface are
+       also a finished HTTP/1.1 head, so the step must not see them
+       yet. A later read appends in this same buffer. EOF on a prefix
+       is not HTTP/2. The idle window matches a partial HTTP/1.1 read:
+       the arrival arms now+idle. */
+    if (dec == H2C_NEED && !hit_eof && !hangup) {
+      if (got) s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+      if (s->used) sync_watch(sv, s);
+      return;
+    }
+    s->app = 1;
   }
   s->deadline = 0;
   memset(&in, 0, sizeof in);
@@ -1232,6 +1280,8 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
     s->body_idle = 1;
     return;
   }
+  /* An idle preface prefix is not HTTP/2: same as the EOF path. */
+  if (s->app == APP_PROBE) s->app = 1;
   s->deadline = 0;
   memset(&in, 0, sizeof in);
   in.kind = MURO_STEP_NOW;
@@ -1338,7 +1388,9 @@ static int adopt_fd(Server *sv, int fd) {
                       &s->want_write, sv->handler, sv->user, sv->max_body, sv->idle_ms);
   host_in_init(&s->hin, fd, sv->max_body);
   host_in_set_transport(&s->hin, sv->xt, s->xc);
-  s->app = (sv->xt && sv->xt->handshake) ? 0 : 1;
+  /* TLS waits for ALPN. A connection with no handshake looks at the
+     preface once, before the first request. */
+  s->app = (sv->xt && sv->xt->handshake) ? 0 : APP_PROBE;
   s->used = 1;
   sv->nconn += 1;
   memset(&in, 0, sizeof in);
@@ -1636,6 +1688,10 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "br in Accept-Encoding is ignored. The server links zlib.\n"
           "HTTPS needs a -tls build (OpenSSL). It is TLS 1.2 or newer\n"
           "and ALPN http/1.1. Without the TLS flags the port is plain HTTP.\n"
+          "A cleartext connection is HTTP/2 when its first bytes are the\n"
+          "connection preface (prior knowledge). The first octet that breaks\n"
+          "the preface prefix makes it HTTP/1.1 on that same port. An HTTP/1.1\n"
+          "Upgrade to h2c is not used.\n"
           "The default bind host is 127.0.0.1. One worker is one process.\n"
           "max-connections is per worker. SIGINT and SIGTERM stop\n"
           "accepting, finish an in-flight request, and close idle\n"

@@ -161,6 +161,13 @@ any other is 405 `method\n`. `HEAD` still carries
 `missing\n`. This 400 is this server's choice for bad input. The
 json-tls profile sends only valid pairs.
 
+`GET /baseline2?a=&b=` returns the decimal sum of `a` and `b` as
+`text/plain` with no trailing newline. `a` and `b` use the same
+integer rules as `m`. The query must contain exactly one `a` and one
+`b`. A missing or malformed parameter, any other key, a duplicate, an
+empty pair, or a sum that does not fit in 64 bits is 400 `bad\n`.
+Any other method is 405 `method\n`.
+
 `c/muro-json-tls` is the same handler. It calls
 `muro_http_tls_attach_http11`, so ALPN offers only `http/1.1`.
 A client that offers only `h2` gets `no_application_protocol`.

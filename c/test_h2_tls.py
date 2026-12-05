@@ -6,7 +6,8 @@ usage: test_h2_tls.py TLS_BIN [PLAIN_BIN]
 The client speaks TLS with the stdlib ssl module and hand-rolled
 HTTP/2 frames. HPACK encoding and decoding live in this file. No
 third-party modules. PLAIN_BIN, when given, is the same server
-without TLS: a connection preface on that port stays HTTP/1.1.
+without TLS: a connection preface on that port is prior-knowledge
+HTTP/2, and the server's first frame is SETTINGS.
 """
 
 import os
@@ -992,10 +993,15 @@ def test_plain_preface(plain):
         try:
             raw.sendall(PREFACE)
             raw.settimeout(3)
-            buf = raw.recv(256)
+            buf = b""
+            while len(buf) < 9:
+                chunk = raw.recv(256)
+                if not chunk:
+                    break
+                buf += chunk
         finally:
             raw.close()
-        if not buf.startswith(b"HTTP/"):
+        if len(buf) < 9 or buf[3] != 4 or buf.startswith(b"HTTP/"):
             raise Fail("plain preface got %r" % buf[:80])
     finally:
         srv.stop()
@@ -1052,7 +1058,7 @@ def main():
         check("alpn-http/1.1", lambda: test_alpn_http11(port))
         check("alpn-none", lambda: test_alpn_none(port))
         if plain_bin:
-            check("plain-preface-is-http11", lambda: test_plain_preface(plain_bin))
+            check("plain-preface-is-h2c", lambda: test_plain_preface(plain_bin))
     finally:
         srv.stop()
         err = srv.fault()

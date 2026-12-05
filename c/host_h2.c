@@ -75,6 +75,11 @@ typedef struct H2Stream {
   int responded;
   int discard;
   int rst_sent;
+  /* 1 once this side has written RST_STREAM for the stream. rst_sent
+     means the stream is reset by either side (a peer RST sets it and
+     writes nothing). A stream error after a peer RST still needs one
+     RST_STREAM from this side, so stream_rst decides on rst_out. */
+  int rst_out;
   int block_drop;
   int len_fault;
   uint64_t has_len, length, got;
@@ -490,16 +495,21 @@ static void emit_rst(HostH2 *c, uint64_t sid, uint64_t code) {
 
 /* fSend from idle or closed means the book will not take evSendRst.
    A stream error on a closed stream still needs RST_STREAM on the
-   wire (RFC 9113 5.4.2), and the state stays where fault left it. */
+   wire (RFC 9113 5.4.2), and the state stays where fault left it.
+   A peer RST_STREAM sets rst_sent and writes nothing, so this side
+   still sends one RST_STREAM for a stream error that follows it in
+   the same input. It never sends a second one, and nothing here runs
+   in reply to a bare peer RST_STREAM. */
 static void stream_rst(HostH2 *c, H2Stream *s, uint64_t code) {
   h2_Fault f;
-  if (!s || s->rst_sent || c->goaway) return;
+  if (!s || s->rst_out || c->goaway) return;
   f = h2_fault(s->st, h2_muro__tag_Event_evSendRst);
   if (f == h2_muro__tag_Fault_fNone)
     s->st = h2_next(s->st, h2_muro__tag_Event_evSendRst);
   else if (f == h2_muro__tag_Fault_fSend && s->st == h2_muro__tag_StreamState_ssIdle)
     s->st = h2_muro__tag_StreamState_ssClosed;
   s->rst_sent = 1;
+  s->rst_out = 1;
   s->resp_ready = 0;
   emit_rst(c, s->id, code);
 }
@@ -1823,7 +1833,9 @@ static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const u
   c->recv_conn = h2sem_acctConn(a);
   if (s) s->recv_win = h2sem_acctStream(a);
   if (flen && send_wu(c, 0, &c->recv_conn, flen) < 0) return -1;
-  if (s && flen && send_wu(c, sid, &s->recv_win, flen) < 0) return -1;
+  /* A reset stream has no window left to advertise. The connection
+     window above is still required. */
+  if (s && !s->rst_sent && flen && send_wu(c, sid, &s->recv_win, flen) < 0) return -1;
   if (s && s->rst_sent) return 0;
   if (s && !s->len_fault && !s->discard) {
     h2sem_Body b = h2sem_dataStep(s->has_len, s->length, s->got, (uint64_t)data_n);

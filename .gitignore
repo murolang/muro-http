@@ -28,6 +28,8 @@ c/test_step_ref
 c/test_step_slice
 c/test_book_host
 c/test_h2
+c/test_h2c
+c/test_h2c_decide
 c/test_hpack
 c/test_h2sem
 c/test_h2_host

@@ -20,9 +20,13 @@ admit work, and render the response bytes. The HTTP/2 books cover
 framing and stream states, HPACK, and flow-control and field semantics.
 A C host owns the sockets and dispatches each accepted request to a
 handler. HTTPS is opt-in with OpenSSL; ALPN prefers `h2` and also
-offers `http/1.1`. Response gzip is off unless `--gzip` or
-`MURO_HTTP_GZIP=1`. The C host passes h2spec 2.6.0: 146/146 default
-cases and 147/147 `--strict`. This repository is a separate library,
+offers `http/1.1`. A cleartext port also accepts the HTTP/2
+connection preface (prior knowledge). See
+[docs/http2.md](docs/http2.md). Response gzip is off unless `--gzip` or
+`MURO_HTTP_GZIP=1`. The C host passes h2spec 2.6.0
+over TLS: 146/146 default cases and 147/147 `--strict`. Over
+cleartext the same suites pass except h2spec 3.5.2. This repository is a
+separate library,
 version `0.2.0`; it is not part of muro's standard library and it is
 not a book inside [murolang/muro](https://github.com/murolang/muro).
 The Hex package is [`muro_http`](https://hex.pm/packages/muro_http).
@@ -106,7 +110,9 @@ a 50-item array of the expected schema, exits 2 before listening.
 A missing or unusable `count` or `m` is 400 `bad\n`. Any other
 method on `/json` is 405 `method\n`. Any other path is 404
 `missing\n`. `m` is a base-10 integer. A product that does not fit
-in 64 bits is 400.
+in 64 bits is 400. `GET /baseline2?a=&b=` returns the decimal
+sum of `a` and `b` as `text/plain` with no trailing newline. The
+query rules are in [docs/examples.md](docs/examples.md).
 
 `make c/muro-json-tls` links OpenSSL and calls
 `muro_http_tls_attach_http11`, so ALPN offers only `http/1.1`.
@@ -150,7 +156,10 @@ limit gets `REFUSED_STREAM`. A client that offers only `http/1.1`, or
 no ALPN, is served HTTP/1.1. A client that offers ALPN and shares neither id
 gets `no_application_protocol`. A plain HTTP request or other junk
 on the TLS port fails
-the handshake and is closed. Without the TLS flags a `-tls` binary
+the handshake and is closed. A listener with no TLS handshake
+serves HTTP/2 when the connection starts with the prior-knowledge
+preface, and HTTP/1.1 otherwise. `Upgrade: h2c` is not used.
+Without the TLS flags a `-tls` binary
 is plain HTTP. A plain binary given the TLS flags exits 1. The
 handshake, reads, and writes are non-blocking inside the same
 epoll, kqueue, or poll loop, under the same idle, header, and body
@@ -240,8 +249,10 @@ self-signed certificate: HTTPS and ALPN cases, then the same
 conformance suite over HTTPS and over plain HTTP on that binary.
 `make c-sanitize-tls` runs it under ASan and UBSan. `make c-h2spec`
 runs h2spec, the default suite and then `--strict`, on both `-tls`
-servers (146/146 default, 147/147 strict). It needs h2spec on `PATH`
-(or `H2SPEC`) and the openssl CLI.
+servers (146/146 default, 147/147 strict) and on both plain hello
+servers (145/146 default, 146/147 strict). The cleartext miss is
+h2spec 3.5.2. It needs h2spec on `PATH`
+(or `H2SPEC`). The TLS runs also need the openssl CLI.
 Book type-checking,
 emit comparison, and `mix test` are in
 [docs/check.md](docs/check.md).
@@ -346,7 +357,8 @@ and `c/test_h2_tls.py` on both `-tls` servers. `make c-conformance`
 runs the HTTP/1.1 suite against `c/muro-hello` and `c/muro-hello-ref`
 (`make c-conformance-ref` runs the reference server alone).
 `make c-h2spec` runs h2spec 2.6.0 against both `-tls` servers
-(146/146 default, 147/147 strict). CI also runs `make c-sanitize` (ASan and UBSan) and
+(146/146 default, 147/147 strict) and both plain hello servers
+(145/146 default, 146/147 strict). CI also runs `make c-sanitize` (ASan and UBSan) and
 `make fuzz-smoke`. The macOS job runs `make c-check` with kqueue
 and does not run the conformance suite, which starts the hello
 server with `--wait epoll`.

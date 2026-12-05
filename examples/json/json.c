@@ -1,10 +1,11 @@
 /* HttpArena JSON server. GET /json/{count}?m={multiplier} returns the
    first count items of the dataset with total = price * quantity * m.
-   The dataset is loaded once at startup. Each response is serialized
-   from that table into g_body. One worker is one process, and the
-   host copies g_body before the next handler call on that worker.
-   A pointer into this stack would dangle. There is no cache of
-   (count, m) bodies.
+   GET /baseline2?a=&b= returns a+b as text/plain. The dataset is
+   loaded once at startup. Each JSON response is serialized from that
+   table into g_body. The sum uses g_sum. One worker is one process,
+   and the host copies those buffers before the next handler call on
+   that worker. A pointer into this stack would dangle. There is no
+   cache of (count, m) bodies.
 
    c/muro-json is plain HTTP. c/muro-json-tls is the same handler
    with ALPN http/1.1 only. The json-tls profile listens on 8081. */
@@ -644,6 +645,51 @@ static int method_is(const MuroHttpSlice *m, const char *lit) {
   return m->p && m->n == n && memcmp(m->p, lit, n) == 0;
 }
 
+static int baseline_path(const MuroHttpSlice *path) {
+  return path->p && path->n == 10 && memcmp(path->p, "/baseline2", 10) == 0;
+}
+
+/* 0 when the query is exactly one a and one b, each a strict integer.
+   An empty pair, a missing value, a duplicate, or any other key is -1. */
+static int query_ab(const MuroHttpSlice *q, int64_t *a, int64_t *b) {
+  const uint8_t *p;
+  size_t n;
+  size_t i = 0;
+  int got_a = 0;
+  int got_b = 0;
+  if (!q || !q->p || q->n == 0) return -1;
+  p = q->p;
+  n = q->n;
+  /* A trailing separator is an empty pair. */
+  if (p[n - 1] == '&') return -1;
+  while (i < n) {
+    size_t start = i;
+    size_t eq;
+    size_t end;
+    int64_t v;
+    while (i < n && p[i] != '&') i++;
+    end = i;
+    if (i < n && p[i] == '&') i++;
+    if (end == start) return -1;
+    eq = start;
+    while (eq < end && p[eq] != '=') eq++;
+    if (eq == end || eq != start + 1) return -1;
+    if (parse_i64_span(p + eq + 1, end - (eq + 1), &v) < 0) return -1;
+    if (p[start] == 'a') {
+      if (got_a) return -1;
+      *a = v;
+      got_a = 1;
+    } else if (p[start] == 'b') {
+      if (got_b) return -1;
+      *b = v;
+      got_b = 1;
+    } else {
+      return -1;
+    }
+  }
+  return (got_a && got_b) ? 0 : -1;
+}
+
 /* 0 ok, -1 missing or not an integer. Duplicate m is -1. */
 static int query_m(const MuroHttpSlice *q, int64_t *m) {
   const uint8_t *p;
@@ -729,6 +775,35 @@ static int serialize(int count, int64_t m) {
   return 0;
 }
 
+/* Decimal a+b, no newline. The host copies g_sum before the next call. */
+static char g_sum[32];
+
+static int baseline2(const MuroHttpRequest *req, MuroHttpResponse *resp) {
+  static const char text_type[] = "Content-Type: text/plain\r\n";
+  int64_t a = 0;
+  int64_t b = 0;
+  int64_t total = 0;
+  int n;
+  if (!method_is(&req->method, "GET")) {
+    return reply(resp, 405, "Method Not Allowed", text_type, "method\n");
+  }
+  if (query_ab(&req->query, &a, &b) < 0 || __builtin_add_overflow(a, b, &total)) {
+    return reply(resp, 400, "Bad Request", text_type, "bad\n");
+  }
+  n = snprintf(g_sum, sizeof g_sum, "%" PRId64, total);
+  if (n < 0 || (size_t)n >= sizeof g_sum) {
+    return reply(resp, 500, "Internal Server Error", text_type, "error\n");
+  }
+  resp->status = 200;
+  resp->reason = "OK";
+  resp->reason_len = 2;
+  resp->headers = text_type;
+  resp->headers_len = sizeof text_type - 1;
+  resp->body = (const uint8_t *)g_sum;
+  resp->body_len = (size_t)n;
+  return 0;
+}
+
 static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   static const char json_type[] = "Content-Type: application/json\r\n";
   static const char text_type[] = "Content-Type: text/plain\r\n";
@@ -736,6 +811,7 @@ static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user
   int64_t m = 0;
   int rc;
   (void)user;
+  if (baseline_path(&req->path)) return baseline2(req, resp);
   if (!json_path(&req->path)) {
     return reply(resp, 404, "Not Found", text_type, "missing\n");
   }
@@ -768,7 +844,12 @@ static void dataset_usage(FILE *out) {
         "total = price * quantity * m. The body is {\"items\":[...],\"count\":N}\n"
         "with Content-Type: application/json, serialized for that request.\n"
         "A missing or unusable count or m is 400. Any other method on\n"
-        "/json is 405. Any other path is 404. The json-tls profile uses\n"
+        "/json is 405. GET /baseline2?a=&b= returns a+b as text/plain\n"
+        "with no newline. a and b use the same integer rules as m, the\n"
+        "query has exactly those two keys, and a missing value, any\n"
+        "other key, a duplicate, an empty pair, or a sum that does not\n"
+        "fit in 64 bits is 400. Any other method on /baseline2 is 405.\n"
+        "Any other path is 404. The json-tls profile uses\n"
         "the TLS build on port 8081 with --tls-cert and --tls-key. That\n"
         "build offers ALPN http/1.1 only.\n",
         out);

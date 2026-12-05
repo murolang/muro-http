@@ -433,7 +433,9 @@ either way. `c/test_transport.c` exercises both blocked directions,
 the streamed body wait, and the nested poll fallback with a mock
 transport. `handshake` and `alpn_h2` are the last two fields of
 `MuroHttpTransport`. The mock in `c/test_transport.c` sets both to
-null, and that connection stays HTTP/1.1. A shorter positional
+null. That transport has no handshake, so the host probes the
+preface. The mock does not send one, and the connection stays
+HTTP/1.1. A shorter positional
 initializer is a `-Wmissing-field-initializers` error.
 
 `c/host_tls.c` finishes the handshake with `SSL_accept` before any
@@ -483,7 +485,12 @@ accepted `DATA` frame.
 A connection error queues `GOAWAY` with `last_sid` (the highest
 stream id accepted on `HEADERS`) and the book's code, then the host
 closes after those bytes are written. A stream error sends
-`RST_STREAM` and the connection stays up. A bad preface is
+`RST_STREAM` and the connection stays up. A stream error that
+follows a peer `RST_STREAM` in the same read (`DATA`, a
+`WINDOW_UPDATE` of 0, a frame size error) still sends one
+`RST_STREAM`, and never a second one for the same stream. Nothing is
+sent in reply to the peer's `RST_STREAM` alone. A bad preface, once the
+connection is already HTTP/2, is
 `GOAWAY` `PROTOCOL_ERROR` after the initial `SETTINGS`. More than
 `h2_max_streams` open streams gets `RST_STREAM` `REFUSED_STREAM`. A second field
 block is trailers and must carry `END_STREAM`; without it the
@@ -493,17 +500,39 @@ the request body. `HEADERS` on a non-zero even stream id is
 ignored. A finished stream in state closed leaves its slot. The
 id stays closed, so `HEADERS` on it is `GOAWAY` `STREAM_CLOSED`.
 The idle deadline sends `GOAWAY` `NO_ERROR`. A peer `GOAWAY`
-refuses new streams. Plaintext bytes that look like a preface stay
-on the HTTP/1.1 path.
+refuses new streams.
+
+A connection with no TLS handshake is classified from its first
+bytes, once, before the first request. Those bytes are compared
+with the 24-octet connection preface. A strict prefix waits for
+more input and refreshes the idle deadline. The preface may arrive
+one byte at a time. When all 24 match, the connection is HTTP/2
+from byte 0, including any frames in the same read, and
+`c/host_h2.c` checks the preface again. Any differing byte is
+HTTP/1.1, and the buffered bytes are parsed unchanged. A partial
+preface that then ends, or that sits until the idle timeout, is
+not HTTP/2. An HTTP/1.1 request that carries `Upgrade: h2c`,
+`Connection: Upgrade, HTTP2-Settings`, and `HTTP2-Settings` is
+ordinary HTTP/1.1. RFC 9113 deprecated that Upgrade because the
+mechanism was not widely deployed, and only prior knowledge is
+supported. There is no flag to turn prior knowledge off. A TLS
+listener is unchanged: ALPN selects `h2` or `http/1.1`, and this
+check does not run on a connection that has a handshake.
 
 `make c-h2spec` runs [h2spec](https://github.com/summerwind/h2spec)
-2.6.0 against `c/muro-hello-tls` and `c/muro-hello-ref-tls`, first
-the default suite and then `--strict`. `c/h2spec.sh` makes a
-throwaway certificate, starts each server on an ephemeral port, and
-fails unless every case passes. Both servers pass all 146 default
-cases and all 147 strict cases. The target is not part of
-`make c-check`, because it needs h2spec on `PATH` (or `H2SPEC`) and
-the openssl CLI. `H2SPEC_TIMEOUT` sets the per-case timeout in
+2.6.0 against `c/muro-hello-tls` and `c/muro-hello-ref-tls`, and
+with `--cleartext` against `c/muro-hello` and `c/muro-hello-ref`.
+Each run is the default suite and then `--strict`. `c/h2spec.sh`
+makes a throwaway certificate for the TLS runs, starts each server
+on an ephemeral port, and fails unless every case passes, except
+the one cleartext case below. Both TLS servers pass all 146
+default cases and all 147 strict cases. Both cleartext servers
+pass 145 of 146 default cases and 146 of 147 strict cases. The one
+failure is h2spec 3.5.2, which sends a preface that does not match
+and expects `GOAWAY`. On a cleartext listener those bytes are
+HTTP/1.1. The target is not part of `make c-check`, because it
+needs h2spec on `PATH` (or `H2SPEC`). The TLS runs also need the
+openssl CLI. `H2SPEC_TIMEOUT` sets the per-case timeout in
 seconds (default 2).
 
 ## Response gzip

@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- A cleartext listener serves HTTP/2 when the first bytes of the
+  connection are the 24-octet connection preface (prior knowledge).
+  A strict prefix waits for more bytes, including a preface split
+  one byte at a time. The first octet that breaks the preface
+  prefix makes the connection HTTP/1.1, and the buffered bytes are
+  parsed unchanged. The connection uses the same `c/host_h2.c`
+  engine, handler, body limit, stream limit, and idle timeout as
+  TLS HTTP/2. A partial preface that ends or sits idle is not
+  HTTP/2. Only prior knowledge is supported. RFC 9113 deprecated
+  the HTTP/1.1 Upgrade to `h2c` because that mechanism was not
+  widely deployed, and an `Upgrade: h2c` request is ordinary
+  HTTP/1.1. There is no flag to turn this off. TLS listeners are
+  unchanged. A stream error that follows a peer `RST_STREAM`
+  in the same read (`DATA`, a bad `WINDOW_UPDATE`, a frame size
+  error) still sends one `RST_STREAM`, never a second, and nothing
+  is sent in reply to the peer's `RST_STREAM` alone. `make c-h2spec`
+  also runs the default and `--strict` suites against
+  `c/muro-hello` and `c/muro-hello-ref`. Both pass 145 of 146
+  default cases and 146 of 147 strict cases. The remaining case is
+  h2spec 3.5.2, which expects `GOAWAY` for a preface that does not
+  match. Those bytes are HTTP/1.1.
+
+- `examples/json` also serves `GET /baseline2?a=&b=`. The body is the
+  decimal sum of `a` and `b` as `text/plain`, with no trailing
+  newline. `a` and `b` use the same integer rules as `m`. The query
+  must contain exactly one of each. A missing or malformed parameter,
+  any other key, a duplicate, an empty pair, or a sum that does not
+  fit in 64 bits is 400 `bad\n`. Any other method is 405 `method\n`.
+
 - `examples/static/static.c` serves `GET` and `HEAD /static/<name>`
   as `c/muro-static` (plain HTTP/1.1) and `c/muro-static-tls`
   (HTTP/1.1 and HTTP/2 over TLS). The directory is `--static-dir`,

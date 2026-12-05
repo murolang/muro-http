@@ -1171,6 +1171,110 @@ static void test_stream_index(void) {
   host_h2_free(c);
 }
 
+/* RST_STREAM frames for sid in the output. */
+static int rst_count(const uint8_t *p, size_t n, uint32_t sid) {
+  size_t i = 0;
+  int k = 0;
+  while (p && i + 9 <= n) {
+    size_t len = ((size_t)p[i] << 16) | ((size_t)p[i + 1] << 8) | (size_t)p[i + 2];
+    uint32_t id;
+    if (i + 9 + len > n) break;
+    id = ((uint32_t)p[i + 5] << 24) | ((uint32_t)p[i + 6] << 16) | ((uint32_t)p[i + 7] << 8) |
+         (uint32_t)p[i + 8];
+    if (p[i + 3] == 3 && id == sid) k++;
+    i += 9 + len;
+  }
+  return k;
+}
+
+/* Opens stream 1 (HEADERS without END_STREAM), then appends tail
+   frames in the same input. peer_rst puts a peer RST_STREAM(CANCEL)
+   before the tail. The output is left in *p and *n. */
+typedef struct {
+  int peer_rst;
+  int wu_zero;  /* WINDOW_UPDATE with an increment of 0 */
+  int wu_one;   /* WINDOW_UPDATE with an increment of 1 */
+  int prio;     /* a valid 5 octet PRIORITY */
+  int prio_bad; /* a 4 octet PRIORITY, a stream FRAME_SIZE error */
+  int data;
+  int wu_zero2; /* a second WINDOW_UPDATE of 0 after everything else */
+} RstCase;
+
+static void rst_case_run(const RstCase *k, const char *what, long want_code, int want_count) {
+  uint8_t b[1024];
+  const uint8_t rst[4] = {0, 0, 0, 8};
+  const uint8_t wz[4] = {0, 0, 0, 0};
+  const uint8_t w1[4] = {0, 0, 0, 1};
+  const uint8_t pr[5] = {0, 0, 0, 0, 16};
+  const uint8_t data[4] = {'t', 'e', 's', 't'};
+  HostH2 *c = host_h2_new(handle, NULL, 1024, 0);
+  const uint8_t *p;
+  size_t n = 0, len;
+  CHECK(c != NULL, "%s: alloc", what);
+  if (!c) return;
+  len = preface_settings(b, sizeof b);
+  len += put_frame(b + len, sizeof b - len, 1, 0x04, 1, GET_BLOCK, sizeof GET_BLOCK);
+  if (k->peer_rst) len += put_frame(b + len, sizeof b - len, 3, 0, 1, rst, 4);
+  if (k->wu_zero) len += put_frame(b + len, sizeof b - len, 8, 0, 1, wz, 4);
+  if (k->wu_one) len += put_frame(b + len, sizeof b - len, 8, 0, 1, w1, 4);
+  if (k->prio) len += put_frame(b + len, sizeof b - len, 2, 0, 1, pr, 5);
+  if (k->prio_bad) len += put_frame(b + len, sizeof b - len, 2, 0, 1, pr, 4);
+  if (k->data) len += put_frame(b + len, sizeof b - len, 0, 0x01, 1, data, 4);
+  if (k->wu_zero2) len += put_frame(b + len, sizeof b - len, 8, 0, 1, wz, 4);
+  CHECK(host_h2_input(c, b, len) == 0, "%s: closed the connection", what);
+  p = host_h2_pending(c, &n);
+  CHECK(p != NULL, "%s: no output", what);
+  CHECK(rst_count(p, n, 1) == want_count, "%s: %d RST_STREAM frames, want %d", what,
+        rst_count(p, n, 1), want_count);
+  if (want_count > 0)
+    CHECK(rst_code(p, n, 1) == want_code, "%s: code %ld, want %ld", what, rst_code(p, n, 1),
+          want_code);
+  host_h2_free(c);
+}
+
+/* After a peer RST_STREAM the slot is released only on a later read, so
+   frames in the same input still find the stream. Every stream error
+   among them is one local RST_STREAM. Valid frames on the closed
+   stream are ignored. Nothing answers a bare peer RST_STREAM, and
+   this side never sends two for one stream. */
+static void test_peer_rst_class(void) {
+  RstCase k;
+  memset(&k, 0, sizeof k);
+  k.peer_rst = 1;
+  rst_case_run(&k, "peer RST alone", -1, 0);
+  k.wu_one = 1;
+  rst_case_run(&k, "peer RST then valid WINDOW_UPDATE", -1, 0);
+  k.prio = 1;
+  rst_case_run(&k, "peer RST then valid WINDOW_UPDATE and PRIORITY", -1, 0);
+  memset(&k, 0, sizeof k);
+  k.peer_rst = 1;
+  k.wu_zero = 1;
+  rst_case_run(&k, "peer RST then WINDOW_UPDATE 0", 1, 1);
+  memset(&k, 0, sizeof k);
+  k.peer_rst = 1;
+  k.data = 1;
+  rst_case_run(&k, "peer RST then DATA", 5, 1);
+  memset(&k, 0, sizeof k);
+  k.peer_rst = 1;
+  k.prio_bad = 1;
+  rst_case_run(&k, "peer RST then short PRIORITY", 6, 1);
+  memset(&k, 0, sizeof k);
+  k.peer_rst = 1;
+  k.wu_zero = 1;
+  k.data = 1;
+  k.prio_bad = 1;
+  k.wu_zero2 = 1;
+  rst_case_run(&k, "peer RST then four stream errors", 1, 1);
+  /* This side resets first, then more bad frames arrive. */
+  memset(&k, 0, sizeof k);
+  k.wu_zero = 1;
+  rst_case_run(&k, "our RST alone", 1, 1);
+  k.data = 1;
+  k.prio_bad = 1;
+  k.wu_zero2 = 1;
+  rst_case_run(&k, "our RST then more bad frames", 1, 1);
+}
+
 int main(void) {
   test_dyn_decode_oom();
   test_dyn_encode_oom();
@@ -1188,6 +1292,7 @@ int main(void) {
   test_streams_cap(32);
   test_streams_cap(100);
   test_streams_cap(256);
+  test_peer_rst_class();
   test_request_memo_insert();
   test_request_memo_evict();
   test_request_memo_invalid();

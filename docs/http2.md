@@ -10,8 +10,9 @@ structural rules of each frame type, the field-block rule for
 The book is a set of pure functions of octets and small enums. It does
 not read a socket, keep a clock, decode HPACK, count flow-control
 windows, or number streams. `c/host_h2.c` calls `checkPreface`,
-`checkFrame`, `nextExpect`, `next`, `fault`, and `encOctet` on a TLS
-connection whose ALPN result is `h2`. HPACK is
+`checkFrame`, `nextExpect`, `next`, `fault`, and `encOctet` for a
+TLS connection whose ALPN result is `h2`, and for a cleartext
+connection whose first bytes are the preface. HPACK is
 [hpack.md](hpack.md). Windows and header semantics are
 [h2sem.md](h2sem.md). The HTTP/1.1 books do not depend on this book.
 
@@ -142,5 +143,10 @@ The framing book still does not decode HPACK or count windows. Those
 are the other two HTTP/2 books. `c/host_h2.c` keeps the stream table,
 the dynamic-table strings, and the bytes, and it calls the three
 books. `c/host_tls.c` offers ALPN `h2` and then `http/1.1`. A
-connection that selects `h2` is handled there. `http/1.1`, no ALPN,
-and plaintext stay on the HTTP/1.1 path. See [host.md](host.md).
+connection that selects `h2` is handled there. `http/1.1` and no
+ALPN stay on the HTTP/1.1 path. A connection with no TLS handshake
+is HTTP/2 when its first bytes are the connection preface, and
+HTTP/1.1 otherwise. A strict prefix waits. The same `c/host_h2.c`
+engine serves both. Only prior knowledge is supported. RFC 9113
+deprecated the HTTP/1.1 Upgrade to `h2c` because that mechanism was
+not widely deployed. See [host.md](host.md).
