@@ -43,6 +43,22 @@
   connections. The wait backend's watch table grows to that plus a
   few reserved fds.
 
+- WebSocket on the plain TCP host. `ws_path`, `--ws-path`, or
+  `MURO_HTTP_WS_PATH` names one path. After prior knowledge chooses
+  HTTP/1.1, a request on that path with `Upgrade: websocket` is
+  handed to the existing engine in `c/host_ws.c`. The application
+  callback receives each complete text or binary message.
+  `examples/json` echoes at `/ws`. A TLS listener ignores `ws_path`.
+  Ingress scanning is linear in the frame count, and messages are
+  delivered between reads. An upgrade that arrives while an earlier
+  response is still flushing is taken once the connection is quiet.
+  An idle open socket sends Close 1001 with reason `idle timeout`
+  and waits two seconds for the peer Close. `--ws-max-message` and
+  `MURO_HTTP_WS_MAX_MESSAGE` cap the largest message and the largest
+  frame (default 64 MiB). `c/test_ws` and `c/test_ws_host.py` run in
+  `make c-check`. `make c-ws-autobahn-main` runs the Autobahn
+  fuzzingclient against that `/ws`.
+
 - An HTTP/1.1 read is memoized on the request frame. The frame is
   the request's own bytes when the request is finished and bytes
   remain after it. A short body, an open header, a streaming body,
