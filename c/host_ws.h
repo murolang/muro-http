@@ -92,6 +92,21 @@ typedef struct WsConn {
   unsigned peer_code;
   /* Close code this end sent, 0 if none. */
   unsigned sent_code;
+  /* Ingress-room scan frontier. When scan_live is set, a scan that
+     started at (scan_anchor, scan_anchor_mlen) has already accounted
+     for every complete frame before scan_off, and scan_mlen is the
+     running reassembled length at that point. The next room check
+     resumes there. Cleared when rpos changes or the buffer is
+     compacted, because those moves change what the offsets mean. */
+  size_t scan_anchor;
+  size_t scan_anchor_mlen;
+  size_t scan_off;
+  size_t scan_mlen;
+  int scan_live;
+  /* Header octets the ingress-room scan has handed to the frame
+     parser since init. Many tiny frames should make this grow in
+     proportion to the frame count. */
+  uint64_t ingress_scanned;
 } WsConn;
 
 /* 0 ok. cfg NULL takes ws_config_init. */
@@ -133,6 +148,17 @@ void ws_conn_wrote(WsConn *c, size_t n);
    taken: the host shuts the stream down. */
 int ws_conn_done(const WsConn *c);
 
+/* Where a WebSocket upgrade begins in buf, which starts at an
+   HTTP/1.1 request boundary. path is the configured request-target
+   path. Returns the offset of the first complete request whose
+   path equals path and whose Upgrade field is a WebSocket upgrade
+   (the book's isUpgrade). Bytes before that offset are complete
+   requests that are not that upgrade. Returns n when buf holds no
+   such request: an incomplete request ends the scan, and that
+   prefix stays on the HTTP/1.1 path until the request is complete.
+   path NULL or empty returns n. */
+size_t ws_upgrade_off(const uint8_t *buf, size_t n, const char *path);
+
 /* Sec-WebSocket-Accept for a key (RFC 6455 4.2.2): base64 of the
    SHA-1 of the key and the GUID. out gets 28 characters and a NUL.
    0 ok, -1 on an OpenSSL failure. */
@@ -141,5 +167,8 @@ int ws_accept_key(const uint8_t *key, size_t key_n, char out[29]);
 /* Capacity of the inbound buffer, in bytes. Tests use this to check
    an oversize frame is refused before the payload is buffered. */
 size_t ws_conn_rbuf_cap(const WsConn *c);
+
+/* See WsConn.ingress_scanned. */
+uint64_t ws_conn_ingress_scanned(const WsConn *c);
 
 #endif

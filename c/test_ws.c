@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "host_ws.h"
 
@@ -807,6 +808,156 @@ int main(void) {
   }
 
   free(b.p);
+
+  /* ws_upgrade_off: the main host uses this to decide, at a request
+     boundary, whether the bytes already read are a WebSocket upgrade.
+     It does not answer the request. */
+  {
+    const char *up = "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n"
+                     "Connection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                     "Sec-WebSocket-Version: 13\r\n\r\n";
+    const char *badver = "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n"
+                         "Connection: Upgrade\r\n"
+                         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                         "Sec-WebSocket-Version: 8\r\n\r\n";
+    const char *nokey = "GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n"
+                        "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    const char *plain = "GET /ws HTTP/1.1\r\nHost: h\r\n\r\n";
+    const char *other = "GET /other HTTP/1.1\r\nHost: h\r\n\r\n";
+    const char *query = "GET /ws?x=1 HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n\r\n";
+    char cat[1024];
+    size_t un, on, qn;
+    unsigned char frame[6] = {0x81, 0x80, 0x37, 0xfa, 0x21, 0x3d};
+    un = strlen(up);
+    on = strlen(other);
+    qn = strlen(query);
+    CHECK(ws_upgrade_off(NULL, 0, "/ws") == 0, "empty buffer");
+    CHECK(ws_upgrade_off((const uint8_t *)up, un, NULL) == un, "no path");
+    CHECK(ws_upgrade_off((const uint8_t *)up, un, "") == un, "empty path");
+    CHECK(ws_upgrade_off((const uint8_t *)up, un, "/ws") == 0, "upgrade at 0");
+    CHECK(ws_upgrade_off((const uint8_t *)up, un, "/chat") == un, "other path");
+    CHECK(ws_upgrade_off((const uint8_t *)plain, strlen(plain), "/ws") == strlen(plain),
+          "no upgrade header");
+    CHECK(ws_upgrade_off((const uint8_t *)badver, strlen(badver), "/ws") == 0, "bad version still upgrades");
+    CHECK(ws_upgrade_off((const uint8_t *)nokey, strlen(nokey), "/ws") == 0, "missing key still upgrades");
+    CHECK(ws_upgrade_off((const uint8_t *)up, un - 4, "/ws") == un - 4, "incomplete request");
+    CHECK(ws_upgrade_off((const uint8_t *)query, qn, "/ws") == 0, "query path");
+    memcpy(cat, other, on);
+    memcpy(cat + on, up, un);
+    CHECK(ws_upgrade_off((const uint8_t *)cat, on + un, "/ws") == on, "after a keep-alive request");
+    memcpy(cat, up, un);
+    memcpy(cat + un, frame, sizeof frame);
+    CHECK(ws_upgrade_off((const uint8_t *)cat, un + sizeof frame, "/ws") == 0, "frames after the request");
+    memcpy(cat, other, on);
+    memcpy(cat + on, other, on);
+    memcpy(cat + on + on, up, un);
+    CHECK(ws_upgrade_off((const uint8_t *)cat, on + on + un, "/ws") == on + on, "two requests then upgrade");
+    {
+      const char *partial = "GET /ws HTTP/1.1\r\nHost: h\r\n";
+      size_t pn = strlen(partial);
+      CHECK(ws_upgrade_off((const uint8_t *)partial, pn, "/ws") == pn, "partial headers stay put");
+    }
+  }
+
+  /* 4 MiB as 64-byte fragments. The ingress scan used to walk every
+     buffered frame on each input, which is quadratic in the fragment
+     count. With or without ws_conn_next between inputs, the header
+     bytes examined stay proportional to the fragment count, and a
+     wall clock well under the quadratic time. Interleaved delivery
+     also keeps the inbound buffer from growing with the message. */
+  {
+    enum { CHUNK = 64, NFRAG = (4 * 1024 * 1024) / CHUNK };
+    unsigned char *pay = malloc((size_t)NFRAG * CHUNK);
+    size_t *foff = malloc((size_t)NFRAG * sizeof(size_t));
+    size_t *flen = malloc((size_t)NFRAG * sizeof(size_t));
+    int pass;
+    Buf frag = {0};
+    size_t i;
+    CHECK(pay && foff && flen, "fragment fixture allocated");
+    if (pay && foff && flen) {
+      for (i = 0; i < (size_t)NFRAG * CHUNK; i++) pay[i] = (unsigned char)(i * 131u);
+      for (i = 0; i < (size_t)NFRAG; i++) {
+        size_t k = CHUNK;
+        int fin = i + 1 == (size_t)NFRAG;
+        foff[i] = frag.n;
+        frame(&frag, fin, i == 0 ? 2 : 0, pay + i * CHUNK, k);
+        flen[i] = frag.n - foff[i];
+      }
+      for (pass = 0; pass < 2; pass++) {
+        WsConn c;
+        WsMessage m;
+        struct timespec t0, t1;
+        memset(&m, 0, sizeof m);
+        uint64_t scanned0, scanned, ms;
+        size_t rpeak = 0;
+        int nmsg = 0;
+        ws_conn_init(&c, NULL);
+        ws_conn_input(&c, (const unsigned char *)UPGRADE, strlen(UPGRADE));
+        CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_OPEN, "fragment pass %d open", pass);
+        scanned0 = ws_conn_ingress_scanned(&c);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (i = 0; i < (size_t)NFRAG; i++) {
+          int took = ws_conn_input(&c, frag.p + foff[i], flen[i]);
+          size_t cap;
+          CHECK(took == (int)flen[i], "fragment %zu accepted %d", i, took);
+          cap = ws_conn_rbuf_cap(&c);
+          if (cap > rpeak) rpeak = cap;
+          if (pass == 1) {
+            int nx = ws_conn_next(&c, &m);
+            if (i + 1 < (size_t)NFRAG) {
+              CHECK(nx == 0 && c.state == WS_OPEN, "mid fragment %zu next %d state %d", i, nx,
+                    c.state);
+            } else if (nx == 1) {
+              nmsg++;
+            }
+          }
+        }
+        if (pass == 0) {
+          while (ws_conn_next(&c, &m) == 1) nmsg++;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        /* Borrow when the nanosecond field wraps. A raw unsigned cast
+           of a negative delta reports a huge duration. */
+        {
+          time_t dsec = t1.tv_sec - t0.tv_sec;
+          long dnsec = t1.tv_nsec - t0.tv_nsec;
+          if (dnsec < 0) {
+            dsec--;
+            dnsec += 1000000000L;
+          }
+          if (dsec < 0) {
+            ms = 0;
+          } else {
+            ms = (uint64_t)dsec * 1000u + (uint64_t)dnsec / 1000000u;
+          }
+        }
+        scanned = ws_conn_ingress_scanned(&c) - scanned0;
+        CHECK(nmsg == 1 && m.n == (size_t)NFRAG * CHUNK && m.p &&
+                  memcmp(m.p, pay, m.n) == 0,
+              "fragment pass %d message %d len %zu", pass, nmsg, m.n);
+        /* A few header parses per fragment. The old scan was about
+           nfrag^2 / 2 header walks, thousands of times this budget. */
+        CHECK(scanned < (uint64_t)NFRAG * 64u, "fragment pass %d scanned %llu", pass,
+              (unsigned long long)scanned);
+        CHECK(ms < 8000u, "fragment pass %d took %llu ms", pass, (unsigned long long)ms);
+        if (pass == 1) {
+          CHECK(rpeak <= 8192, "interleaved rbuf cap %zu", rpeak);
+        }
+        printf("fragment-ingress pass %d scanned %llu ms %llu rbuf %zu\n", pass,
+               (unsigned long long)scanned, (unsigned long long)ms, rpeak);
+        ws_conn_free(&c);
+      }
+    }
+    free(pay);
+    free(foff);
+    free(flen);
+    free(frag.p);
+  }
+
   if (failures) {
     fprintf(stderr, "test_ws: %d of %d checks failed\n", failures, checks);
     return 1;

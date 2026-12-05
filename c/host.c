@@ -10,7 +10,9 @@
    response is written from that pointer. Several HTTP/1.1 responses
    already produced from the bytes in hand are copied and written
    together. HTTP/2 framing is c/host_h2.c. A cleartext connection
-   whose first bytes are the connection preface uses that engine. */
+   whose first bytes are the connection preface uses that engine.
+   A plain-TCP request on the configured path with Upgrade: websocket
+   leaves the step for c/host_ws.c. A TLS listener does not. */
 
 #include "shim.h"
 #include "conn.h"
@@ -21,6 +23,7 @@
 #include "host_date.h"
 #include "host_stream.h"
 #include "host_h2.h"
+#include "host_ws.h"
 #include "h2c.h"
 #include "step.h"
 #include "host_gzip.h"
@@ -47,7 +50,11 @@ enum {
   IN_CAP = 65536,
   OUT_CAP = 69632,
   /* Cleartext connection: the preface is not decided yet. */
-  APP_PROBE = 3
+  APP_PROBE = 3,
+  /* Plain TCP, after the upgrade request left the HTTP/1.1 step. */
+  APP_WS = 4,
+  /* After Close 1001, wait this long for the peer's Close. */
+  WS_CLOSE_WAIT_MS = 2000
 };
 
 static volatile sig_atomic_t stop_flag;
@@ -143,8 +150,19 @@ typedef struct Slot {
   int tail_rd; /* what the step asked for after the tail */
   int tail_wr;
   uint64_t tail_deadline;
-  int app; /* 0 TLS handshake, 1 HTTP/1.1, 2 HTTP/2, 3 cleartext preface probe */
+  int app; /* 0 TLS handshake, 1 HTTP/1.1, 2 HTTP/2, 3 preface probe, 4 WebSocket */
   struct HostH2 *h2;
+  WsConn *ws;
+  /* Upgrade bytes parked until the HTTP/1.1 response in front of them
+     has been written. Not part of the step's in_len. */
+  uint8_t *ws_hold;
+  size_t ws_hold_len;
+  /* The peer closed while those bytes were still held. ws_enter
+     applies it once, then clears it. */
+  int ws_peer_eof;
+  /* Idle timeout already queued Close 1001. The deadline is the
+     close window and must not be pushed back by later I/O. */
+  int ws_bye;
   struct Server *owner;
   /* A deferred response (MuroHttpResponse.delay_ms). hold_at is the
      monotonic millisecond the held span may leave, 0 when nothing is
@@ -186,6 +204,11 @@ typedef struct Server {
   int ack_owed; /* SCM_RIGHTS receipts not yet acked to the parent */
   int wake_r; /* self-pipe. SIGINT/SIGTERM write the other end. */
   const MuroHttpTransport *xt; /* NULL is plain TCP */
+  const char *ws_path; /* NULL, or ignored when xt is set: WebSocket off */
+  MuroHttpWsHandler ws_on_message;
+  void *ws_user;
+  /* Positive. 0 is filled from the config default before serve. */
+  int ws_max_message;
   /* Deferred-response deadlines, one per slot at most, so the count
      per worker is bounded by max_conn. */
   HostTimers *holds;
@@ -413,8 +436,8 @@ static void close_slot(Server *sv, Slot *s) {
   /* A held response must not leave before its time, so a held slot
      closes without a status. Its deadline is dropped. */
   if (s->hold_at) host_timers_drop(sv->holds, (int)(s - sv->slots));
-  /* An HTTP/2 socket must not receive an HTTP/1.1 status line. */
-  if (s->app != 2 && !s->hold_at) status_before_close(sv, s);
+  /* An HTTP/2 or WebSocket socket must not receive an HTTP/1.1 status line. */
+  if (s->app != 2 && s->app != APP_WS && !s->hold_at) status_before_close(sv, s);
   free(s->hold_close);
   s->hold_close = NULL;
   host_poll_watch(sv->pq, s->fd, 0, 0);
@@ -429,6 +452,11 @@ static void close_slot(Server *sv, Slot *s) {
   close(s->fd);
   host_h2_free(s->h2);
   s->h2 = NULL;
+  ws_conn_free(s->ws);
+  free(s->ws);
+  s->ws = NULL;
+  free(s->ws_hold);
+  s->ws_hold = NULL;
   muro_http_step_shutdown(&s->step);
   host_in_close(&s->hin);
   free(s->step.in);
@@ -1133,7 +1161,7 @@ static int h2_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *
 /* 1 HTTP/1.1, 2 HTTP/2, 0 handshake still waiting, -1 failed. */
 static int ensure_app(Server *sv, Slot *s) {
   int rc;
-  if (s->app == 1 || s->app == 2) return s->app;
+  if (s->app == 1 || s->app == 2 || s->app == APP_WS) return s->app;
   if (!s->xc || !sv->xt || !sv->xt->handshake) {
     s->app = 1;
     return 1;
@@ -1196,10 +1224,247 @@ static void h2_readable(Server *sv, Slot *s, int hangup) {
   if (s->used) sync_watch(sv, s);
 }
 
+static int ws_send_cb(void *ws, int op, const uint8_t *p, size_t n) {
+  return ws_conn_send((WsConn *)ws, op, p, n);
+}
+
+static void ws_arm(Server *sv, Slot *s) {
+  if (s->ws_bye) return;
+  s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+}
+
+/* TLS has no WebSocket path. An empty path is off. */
+static int ws_enabled(const Server *sv) { return sv->ws_path && sv->ws_path[0] && !sv->xt; }
+
+/* A request boundary: nothing already accepted is waiting to be written. */
+static int ws_http_quiet(const Slot *s) {
+  int phase;
+  if (s->app != 1 || s->hold_at || tail_owed(s) || s->pend || s->pend_len || s->want_write) return 0;
+  phase = muro_http_step_phase(&s->step);
+  return phase == MURO_STEP_PH_READ || phase == MURO_STEP_PH_IDLE;
+}
+
+static void ws_deliver(Server *sv, Slot *s) {
+  if (!s->ws) return;
+  for (;;) {
+    WsMessage msg;
+    if (ws_conn_next(s->ws, &msg) != 1) return;
+    if (sv->ws_on_message) sv->ws_on_message(msg.op, msg.p, msg.n, ws_send_cb, s->ws, sv->ws_user);
+  }
+}
+
+/* Write every queued byte. A short write parks like an HTTP/1.1 span:
+   writable, and not readable, until the queue is gone. */
+static void ws_flush(Server *sv, Slot *s) {
+  if (!s->used || !s->ws) return;
+  for (;;) {
+    size_t n = 0;
+    size_t wrote = 0;
+    const uint8_t *p;
+    int er;
+    if (!s->used) return;
+    p = ws_conn_out(s->ws, &n);
+    if (!p || n == 0) {
+      if (ws_conn_done(s->ws)) {
+        close_slot(sv, s);
+        return;
+      }
+      s->want_read = 1;
+      s->want_write = 0;
+      return;
+    }
+    er = emit_span(sv, s, p, n, 0, &wrote);
+    if (er == 0) {
+      s->want_write = 1;
+      s->want_read = 0;
+      return;
+    }
+    if (er < 0) {
+      close_slot(sv, s);
+      return;
+    }
+    ws_conn_wrote(s->ws, wrote);
+    ws_arm(sv, s);
+  }
+}
+
+static void ws_pump(Server *sv, Slot *s) {
+  ws_deliver(sv, s);
+  if (s->used) ws_flush(sv, s);
+}
+
+/* 0 when s is a live WebSocket, -1 when it was closed. buf is copied. */
+static int ws_enter(Server *sv, Slot *s, const uint8_t *buf, size_t n) {
+  WsConn *c;
+  int took;
+  int peer_eof = s->ws_peer_eof;
+  WsConfig wcfg;
+  int cap;
+  s->ws_peer_eof = 0;
+  c = calloc(1, sizeof *c);
+  if (!c) {
+    close_slot(sv, s);
+    return -1;
+  }
+  ws_config_init(&wcfg);
+  cap = sv->ws_max_message > 0 ? sv->ws_max_message : (64 << 20);
+  wcfg.max_message = (size_t)cap;
+  wcfg.max_frame = (uint64_t)cap;
+  if (ws_conn_init(c, &wcfg) < 0) {
+    free(c);
+    close_slot(sv, s);
+    return -1;
+  }
+  s->ws = c;
+  s->app = APP_WS;
+  s->pend = NULL;
+  s->pend_len = 0;
+  s->pend_interim = 0;
+  s->pend_cont = 0;
+  s->want_write = 0;
+  s->want_read = 1;
+  muro_http_step_set_in_len(&s->step, 0);
+  ws_arm(sv, s);
+  if (n > 0) {
+    took = ws_conn_input(c, buf, n);
+    if (took < 0) {
+      close_slot(sv, s);
+      return -1;
+    }
+  }
+  ws_pump(sv, s);
+  if (s->used && peer_eof && s->ws) {
+    ws_conn_eof(s->ws);
+    ws_flush(sv, s);
+  }
+  return s->used ? 0 : -1;
+}
+
+static void ws_finish_hold(Server *sv, Slot *s) {
+  uint8_t *hold;
+  size_t n;
+  if (!s->used || !s->ws_hold || s->app != 1 || !ws_http_quiet(s)) return;
+  if (muro_http_step_in_len(&s->step) != 0) return;
+  hold = s->ws_hold;
+  n = s->ws_hold_len;
+  s->ws_hold = NULL;
+  s->ws_hold_len = 0;
+  if (ws_enter(sv, s, hold, n) < 0) {
+    free(hold);
+    return;
+  }
+  free(hold);
+}
+
+/* Move a complete upgrade off the step buffer onto ws_hold.
+   1 when the buffer held only that upgrade (in_len is now 0).
+   0 when there is nothing to move, or a prefix request remains.
+   -1 when the slot was closed.
+   Quiet is not required. A response still going out must not see
+   these bytes when it finishes and the step parses whatever is left. */
+static int ws_snip(Server *sv, Slot *s) {
+  uint8_t *p = NULL;
+  size_t len = 0;
+  size_t cap = 0;
+  size_t off;
+  uint8_t *hold;
+  if (!s->used || !ws_enabled(sv) || s->app != 1 || s->ws_hold) return 0;
+  muro_http_step_recv(&s->step, &p, &len, &cap);
+  (void)cap;
+  if (!p || len == 0) return 0;
+  off = ws_upgrade_off(p, len, sv->ws_path);
+  if (off >= len) return 0;
+  hold = malloc(len - off);
+  if (!hold) {
+    close_slot(sv, s);
+    return -1;
+  }
+  memcpy(hold, p + off, len - off);
+  s->ws_hold = hold;
+  s->ws_hold_len = len - off;
+  muro_http_step_set_in_len(&s->step, off);
+  return off == 0 ? 1 : 0;
+}
+
+/* Snip, then enter when the connection is quiet and nothing remains
+   in front of the upgrade.
+   1 when the caller must not feed BYTES to the step: the socket is a
+   WebSocket now, or the buffer was only an upgrade and those bytes
+   stay held until the response in front of them has left. */
+static int ws_consider(Server *sv, Slot *s) {
+  int only;
+  if (!s->used) return 1;
+  only = ws_snip(sv, s);
+  if (!s->used) return 1;
+  ws_finish_hold(sv, s);
+  if (!s->used || s->app == APP_WS) return 1;
+  return only ? 1 : 0;
+}
+
+static void ws_readable(Server *sv, Slot *s, int hangup) {
+  uint8_t buf[65536];
+  int got = 0;
+  int hit_eof = 0;
+  /* One readiness turn reads at most this many bytes, then yields.
+     Level-triggered polling reports anything still queued, so one
+     connection cannot hold the loop for a whole burst. */
+  size_t budget = 256 * 1024;
+  if (!s->ws) {
+    close_slot(sv, s);
+    return;
+  }
+  while (s->used && s->want_read && budget > 0) {
+    size_t chunk = budget < sizeof buf ? budget : sizeof buf;
+    ssize_t n = slot_read(sv, s, buf, chunk);
+    int took;
+    if (n > 0) {
+      took = ws_conn_input(s->ws, buf, (size_t)n);
+      got = 1;
+      if (took < 0) {
+        close_slot(sv, s);
+        return;
+      }
+      /* Deliver before the next read. A run of tiny fragments is
+         then consumed as it arrives, the same way the poll echo
+         server runs its message loop after each input. Holding
+         every frame until EAGAIN made both the scan and the
+         buffers grow with the whole burst. */
+      ws_deliver(sv, s);
+      if (!s->used) return;
+      /* A short take is a frame the engine already refused, or a
+         request that filled its cap. The rest is not kept. */
+      if ((size_t)took < (size_t)n) break;
+      budget -= (size_t)n;
+      continue;
+    }
+    if (n == 0) {
+      hit_eof = 1;
+      break;
+    }
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+    close_slot(sv, s);
+    return;
+  }
+  if (!s->used) return;
+  /* Messages already buffered are delivered before peer EOF drops them. */
+  ws_deliver(sv, s);
+  if (!s->used) return;
+  if (hit_eof || hangup) ws_conn_eof(s->ws);
+  if (got) ws_arm(sv, s);
+  ws_flush(sv, s);
+  if (s->used) sync_watch(sv, s);
+}
+
 static void resume_write(Server *sv, Slot *s) {
   StepIn in;
   size_t wrote = 0;
   int rc;
+  if (s->app == APP_WS) {
+    ws_flush(sv, s);
+    if (s->used) sync_watch(sv, s);
+    return;
+  }
   if (s->app == 2) {
     h2_flush(sv, s);
     if (s->used) sync_watch(sv, s);
@@ -1210,7 +1475,10 @@ static void resume_write(Server *sv, Slot *s) {
     int fr = tail_flush(sv, s);
     if (fr == 1) fr = tail_finish(sv, s);
     if (fr <= 0) {
-      if (s->used) sync_watch(sv, s);
+      if (s->used) {
+        ws_consider(sv, s);
+        if (s->used) sync_watch(sv, s);
+      }
       return;
     }
   }
@@ -1218,7 +1486,13 @@ static void resume_write(Server *sv, Slot *s) {
     sync_watch(sv, s);
     return;
   }
-  if (!s->used || !s->pend || s->pend_len == 0) return;
+  if (!s->used || !s->pend || s->pend_len == 0) {
+    if (s->used) {
+      ws_consider(sv, s);
+      if (s->used) sync_watch(sv, s);
+    }
+    return;
+  }
   rc = emit_span(sv, s, s->pend, s->pend_len, s->pend_interim, &wrote);
   if (rc == 0) {
     s->want_write = 1;
@@ -1239,8 +1513,14 @@ static void resume_write(Server *sv, Slot *s) {
   s->pend_len = 0;
   s->pend_interim = 0;
   s->pend_cont = 0;
+  /* Pull a pipelined upgrade out before the finished response lets
+     the step parse whatever is still buffered. */
+  if (ws_snip(sv, s) < 0 || !s->used) return;
   drive(sv, s, &in);
-  if (s->used) sync_watch(sv, s);
+  if (s->used) {
+    ws_consider(sv, s);
+    if (s->used) sync_watch(sv, s);
+  }
 }
 
 /* The first 24 octets matched the preface. Feed the HTTP/2 engine
@@ -1288,6 +1568,10 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
       close_slot(sv, s);
       return;
     }
+  }
+  if (s->app == APP_WS) {
+    ws_readable(sv, s, hangup);
+    return;
   }
   if (s->app == 2) {
     h2_readable(sv, s, hangup);
@@ -1349,12 +1633,27 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
     }
     s->app = 1;
   }
+  if (s->app == 1) {
+    int peer = hit_eof || hangup;
+    /* A close that arrives with the upgrade has to survive until the
+       response in front of it has left. The step handles a close on
+       its own request, so drop the flag when nothing was held. */
+    if (peer) s->ws_peer_eof = 1;
+    if (ws_consider(sv, s)) {
+      if (s->used) sync_watch(sv, s);
+      return;
+    }
+    if (peer && s->used && !s->ws_hold) s->ws_peer_eof = 0;
+  }
   s->deadline = 0;
   memset(&in, 0, sizeof in);
   in.kind = (hit_eof || hangup) ? MURO_STEP_PEER_CLOSED : MURO_STEP_BYTES;
   in.empty_before = fresh;
   drive(sv, s, &in);
-  if (s->used) sync_watch(sv, s);
+  if (s->used) {
+    ws_consider(sv, s);
+    if (s->used) sync_watch(sv, s);
+  }
 }
 
 static int fd_skipped(int fd);
@@ -1469,6 +1768,25 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
     s->body_idle = 1;
     return;
   }
+  /* Same idle window as HTTP/1.1. An open socket gets Close 1001
+     and a short wait for the peer's Close. The opening handshake
+     has no Close to send, so that stall drops the TCP connection. */
+  if (s->app == APP_WS) {
+    static const char why[] = "idle timeout";
+    if (s->ws && s->ws->state == WS_OPEN && !s->ws_bye) {
+      s->ws_bye = 1;
+      if (ws_conn_close(s->ws, WS_CLOSE_GOING_AWAY, why, sizeof why - 1) < 0) {
+        close_slot(sv, s);
+        return;
+      }
+      s->deadline = now + (uint64_t)WS_CLOSE_WAIT_MS;
+      ws_flush(sv, s);
+      if (s->used) sync_watch(sv, s);
+      return;
+    }
+    close_slot(sv, s);
+    return;
+  }
   if (s->app == 2) {
     s->deadline = 0;
     host_h2_idle(s->h2);
@@ -1484,11 +1802,25 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
   }
   /* An idle preface prefix is not HTTP/2: same as the EOF path. */
   if (s->app == APP_PROBE) s->app = 1;
+  if (s->app == 1) {
+    int skip = ws_consider(sv, s);
+    if (!s->used) return;
+    if (skip) {
+      /* Enter armed a fresh deadline. A hold that is not quiet yet
+         must not leave a deadline in the past and spin the timer. */
+      if (s->app != APP_WS) s->deadline = 0;
+      sync_watch(sv, s);
+      return;
+    }
+  }
   s->deadline = 0;
   memset(&in, 0, sizeof in);
   in.kind = MURO_STEP_NOW;
   drive(sv, s, &in);
-  if (s->used) sync_watch(sv, s);
+  if (s->used) {
+    ws_consider(sv, s);
+    if (s->used) sync_watch(sv, s);
+  }
 }
 
 /* These servers do not call muro_http_body_read while the image is
@@ -1599,6 +1931,8 @@ static int adopt_fd(Server *sv, int fd) {
   memset(&in, 0, sizeof in);
   in.kind = MURO_STEP_ACCEPTED;
   drive(sv, s, &in);
+  if (!s->used) return -1;
+  ws_consider(sv, s);
   if (!s->used) return -1;
   sync_watch(sv, s);
   if (sv->fatal) return -1;
@@ -1866,6 +2200,24 @@ void muro_http_config_init(MuroHttpConfig *cfg) {
   cfg->gzip = 0;
   cfg->gzip_min_bytes = 256;
   cfg->gzip_level = 1;
+  cfg->ws_path = NULL;
+  cfg->ws_on_message = NULL;
+  cfg->ws_user = NULL;
+  cfg->ws_max_message = 64 << 20;
+}
+
+/* A request-target path: one slash, then no space, control byte, '?' or '#'. */
+static int ws_path_ok(const char *p) {
+  size_t n;
+  size_t i;
+  if (!p || !p[0]) return 0;
+  n = strlen(p);
+  if (n > 256 || p[0] != '/') return 0;
+  for (i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)p[i];
+    if (c <= 0x20 || c == 0x7f || c == '?' || c == '#') return 0;
+  }
+  return 1;
 }
 
 void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
@@ -1888,13 +2240,16 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "  --gzip                 gzip a buffered response when the client accepts it\n"
           "  --gzip-min-bytes N     smallest body to gzip. default 256\n"
           "  --gzip-level N         zlib level, 1 through 9. default 1\n"
+          "  --ws-path PATH         plain-TCP WebSocket path. default off\n"
+          "  --ws-max-message N     WebSocket message cap in bytes. default 67108864\n"
           "\n"
           "Environment, used when the flag is absent: MURO_HTTP_BIND,\n"
           "MURO_HTTP_PORT, MURO_HTTP_IDLE_MS, MURO_HTTP_MAX_CONNECTIONS,\n"
           "MURO_HTTP_MAX_BODY, MURO_HTTP_DRAIN_MS, MURO_HTTP_WORKERS,\n"
           "MURO_HTTP_H2_MAX_STREAMS, MURO_HTTP_WAIT, MURO_HTTP_TLS_CERT,\n"
           "MURO_HTTP_TLS_KEY, MURO_HTTP_GZIP, MURO_HTTP_GZIP_MIN_BYTES,\n"
-          "MURO_HTTP_GZIP_LEVEL.\n"
+          "MURO_HTTP_GZIP_LEVEL, MURO_HTTP_WS_PATH,\n"
+          "MURO_HTTP_WS_MAX_MESSAGE.\n"
           "Gzip is off unless --gzip or MURO_HTTP_GZIP=1 (0 or 1 only).\n"
           "br in Accept-Encoding is ignored. The server links zlib.\n"
           "HTTPS needs a -tls build (OpenSSL). It is TLS 1.2 or newer\n"
@@ -1903,6 +2258,19 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "connection preface (prior knowledge). The first octet that breaks\n"
           "the preface prefix makes it HTTP/1.1 on that same port. An HTTP/1.1\n"
           "Upgrade to h2c is not used.\n"
+          "--ws-path names one request path on a plain-TCP listener.\n"
+          "A request on that path with Upgrade: websocket is served by\n"
+          "the WebSocket engine. Any other request, including that path\n"
+          "without the upgrade, stays HTTP/1.1. A TLS listener ignores\n"
+          "the path. An open WebSocket uses the same idle-ms window.\n"
+          "When it expires the host sends Close 1001 (\"idle timeout\")\n"
+          "and waits 2 seconds for the peer's Close before it drops the\n"
+          "TCP connection. A stall before the opening handshake finishes\n"
+          "drops the connection with no Close frame.\n"
+          "--ws-max-message is the largest WebSocket message and the\n"
+          "largest frame, in bytes. The default is 67108864. A value\n"
+          "outside 1..2147483647 is rejected. A message over the cap is\n"
+          "refused with Close 1009 before the payload is buffered.\n"
           "The default bind host is 127.0.0.1. One worker is one process.\n"
           "max-connections is per worker. SIGINT and SIGTERM stop\n"
           "accepting, finish an in-flight request, and close idle\n"
@@ -1969,6 +2337,18 @@ int muro_http_config_env(MuroHttpConfig *cfg) {
   if (take_env_i(cfg, "MURO_HTTP_GZIP_MIN_BYTES", 0, 2147483647L, &cfg->gzip_min_bytes) < 0)
     return -1;
   if (take_env_i(cfg, "MURO_HTTP_GZIP_LEVEL", 1, 9, &cfg->gzip_level) < 0) return -1;
+  if (take_env_i(cfg, "MURO_HTTP_WS_MAX_MESSAGE", 1, 2147483647L, &cfg->ws_max_message) < 0)
+    return -1;
+  {
+    const char *ws = getenv("MURO_HTTP_WS_PATH");
+    if (ws) {
+      if (!ws_path_ok(ws)) {
+        fprintf(stderr, "%s: bad MURO_HTTP_WS_PATH\n", cfg_name(cfg));
+        return -1;
+      }
+      cfg->ws_path = ws;
+    }
+  }
   bind = getenv("MURO_HTTP_BIND");
   if (bind) {
     if (!bind[0]) {
@@ -2023,6 +2403,20 @@ int muro_http_config_arg(MuroHttpConfig *cfg, int *index, int argc, char **argv)
     cfg->gzip = 1;
     return 1;
   }
+  if (strcmp(a, "--ws-path") == 0) {
+    if (*index + 1 >= argc) {
+      fprintf(stderr, "%s: --ws-path needs a value\n", cfg_name(cfg));
+      return -1;
+    }
+    *index += 1;
+    val = argv[*index];
+    if (!ws_path_ok(val)) {
+      fprintf(stderr, "%s: bad --ws-path\n", cfg_name(cfg));
+      return -1;
+    }
+    cfg->ws_path = val;
+    return 1;
+  }
   if (strcmp(a, "--wait") == 0) {
     if (*index + 1 >= argc) {
       fprintf(stderr, "%s: --wait needs a value\n", cfg_name(cfg));
@@ -2073,6 +2467,10 @@ int muro_http_config_arg(MuroHttpConfig *cfg, int *index, int argc, char **argv)
     slot = &cfg->gzip_level;
     lo = 1;
     hi = 9;
+  } else if (strcmp(a, "--ws-max-message") == 0) {
+    slot = &cfg->ws_max_message;
+    lo = 1;
+    hi = 2147483647L;
   } else {
     return 0;
   }
@@ -2115,6 +2513,16 @@ static int slot_idle(Slot *s) {
   /* An HTTP/2 connection has its own idle deadline. The HTTP/1.1
      read buffer stays empty, which would look idle here. */
   if (s->app == 2) return 0;
+  /* Queued output or unread frames are still in flight. An open
+     WebSocket with neither is idle, and drain closes it. */
+  if (s->app == APP_WS) {
+    size_t pending = 0;
+    if (!s->ws) return 1;
+    (void)ws_conn_out(s->ws, &pending);
+    if (pending > 0) return 0;
+    if (s->ws->rlen > s->ws->rpos) return 0;
+    return 1;
+  }
   /* The step is past bytes the socket has not taken yet. */
   if (tail_owed(s)) return 0;
   phase = muro_http_step_phase(&s->step);
@@ -2364,8 +2772,13 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
      struct directly gets the same refusal, before any allocation. */
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
       cfg->max_conn < 1 || cfg->max_conn > MURO_HTTP_MAX_CONN || cfg->max_body < 0 || cfg->drain_ms < 0 ||
-      cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS)
+      cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS ||
+      cfg->ws_max_message < 0)
     return -1;
+  if (cfg->ws_path && !ws_path_ok(cfg->ws_path)) {
+    fprintf(stderr, "%s: bad ws path\n", cfg_name(cfg));
+    return -1;
+  }
   stop_flag = 0;
   draining_flag = 0;
   drain_deadline_ms = 0;
@@ -2389,6 +2802,10 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   sv.handler = handler;
   sv.user = user;
   sv.xt = cfg->transport;
+  sv.ws_path = cfg->ws_path;
+  sv.ws_on_message = cfg->ws_on_message;
+  sv.ws_user = cfg->ws_user;
+  sv.ws_max_message = cfg->ws_max_message > 0 ? cfg->ws_max_message : (64 << 20);
   if (sv.write_log && !sv.write_log[0]) sv.write_log = NULL;
   name = cfg_name(cfg);
   snprintf(sv.name, sizeof sv.name, "%s", name);
@@ -3107,8 +3524,13 @@ int muro_http_serve(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *us
   struct in_addr probe;
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
       cfg->max_conn < 1 || cfg->max_conn > MURO_HTTP_MAX_CONN || cfg->max_body < 0 || cfg->drain_ms < 0 ||
-      cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS)
+      cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS ||
+      cfg->ws_max_message < 0)
     return -1;
+  if (cfg->ws_path && !ws_path_ok(cfg->ws_path)) {
+    fprintf(stderr, "%s: bad ws path\n", cfg_name(cfg));
+    return -1;
+  }
   if ((cfg->tls_cert || cfg->tls_key) && !cfg->transport) {
     fprintf(stderr, "%s: --tls-cert and --tls-key need a -tls build (OpenSSL)\n", cfg_name(cfg));
     return -1;
