@@ -35,6 +35,16 @@
 #include <sys/epoll.h>
 #endif
 
+
+static int hold_trace_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MURO_HTTP_TRACE_HOLD");
+    on = (e && e[0] && e[0] != '0') ? 1 : 0;
+  }
+  return on;
+}
+
 struct Watch {
   int fd;
   int read;
@@ -523,12 +533,19 @@ static int kq_wait(HostPoll *p, HostEv *out, int max) {
   int i;
   int count = 0;
   int room;
+  uint64_t wait_t0 = host_poll_now_ms();
   if (timeout >= 0) {
     ts.tv_sec = timeout / 1000;
     ts.tv_nsec = (long)(timeout % 1000) * 1000000L;
     tsp = &ts;
   }
   n = kevent(p->kq, NULL, 0, evs, max, tsp);
+  if (hold_trace_on() && (p->timer_on || timeout >= 0))
+    fprintf(stderr, "hold-trace %llu kq-wait timeout=%d n=%d waited=%llu timer_on=%d timer_at=%llu due=%d\n",
+            (unsigned long long)host_poll_now_ms(), timeout, n,
+            (unsigned long long)(host_poll_now_ms() - wait_t0), p->timer_on,
+            (unsigned long long)p->timer_at, timer_due(p));
+  fflush(stderr);
   if (n < 0) return errno == EINTR ? 0 : -1;
   room = event_room(p, max);
   for (i = 0; i < n; i++) {
@@ -799,11 +816,19 @@ int host_poll_watch(HostPoll *p, int fd, int read, int write) {
 int host_poll_arm(HostPoll *p, unsigned ms) {
   if (!p) return -1;
   if (ms == 0) {
+    if (p->timer_on && hold_trace_on())
+      fprintf(stderr, "hold-trace %llu poll-arm disarm was_at=%llu\n",
+              (unsigned long long)host_poll_now_ms(), (unsigned long long)p->timer_at);
+    fflush(stderr);
     p->timer_on = 0;
     return 0;
   }
   p->timer_on = 1;
   p->timer_at = host_poll_now_ms() + (uint64_t)ms;
+  if (hold_trace_on())
+    fprintf(stderr, "hold-trace %llu poll-arm ms=%u timer_at=%llu\n",
+            (unsigned long long)host_poll_now_ms(), ms, (unsigned long long)p->timer_at);
+    fflush(stderr);
   return 0;
 }
 

@@ -55,6 +55,8 @@ def check(name, fn):
 
 def clean_env(extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("MURO_")}
+    if os.environ.get("MURO_HTTP_TRACE_HOLD"):
+        env["MURO_HTTP_TRACE_HOLD"] = os.environ["MURO_HTTP_TRACE_HOLD"]
     if extra:
         env.update(extra)
     return env
@@ -72,7 +74,7 @@ class Srv:
         self.proc = subprocess.Popen(
             [binary, "--bind", HOST, "--port", "0", "--drain-ms", "200"] + args,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=None if os.environ.get("MURO_HTTP_TRACE_HOLD") else subprocess.PIPE,
             env=clean_env(env),
         )
         line = read_line(self.proc.stdout, 3).decode("ascii", "replace").strip()

@@ -45,6 +45,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdarg.h>
 
 enum {
   IN_CAP = 65536,
@@ -61,6 +62,27 @@ static volatile sig_atomic_t stop_flag;
 static volatile sig_atomic_t draining_flag;
 static volatile sig_atomic_t parent_stop;
 static uint64_t drain_deadline_ms;
+
+static int hold_trace_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MURO_HTTP_TRACE_HOLD");
+    on = (e && e[0] && e[0] != '0') ? 1 : 0;
+  }
+  return on;
+}
+
+static void hold_tracef(const char *fmt, ...) {
+  va_list ap;
+  if (!hold_trace_on()) return;
+  fprintf(stderr, "hold-trace %llu ", (unsigned long long)host_poll_now_ms());
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  fputc('\n', stderr);
+  fflush(stderr);
+}
+
 
 int host_io_should_stop(void) {
   if (!draining_flag) return 0;
@@ -1022,6 +1044,8 @@ static void drive(Server *sv, Slot *s, StepIn *in) {
       /* A deferred response: park the span unwritten. The step sees
          an outstanding write, the same as a full socket. */
       if (s->hold_at) {
+        hold_tracef("drive-park fd=%d len=%zu hold_at=%llu", s->fd, out.len,
+                    (unsigned long long)s->hold_at);
         park_out_span(s, &out);
         return;
       }
@@ -1031,10 +1055,14 @@ static void drive(Server *sv, Slot *s, StepIn *in) {
         if (br != BATCH_EMIT) return;
         if (!s->used) return;
         if (s->hold_at) {
+          hold_tracef("drive-park-batch fd=%d len=%zu hold_at=%llu", s->fd, out.len,
+                      (unsigned long long)s->hold_at);
           park_out_span(s, &out);
           return;
         }
       }
+      hold_tracef("drive-emit fd=%d len=%zu hold_at=%llu", s->fd, out.len,
+                  (unsigned long long)s->hold_at);
       er = emit_span(sv, s, out.bytes, out.len, out.interim, &wrote);
       if (er == 0) {
         s->want_read = out.read_more;
@@ -1142,6 +1170,8 @@ static int h1_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *
   }
   s->hold_at = at;
   s->hold_closing = 0;
+  hold_tracef("hold-set fd=%d delay_ms=%u now=%llu at=%llu", s->fd, (unsigned)resp->delay_ms,
+              (unsigned long long)host_poll_now_ms(), (unsigned long long)at);
   return rc;
 }
 
@@ -1383,6 +1413,8 @@ static int ws_snip(Server *sv, Slot *s) {
   s->ws_hold = hold;
   s->ws_hold_len = len - off;
   muro_http_step_set_in_len(&s->step, off);
+  hold_tracef("ws-snip fd=%d off=%zu len=%zu only=%d hold_at=%llu", s->fd, off, len,
+              off == 0 ? 1 : 0, (unsigned long long)s->hold_at);
   return off == 0 ? 1 : 0;
 }
 
@@ -1397,7 +1429,14 @@ static int ws_consider(Server *sv, Slot *s) {
   only = ws_snip(sv, s);
   if (!s->used) return 1;
   ws_finish_hold(sv, s);
-  if (!s->used || s->app == APP_WS) return 1;
+  if (!s->used || s->app == APP_WS) {
+    hold_tracef("ws-consider fd=%d only=%d app=%d hold_at=%llu in_len=%zu", s->fd, only, s->app,
+                (unsigned long long)s->hold_at, muro_http_step_in_len(&s->step));
+    return 1;
+  }
+  hold_tracef("ws-consider fd=%d only=%d quiet=%d hold_at=%llu in_len=%zu pend=%zu want_wr=%d",
+              s->fd, only, ws_http_quiet(s), (unsigned long long)s->hold_at,
+              muro_http_step_in_len(&s->step), s->pend_len, s->want_write);
   return only ? 1 : 0;
 }
 
@@ -1483,6 +1522,8 @@ static void resume_write(Server *sv, Slot *s) {
     }
   }
   if (s->used && s->hold_at) {
+    hold_tracef("resume-hold fd=%d pend=%zu hold_at=%llu", s->fd, s->pend_len,
+                (unsigned long long)s->hold_at);
     sync_watch(sv, s);
     return;
   }
@@ -1493,6 +1534,8 @@ static void resume_write(Server *sv, Slot *s) {
     }
     return;
   }
+  hold_tracef("resume-emit fd=%d pend=%zu hold_at=%llu", s->fd, s->pend_len,
+              (unsigned long long)s->hold_at);
   rc = emit_span(sv, s, s->pend, s->pend_len, s->pend_interim, &wrote);
   if (rc == 0) {
     s->want_write = 1;
@@ -1696,6 +1739,8 @@ static void slot_event(Server *sv, Slot *s, const HostEv *ev) {
 /* The hold has run out. Older tail bytes go first, then the held
    span, or the closing status the step returned while held. */
 static void release_hold(Server *sv, Slot *s) {
+  hold_tracef("release-hold fd=%d hold_at=%llu pend=%zu closing=%d", s->fd,
+              (unsigned long long)s->hold_at, s->pend_len, s->hold_closing);
   s->hold_at = 0;
   if (s->hold_closing) {
     s->hold_closing = 0;
@@ -1731,9 +1776,18 @@ static void release_hold(Server *sv, Slot *s) {
    defers again sets a deadline after now, so this ends. */
 static void release_due(Server *sv, uint64_t now) {
   int id;
+  if (hold_trace_on() && host_timers_count(sv->holds) > 0)
+    hold_tracef("release-due now=%llu min=%llu n=%d", (unsigned long long)now,
+                (unsigned long long)host_timers_min(sv->holds), host_timers_count(sv->holds));
   while ((id = host_timers_pop_due(sv->holds, now)) >= 0) {
     Slot *s = &sv->slots[id];
-    if (!s->used || !s->hold_at) continue;
+    if (!s->used || !s->hold_at) {
+      hold_tracef("release-due skip id=%d used=%d hold_at=%llu", id, s->used,
+                  (unsigned long long)s->hold_at);
+      continue;
+    }
+    hold_tracef("release-due pop id=%d fd=%d hold_at=%llu now_minus_at=%lld", id, s->fd,
+                (unsigned long long)s->hold_at, (long long)now - (long long)s->hold_at);
     release_hold(sv, s);
   }
 }
@@ -2117,6 +2171,8 @@ static void arm_soonest(Server *sv) {
     fprintf(stderr, "%s: timer: %s\n", sv->name, strerror(errno));
     return;
   }
+  hold_tracef("arm-soonest now=%llu soon=%llu ms=%u holds=%d", (unsigned long long)now,
+              (unsigned long long)soon, ms, host_timers_count(sv->holds));
   sv->armed_deadline = soon;
 }
 
