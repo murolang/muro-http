@@ -520,6 +520,20 @@ windows, and it resumes when a `WINDOW_UPDATE` arrives. Receive
 windows start at 65535 and are replenished by the length of each
 accepted `DATA` frame.
 
+A response `pull` is not capped by `max_body`. That limit applies
+to the request body only. The host calls `pull` with the number of
+octets `h2sem_sendable` allows for the next DATA frame, also capped
+by the room left in the output buffer, and writes those bytes
+straight into the frame. A known length (`has_length`) sends
+`content-length` and puts `END_STREAM` on the last DATA frame. A
+known length that ends early, or a `pull` that returns -1, is
+`RST_STREAM` `INTERNAL_ERROR`. An unknown length omits
+`content-length` and finishes with an empty DATA frame that carries
+`END_STREAM`. `HEAD`, 204, and 304 do not call `pull`. `HEAD` with
+`has_length` sends that `content-length` and no DATA. `pull_end`
+runs once when the host drops the pull, including when the
+connection is freed mid-body.
+
 A connection error queues `GOAWAY` with `last_sid` (the highest
 stream id accepted on `HEADERS`) and the book's code, then the host
 closes after those bytes are written. A stream error sends

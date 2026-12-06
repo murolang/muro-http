@@ -276,3 +276,33 @@ p50 / p99 of the median run, microseconds. For depth 16 this is the time for the
 | 64 | 1 | 297 | 670 | 285 | 997 |
 
 Depth 16 is one `write(2)` per batch of responses that were already in the receive buffer. At depth 1 the medians are 0.95 and 0.96 of the before binary, with paired ratios from 0.80 to 1.08 (the high before values in the 64-connection depth-1 cell, up to 255,150, are single runs on a freshly cooled machine). Earlier sittings of the same cells on this laptop, taken while it was throttled, gave 1.00 and 1.01. The one-request path does not enter the copy; its only added work is computing the `more` hint when a response is parked. TLS was not measured (`bench/loadgen` speaks plain TCP).
+
+## Static files over TLS HTTP/2 (5 December 2026)
+
+`c/muro-static-tls`, 4 workers, TLS 1.3, on the same laptop as the tables above. The server is pinned to logical CPUs 0-3 and h2load (`nghttp2/1.71.0`) to 4-7. The client is
+
+```
+h2load -i uris.txt -H 'Accept-Encoding: br;q=1, gzip;q=0.8' -c N -m 32 -t 4 -D 10
+```
+
+with `N` of 512 or 64. One HTTP/1.1 run uses `--h1 -c 64 -m 1 -D 10`. The URI list is 20 files under `/static/`, from 3 KB to 300 KB, most with a `.br` and a `.gz` sibling. The server is `--workers 4 --max-connections 1024 --idle-ms 30000`. The before binary is `origin/main` at `158c01f`. The after binary is this branch. Each shape is three runs on one server process tree, and the cell is the median. p99 is the log column of microseconds until the end of the response, at index `round(0.99 * (n - 1))`. The load average at the first run was 0.94 before and 1.73 after, and it climbed during the runs because of the bench. Every official run had 0 failed, 0 errored, and 0 timeout, and every logged status was 200.
+
+| shape | before req/s | after req/s | before p99 ms | after p99 ms | after / before |
+| --- | --- | --- | --- | --- | --- |
+| 512 conn, 32 streams | 50,844.80 | 71,852.80 | 375.255 | 283.659 | 1.41× |
+| 64 conn, 32 streams | 47,903.30 | 66,280.40 | 125.191 | 71.320 | 1.38× |
+| HTTP/1.1, 64 conn, 1 stream | 37,516.00 | 46,407.00 | 4.147 | 3.837 | 1.24× |
+
+The three runs, in order. Peak RSS is `VmRSS` of the server process plus its workers. The process tree stays up across the runs, so a later peak includes earlier allocations.
+
+| run | before req/s | before p99 ms | before RSS kB | after req/s | after p99 ms | after RSS kB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 512 r1 | 49,811.20 | 406.248 | 574,460 | 47,157.60 | 2,483.357 | 419,252 |
+| 512 r2 | 51,873.50 | 375.255 | 662,736 | 71,852.80 | 268.243 | 451,892 |
+| 512 r3 | 50,844.80 | 367.890 | 780,420 | 72,249.60 | 283.659 | 574,500 |
+| 64 r1 | 47,903.30 | 125.191 | 730,032 | 70,746.70 | 64.503 | 577,772 |
+| 64 r2 | 42,388.70 | 130.812 | 721,748 | 63,746.80 | 85.607 | 580,256 |
+| 64 r3 | 50,937.60 | 84.988 | 723,268 | 66,280.40 | 71.320 | 585,524 |
+| h1 | 37,516.00 | 4.147 | 717,784 | 46,407.00 | 3.837 | 585,960 |
+
+The first 512-connection run fills the worker caches while the requests are in flight, and its p99 is 2,483 ms. The next two runs on that same server are the warm cache. A separate 3 second count of read syscalls (`/proc/<pid>/io` `syscr`, after a 2 second warmup, 64 connections) was 793,206 before and 213,207 after. The server does not advertise a larger frame size or receive window. The peer max frame in these runs is 16 KiB.

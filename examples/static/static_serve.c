@@ -1,9 +1,15 @@
-/* GET and HEAD /static/<name> for c/muro-static and c/muro-arena.
-   Bytes are pread into the host window. A sibling name.br or name.gz
-   is chosen from Accept-Encoding. A Range request is always the
-   identity file. */
+/* Shared static handler for muro-static and muro-arena.
+   GET and HEAD /static/<name> stream a regular file from the
+   opened directory. Small files and their .br and .gz siblings
+   are cached in the process. A hit pulls from those bytes. A
+   larger file is pread into the host window. The host calls
+   pull_end when it drops the pull. HEAD sends content_length and
+   does not pull. There is no sendfile and no on-the-fly
+   compression. A Range request is always the identity file. */
 
+#include "muro_http.h"
 #include "static_serve.h"
+#include "static_cache.h"
 #include "static_http.h"
 
 #include <errno.h>
@@ -21,19 +27,19 @@
 #include <sys/syscall.h>
 #endif
 
-#define STATIC_PULLS 1024
-
 typedef struct StaticPull {
   int fd;
   uint64_t off;
   uint64_t left;
-  int live;
+  const uint8_t *mem;
+  void *hold;
+  struct StaticPull *next;
 } StaticPull;
 
 static int dirfd_root = -1;
-static StaticPull pulls[STATIC_PULLS];
+static StaticPull *pull_free;
+static StaticCache *cache;
 static char hdr_buf[1024];
-static uint64_t head_left;
 
 static const char PLAIN[] = "Content-Type: text/plain; charset=utf-8\r\n"
                             "X-Content-Type-Options: nosniff\r\n";
@@ -149,36 +155,47 @@ static void close_fd(int *fd) {
 }
 
 static StaticPull *pull_alloc(void) {
-  int i;
-  for (i = 0; i < STATIC_PULLS; i++) {
-    if (!pulls[i].live) {
-      pulls[i].live = 1;
-      pulls[i].fd = -1;
-      pulls[i].off = 0;
-      pulls[i].left = 0;
-      return &pulls[i];
-    }
-  }
-  return NULL;
+  StaticPull *p = pull_free;
+  if (p) pull_free = p->next;
+  else p = calloc(1, sizeof *p);
+  if (!p) return NULL;
+  p->fd = -1;
+  p->mem = NULL;
+  p->hold = NULL;
+  p->next = NULL;
+  return p;
 }
 
 static void pull_end_cb(void *user) {
   StaticPull *p = user;
-  if (!p || !p->live) return;
+  if (!p) return;
   if (p->fd >= 0) close(p->fd);
+  if (p->hold) static_cache_release(p->hold);
   p->fd = -1;
-  p->live = 0;
+  p->mem = NULL;
+  p->hold = NULL;
+  p->off = 0;
+  p->left = 0;
+  p->next = pull_free;
+  pull_free = p;
 }
 
 static int pull_file(uint8_t *dst, size_t cap, void *user) {
   StaticPull *p = user;
   size_t n;
   ssize_t r;
-  if (!p || !p->live || p->fd < 0) return -1;
+  if (!p) return -1;
   if (p->left == 0) return 0;
   n = cap;
   if ((uint64_t)n > p->left) n = (size_t)p->left;
   if (n == 0) return -1;
+  if (p->mem) {
+    memcpy(dst, p->mem + p->off, n);
+    p->off += n;
+    p->left -= n;
+    return (int)n;
+  }
+  if (p->fd < 0) return -1;
   do {
     r = pread(p->fd, dst, n, (off_t)p->off);
   } while (r < 0 && errno == EINTR);
@@ -190,18 +207,28 @@ static int pull_file(uint8_t *dst, size_t cap, void *user) {
   return (int)r;
 }
 
-/* HEAD does not need the file. h2 still pulls until 0 and uses that
-   count as Content-Length, then discards the bytes. */
-static int pull_head(uint8_t *dst, size_t cap, void *user) {
-  uint64_t *left = user;
-  size_t n;
-  if (!left) return -1;
-  if (*left == 0 || cap == 0) return 0;
-  n = cap;
-  if ((uint64_t)n > *left) n = (size_t)*left;
-  memset(dst, 0, n);
-  *left -= n;
-  return (int)n;
+static void stat_from_blob(struct stat *st, const StaticBlob *b) {
+  memset(st, 0, sizeof *st);
+  st->st_mode = S_IFREG | 0644;
+  st->st_dev = (dev_t)b->dev;
+  st->st_ino = (ino_t)b->ino;
+  st->st_size = (off_t)b->size;
+  st->st_mtime = b->mtime_sec;
+#if defined(__APPLE__)
+  st->st_mtimespec.tv_sec = b->mtime_sec;
+  st->st_mtimespec.tv_nsec = (long)(b->mtime_ns % 1000000000ull);
+#else
+  st->st_mtim.tv_sec = b->mtime_sec;
+  st->st_mtim.tv_nsec = (long)(b->mtime_ns % 1000000000ull);
+#endif
+}
+
+static void cache_touch(void) {
+  if (cache) {
+    static_cache_poll(cache);
+    return;
+  }
+  if (static_cache_open(&cache, dirfd_root, (size_t)1 << 20, (size_t)32 << 20) < 0) cache = NULL;
 }
 
 static int hdr_add(size_t *n, const char *s) {
@@ -298,6 +325,52 @@ static int open_variant(const char *rel, const char *suf, struct stat *st) {
   return open_regular(dirfd_root, path, st);
 }
 
+/* Close any fds this request still owns and drop a cache hold that
+   was not moved onto a pull. */
+static void drop_held(int *fd, int *fd_br, int *fd_gz, int *held, void **hold) {
+  close_fd(fd);
+  close_fd(fd_br);
+  close_fd(fd_gz);
+  if (held && *held) {
+    static_cache_release(hold ? *hold : NULL);
+    *held = 0;
+    if (hold) *hold = NULL;
+  }
+}
+
+/* One StaticPull per response. HEAD and GET both set it so the host
+   can send content_length. The host does not call pull for HEAD, and
+   pull_end releases this slot. Concurrent streams do not share it. */
+static int attach_pull(MuroHttpResponse *resp, int *fd, uint64_t start, uint64_t send_n,
+                       const uint8_t *mem, int *held, void **hold) {
+  StaticPull *slot = pull_alloc();
+  if (!slot) return -1;
+  slot->left = send_n;
+  if (held && *held) {
+    if (start > (uint64_t)SIZE_MAX) {
+      pull_end_cb(slot);
+      return -1;
+    }
+    slot->mem = mem ? mem + (size_t)start : NULL;
+    slot->off = 0;
+    slot->fd = -1;
+    slot->hold = hold ? *hold : NULL;
+    *held = 0;
+    if (hold) *hold = NULL;
+    close_fd(fd);
+  } else {
+    slot->fd = *fd;
+    slot->off = start;
+    *fd = -1;
+  }
+  resp->pull = pull_file;
+  resp->pull_user = slot;
+  resp->pull_end = pull_end_cb;
+  resp->has_length = 1;
+  resp->content_length = send_n;
+  return 0;
+}
+
 int static_serve_on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   char rel[PATH_MAX];
   char etag[96];
@@ -313,7 +386,6 @@ int static_serve_on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void
   int have_br = 0;
   int have_gz = 0;
   int coding = ST_CODING_IDENTITY;
-  int head;
   int get;
   int have_range = 0;
   int vary;
@@ -327,77 +399,120 @@ int static_serve_on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void
   uint64_t send_n;
   time_t file_sec;
   MuroHttpSlice hv;
-  StaticPull *slot;
+  StaticHit hit;
+  int held = 0;
+  int header_ae = 0;
+  int br_q = -1, gzip_q = -1, id_q = -1, star_q = -1;
+  int want_br = 0, want_gz = 0;
+  const uint8_t *body_mem = NULL;
   (void)user;
   pr = static_safe_rel(req->path.p, req->path.n, rel, sizeof rel);
   if (pr == 400) return reply_text(resp, 400, "Bad Request", PLAIN, "bad request\n");
   if (pr != 0) return reply_text(resp, 404, "Not Found", PLAIN, "not found\n");
   if (method_is(req, "OPTIONS")) return reply_text(resp, 204, "No Content", ALLOW_ONLY, NULL);
   get = method_is(req, "GET");
-  head = method_is(req, "HEAD");
-  if (!get && !head) return reply_text(resp, 405, "Method Not Allowed", PLAIN_ALLOW, "method\n");
+  if (!get && !method_is(req, "HEAD"))
+    return reply_text(resp, 405, "Method Not Allowed", PLAIN_ALLOW, "method\n");
 
-  fd = open_regular(dirfd_root, rel, &id_st);
-  if (fd < 0) return reply_text(resp, 404, "Not Found", PLAIN, "not found\n");
+  memset(&hit, 0, sizeof hit);
+  if (muro_http_header_find(req, "accept-encoding", &hv) && hv.p &&
+      static_parse_accept_encoding(hv.p, hv.n, &br_q, &gzip_q, &id_q, &star_q) == 0) {
+    header_ae = 1;
+    want_br = (br_q > 0) || (br_q < 0 && star_q > 0);
+    want_gz = (gzip_q > 0) || (gzip_q < 0 && star_q > 0);
+  }
+  cache_touch();
+  if (cache && static_cache_find_enc(cache, rel, want_br, want_gz, &hit)) {
+    stat_from_blob(&id_st, &hit.id);
+    have_br = hit.br.present;
+    have_gz = hit.gz.present;
+    if (have_br) stat_from_blob(&br_st, &hit.br);
+    if (have_gz) stat_from_blob(&gz_st, &hit.gz);
+    held = 1;
+  } else {
+    int stored = 0;
+    fd = open_regular(dirfd_root, rel, &id_st);
+    if (fd < 0) return reply_text(resp, 404, "Not Found", PLAIN, "not found\n");
+    fd_br = open_variant(rel, ".br", &br_st);
+    fd_gz = open_variant(rel, ".gz", &gz_st);
+    have_br = fd_br >= 0;
+    have_gz = fd_gz >= 0;
+    if (cache)
+      stored = static_cache_store(cache, rel, fd, &id_st, fd_br, have_br ? &br_st : NULL, fd_gz,
+                                 have_gz ? &gz_st : NULL, &hit);
+    if (stored < 0) {
+      close_fd(&fd);
+      close_fd(&fd_br);
+      close_fd(&fd_gz);
+      return reply_text(resp, 500, "Internal Server Error", PLAIN, "busy\n");
+    }
+    if (stored == 1) {
+      close_fd(&fd);
+      close_fd(&fd_br);
+      close_fd(&fd_gz);
+      held = 1;
+    }
+  }
 
   have_range = muro_http_header_find(req, "range", &hv) ? 1 : 0;
-  /* Siblings are probed on every hit so Vary is honest. A Range
-     header still selects the identity bytes: offsets name that file,
-     including when the range parser later ignores the field. */
-  fd_br = open_variant(rel, ".br", &br_st);
-  fd_gz = open_variant(rel, ".gz", &gz_st);
-  have_br = fd_br >= 0;
-  have_gz = fd_gz >= 0;
-  if (!have_range && muro_http_header_find(req, "accept-encoding", &hv) && hv.p) {
-    int br_q = -1, gzip_q = -1, id_q = -1, star_q = -1;
-    if (static_parse_accept_encoding(hv.p, hv.n, &br_q, &gzip_q, &id_q, &star_q) == 0) {
-      coding = static_choose_coding(1, br_q, gzip_q, id_q, star_q, have_br, have_gz);
-      if (coding == ST_CODING_NONE) {
-        close_fd(&fd);
-        close_fd(&fd_br);
-        close_fd(&fd_gz);
-        return reply_text(resp, 406, "Not Acceptable", PLAIN, "not acceptable\n");
-      }
+  /* A cache hit already records whether a sibling exists. A miss
+     opens them above. A Range header still selects the identity
+     bytes: offsets name that file, including when the range parser
+     later ignores the field. */
+  if (!have_range && header_ae) {
+    coding = static_choose_coding(1, br_q, gzip_q, id_q, star_q, have_br, have_gz);
+    if (coding == ST_CODING_NONE) {
+      drop_held(&fd, &fd_br, &fd_gz, &held, &hit.hold);
+      return reply_text(resp, 406, "Not Acceptable", PLAIN, "not acceptable\n");
     }
   }
   if (coding == ST_CODING_BR) {
-    close_fd(&fd);
-    close_fd(&fd_gz);
-    fd = fd_br;
-    fd_br = -1;
     served = &br_st;
+    if (held) body_mem = hit.br.p;
+    else {
+      close_fd(&fd);
+      close_fd(&fd_gz);
+      fd = fd_br;
+      fd_br = -1;
+    }
   } else if (coding == ST_CODING_GZIP) {
-    close_fd(&fd);
-    close_fd(&fd_br);
-    fd = fd_gz;
-    fd_gz = -1;
     served = &gz_st;
+    if (held) body_mem = hit.gz.p;
+    else {
+      close_fd(&fd);
+      close_fd(&fd_br);
+      fd = fd_gz;
+      fd_gz = -1;
+    }
   } else {
-    close_fd(&fd_br);
-    close_fd(&fd_gz);
+    if (!held) {
+      close_fd(&fd_br);
+      close_fd(&fd_gz);
+    }
     served = &id_st;
     coding = ST_CODING_IDENTITY;
+    if (held) body_mem = hit.id.p;
   }
   vary = have_br || have_gz;
   total = (uint64_t)served->st_size;
   file_sec = served->st_mtime;
   if (static_http_date_format(file_sec, lm) < 0) {
-    close_fd(&fd);
+    drop_held(&fd, &fd_br, &fd_gz, &held, &hit.hold);
     return reply_text(resp, 500, "Internal Server Error", PLAIN, "busy\n");
   }
   etag_n = static_etag_format((uint64_t)served->st_dev, (uint64_t)served->st_ino, total,
                              mtime_ns_of(served), coding, etag, sizeof etag);
   if (etag_n < 0) {
-    close_fd(&fd);
+    drop_held(&fd, &fd_br, &fd_gz, &held, &hit.hold);
     return reply_text(resp, 500, "Internal Server Error", PLAIN, "busy\n");
   }
   cond = cond_status(req, etag, file_sec);
   if (cond == 412) {
-    close_fd(&fd);
+    drop_held(&fd, &fd_br, &fd_gz, &held, &hit.hold);
     return reply_text(resp, 412, "Precondition Failed", PLAIN, "precondition failed\n");
   }
   if (cond == 304) {
-    close_fd(&fd);
+    drop_held(&fd, &fd_br, &fd_gz, &held, &hit.hold);
     if (build_file_headers(&hdr_n, rel, served, coding, vary, coding == ST_CODING_IDENTITY, etag, lm, 0,
                            0, 0) < 0)
       return reply_text(resp, 500, "Internal Server Error", PLAIN, "busy\n");
@@ -420,7 +535,7 @@ int static_serve_on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void
     rr = static_parse_range(hv.p, hv.n, total, &start, &end);
     if (rr == 2) {
       size_t n = 0;
-      close_fd(&fd);
+      drop_held(&fd, &fd_br, &fd_gz, &held, &hit.hold);
       if (hdr_add(&n, PLAIN) < 0 || hdr_fmt(&n, "Content-Range: bytes */%llu\r\n", total, 0, 0) < 0)
         return reply_text(resp, 416, "Range Not Satisfiable", PLAIN, "range not satisfiable\n");
       return reply_text(resp, 416, "Range Not Satisfiable", hdr_buf, "range not satisfiable\n");
@@ -435,7 +550,7 @@ int static_serve_on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void
   }
   if (build_file_headers(&hdr_n, rel, served, coding, vary, coding == ST_CODING_IDENTITY, etag, lm,
                          start, rr == 1 ? end : 0, rr == 1) < 0) {
-    close_fd(&fd);
+    drop_held(&fd, &fd_br, &fd_gz, &held, &hit.hold);
     return reply_text(resp, 500, "Internal Server Error", PLAIN, "busy\n");
   }
   resp->status = rr == 1 ? 206 : 200;
@@ -443,36 +558,16 @@ int static_serve_on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void
   resp->reason_len = strlen(resp->reason);
   resp->headers = hdr_buf;
   resp->headers_len = hdr_n;
-  resp->has_length = 1;
-  resp->content_length = send_n;
-  if (head) {
-    close_fd(&fd);
-    head_left = send_n;
-    resp->pull = pull_head;
-    resp->pull_user = &head_left;
-    return 0;
+  if (attach_pull(resp, &fd, start, send_n, body_mem, &held, &hit.hold) < 0) {
+    drop_held(&fd, &fd_br, &fd_gz, &held, &hit.hold);
+    return reply_text(resp, 500, "Internal Server Error", PLAIN, "busy\n");
   }
-  slot = pull_alloc();
-  if (!slot) {
-    close_fd(&fd);
-    return reply_text(resp, 503, "Service Unavailable", PLAIN, "busy\n");
-  }
-  slot->fd = fd;
-  slot->off = start;
-  slot->left = send_n;
-  resp->pull = pull_file;
-  resp->pull_user = slot;
-  resp->pull_end = pull_end_cb;
   return 0;
 }
 
-
 int static_serve_open(const char *dir, const char *name) {
   if (!name || !name[0]) name = "muro-static";
-  if (dirfd_root >= 0) {
-    close(dirfd_root);
-    dirfd_root = -1;
-  }
+  static_serve_close();
   if (!dir || !dir[0]) {
     errno = ENOENT;
     fprintf(stderr, "%s: cannot open static dir: %s\n", name, strerror(errno));
@@ -487,6 +582,18 @@ int static_serve_open(const char *dir, const char *name) {
 }
 
 void static_serve_close(void) {
+  StaticPull *p;
+  if (cache) {
+    static_cache_close(cache);
+    cache = NULL;
+  }
   if (dirfd_root >= 0) close(dirfd_root);
   dirfd_root = -1;
+  p = pull_free;
+  pull_free = NULL;
+  while (p) {
+    StaticPull *n = p->next;
+    free(p);
+    p = n;
+  }
 }
