@@ -45,8 +45,12 @@ void static_cache_close(StaticCache *c);
 /* Apply directory watches. A no-op where watches are unavailable. */
 void static_cache_poll(StaticCache *c);
 
-/* 1 and a held hit, or 0. The caller releases a held hit. */
+/* 1 and a held hit, or 0. The caller releases a held hit.
+   find checks the identity and both compressed siblings.
+   find_enc skips a sibling fstatat the caller did not ask for. */
 int static_cache_find(StaticCache *c, const char *rel, StaticHit *hit);
+int static_cache_find_enc(StaticCache *c, const char *rel, int want_br, int want_gz,
+                          StaticHit *hit);
 
 /* Read the open files. Does not close them. 1 stored and *hit is
    held. 0 not stored (too large, or the byte budget is held by
@@ -67,5 +71,8 @@ int static_cache_stat_check(const StaticCache *c);
 /* Stores skipped because the directory-watch cap was reached. Zero
    when the cache has no inotify fd. */
 unsigned static_cache_watch_skipped(const StaticCache *c);
+
+/* Test hook: behave as if the inotify queue overflowed. */
+void static_cache_test_overflow(StaticCache *c);
 
 #endif

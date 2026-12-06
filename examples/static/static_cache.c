@@ -309,24 +309,44 @@ static void note_name(StaticCache *c, const char *dir, const char *name) {
   }
 }
 
-static void apply_event(StaticCache *c, const struct inotify_event *ev) {
+static void watch_reset(StaticCache *c) {
+  int i;
+  for (i = 0; i < c->nwatch; i++) {
+    if (c->infd >= 0 && c->watch[i].wd >= 0)
+      (void)inotify_rm_watch(c->infd, c->watch[i].wd);
+    free(c->watch[i].dir);
+    c->watch[i].wd = -1;
+    c->watch[i].dir = NULL;
+  }
+  c->nwatch = 0;
+}
+
+/* A wd that is no longer in the table is a no-op, including an
+   IN_IGNORED for a watch already dropped in this read. */
+static void apply_event(StaticCache *c, const struct inotify_event *ev, int *rearm_root,
+                        int *overflowed) {
   const char *dir;
   if (ev->mask & IN_Q_OVERFLOW) {
     drop_all(c);
+    watch_reset(c);
+    *overflowed = 1;
+    *rearm_root = 1;
     return;
   }
   dir = watch_dir(c, ev->wd);
   if (!dir) return;
-  if (ev->len == 0 || (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED))) {
+  if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
     int wd = ev->wd;
     int ignored = (ev->mask & IN_IGNORED) != 0;
     int is_root = (dir[0] == 0);
     if (is_root) drop_all(c);
     else invalidate_prefix(c, dir);
     /* Free the slot so the next store can add a watch on the path
-       that now lives at this name (a directory replace, for example). */
+       that now lives at this name (a directory replace, for example).
+       Do not re-arm here: a later IN_IGNORED in this buffer must not
+       see a fresh root wd. */
     watch_drop_wd(c, wd, ignored);
-    if (is_root) (void)ensure_watch(c, "");
+    if (is_root) *rearm_root = 1;
     return;
   }
   if (ev->mask & IN_ISDIR) {
@@ -348,28 +368,51 @@ static void apply_event(StaticCache *c, const struct inotify_event *ev) {
   note_name(c, dir, ev->name);
 }
 
+static void drain_inotify(StaticCache *c) {
+  char buf[4096];
+  if (c->infd < 0) return;
+  for (;;) {
+    ssize_t n = read(c->infd, buf, sizeof buf);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return;
+    }
+    if (n == 0) return;
+  }
+}
+
 static void poll_inotify(StaticCache *c) {
   char buf[4096];
+  int rearm_root = 0;
+  int overflowed = 0;
   if (c->infd < 0) return;
   for (;;) {
     ssize_t n = read(c->infd, buf, sizeof buf);
     size_t off = 0;
     if (n < 0) {
       if (errno == EINTR) continue;
-      return;
+      break;
     }
-    if (n == 0) return;
+    if (n == 0) break;
     while (off < (size_t)n) {
       struct inotify_event *ev;
       size_t step;
-      if ((size_t)n - off < sizeof *ev) return;
+      if ((size_t)n - off < sizeof *ev) break;
       ev = (struct inotify_event *)(buf + off);
       step = sizeof *ev + ev->len;
-      if (off + step > (size_t)n) return;
-      apply_event(c, ev);
+      if (off + step > (size_t)n) break;
+      apply_event(c, ev, &rearm_root, &overflowed);
       off += step;
     }
+    /* After overflow, keep reading so IN_IGNORED from watch_reset is
+       drained before a new root wd is allocated. */
+    if (overflowed) continue;
+    if (rearm_root) {
+      (void)ensure_watch(c, "");
+      rearm_root = 0;
+    }
   }
+  if (rearm_root) (void)ensure_watch(c, "");
 }
 #endif
 
@@ -387,7 +430,7 @@ static int same_file(int dirfd, const char *path, const StaticBlob *b) {
   return 1;
 }
 
-static int entry_fresh(StaticCache *c, Entry *e) {
+static int entry_fresh(StaticCache *c, Entry *e, int want_br, int want_gz) {
   char path[4096];
   size_t n;
   if (!c->stat_check) return 1;
@@ -395,10 +438,14 @@ static int entry_fresh(StaticCache *c, Entry *e) {
   n = strlen(e->rel);
   if (n + 4 >= sizeof path) return 0;
   memcpy(path, e->rel, n);
-  memcpy(path + n, ".br", 4);
-  if (!same_file(c->dirfd, path, &e->br)) return 0;
-  memcpy(path + n, ".gz", 4);
-  if (!same_file(c->dirfd, path, &e->gz)) return 0;
+  if (want_br) {
+    memcpy(path + n, ".br", 4);
+    if (!same_file(c->dirfd, path, &e->br)) return 0;
+  }
+  if (want_gz) {
+    memcpy(path + n, ".gz", 4);
+    if (!same_file(c->dirfd, path, &e->gz)) return 0;
+  }
   return 1;
 }
 
@@ -476,13 +523,14 @@ void static_cache_poll(StaticCache *c) {
 #endif
 }
 
-int static_cache_find(StaticCache *c, const char *rel, StaticHit *hit) {
+int static_cache_find_enc(StaticCache *c, const char *rel, int want_br, int want_gz,
+                          StaticHit *hit) {
   Entry *e;
   if (hit) hit_clear(hit);
   if (!c || !rel || !hit) return 0;
   e = hash_find(c, rel);
   if (!e) return 0;
-  if (!entry_fresh(c, e)) {
+  if (!entry_fresh(c, e, want_br, want_gz)) {
     entry_drop(c, e);
     return 0;
   }
@@ -586,4 +634,18 @@ int static_cache_stat_check(const StaticCache *c) {
 
 unsigned static_cache_watch_skipped(const StaticCache *c) {
   return c ? c->watch_skipped : 0;
+}
+
+int static_cache_find(StaticCache *c, const char *rel, StaticHit *hit) {
+  return static_cache_find_enc(c, rel, 1, 1, hit);
+}
+
+void static_cache_test_overflow(StaticCache *c) {
+  if (!c) return;
+  drop_all(c);
+#if defined(__linux__)
+  watch_reset(c);
+  drain_inotify(c);
+  (void)ensure_watch(c, "");
+#endif
 }

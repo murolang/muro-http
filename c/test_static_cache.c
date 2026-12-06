@@ -269,6 +269,95 @@ static void test_hardlink_replace(int dfd) {
   unlinkat(dfd, "h2.txt", 0);
 }
 
+static void test_symlink_target_unwatched(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(mkdirat(dfd, "away", 0755) == 0 || errno == EEXIST, "mkdir away");
+  CHECK(write_at(dfd, "away/t.txt", "AAA", 3) == 0, "away t");
+  CHECK(symlinkat("away/t.txt", dfd, "slink.txt") == 0, "slink");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(static_cache_stat_check(c) == 1, "stat_check");
+  CHECK(store_pair(c, dfd, "slink.txt", &hit) == 1, "store slink");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "AAA", 3) == 0, "slink AAA");
+  static_cache_release(hit.hold);
+  /* Mutate the target in an unwatched directory. No poll. */
+  CHECK(write_at(dfd, "away/t.txt", "BBBB", 4) == 0, "rewrite target");
+  CHECK(static_cache_find(c, "slink.txt", &hit) == 0, "miss without poll");
+  static_cache_close(c);
+  unlinkat(dfd, "slink.txt", 0);
+  unlinkat(dfd, "away/t.txt", 0);
+  unlinkat(dfd, "away", AT_REMOVEDIR);
+}
+
+static void test_hardlink_target_unwatched(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(mkdirat(dfd, "away2", 0755) == 0 || errno == EEXIST, "mkdir away2");
+  CHECK(write_at(dfd, "hl.txt", "AAA", 3) == 0, "hl");
+  CHECK(linkat(dfd, "hl.txt", dfd, "away2/hl2.txt", 0) == 0, "second link");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(static_cache_stat_check(c) == 1, "stat_check");
+  CHECK(store_pair(c, dfd, "hl.txt", &hit) == 1, "store hl");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "AAA", 3) == 0, "hl AAA");
+  static_cache_release(hit.hold);
+  /* Rewrite through the second link in an unwatched directory. No poll. */
+  CHECK(write_at(dfd, "away2/hl2.txt", "BBBB", 4) == 0, "rewrite via link");
+  CHECK(static_cache_find(c, "hl.txt", &hit) == 0, "miss without poll");
+  static_cache_close(c);
+  unlinkat(dfd, "hl.txt", 0);
+  unlinkat(dfd, "away2/hl2.txt", 0);
+  unlinkat(dfd, "away2", AT_REMOVEDIR);
+}
+
+static void test_find_enc_skips_sibling(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(write_at(dfd, "enc.txt", "hello", 5) == 0, "enc");
+  CHECK(write_at(dfd, "enc.txt.br", "H", 1) == 0, "enc br");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(store_pair(c, dfd, "enc.txt", &hit) == 1, "store enc");
+  static_cache_release(hit.hold);
+  CHECK(write_at(dfd, "enc.txt.br", "HH", 2) == 0, "rewrite br");
+  /* Identity unchanged and the client did not accept br: still a hit. */
+  CHECK(static_cache_find_enc(c, "enc.txt", 0, 0, &hit) == 1, "hit skipping br");
+  CHECK(hit.id.n == 5 && memcmp(hit.id.p, "hello", 5) == 0, "id bytes");
+  static_cache_release(hit.hold);
+  CHECK(static_cache_find(c, "enc.txt", &hit) == 0, "full find misses stale br");
+  static_cache_close(c);
+  unlinkat(dfd, "enc.txt", 0);
+  unlinkat(dfd, "enc.txt.br", 0);
+}
+
+#if defined(__linux__)
+static void test_overflow_dir_replace(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(mkdirat(dfd, "ov", 0755) == 0 || errno == EEXIST, "mkdir ov");
+  CHECK(write_at(dfd, "ov/n.txt", "old", 3) == 0, "write old");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(store_pair(c, dfd, "ov/n.txt", &hit) == 1, "store old");
+  static_cache_release(hit.hold);
+  static_cache_test_overflow(c);
+  CHECK(static_cache_find(c, "ov/n.txt", &hit) == 0, "overflow dropped entries");
+  CHECK(store_pair(c, dfd, "ov/n.txt", &hit) == 1, "store after overflow");
+  static_cache_release(hit.hold);
+  static_cache_set_stat_check(c, 0);
+  CHECK(mkdirat(dfd, "ov.new", 0755) == 0, "mkdir ov.new");
+  CHECK(write_at(dfd, "ov.new/n.txt", "new", 3) == 0, "write new");
+  CHECK(renameat(dfd, "ov", dfd, "ov.old") == 0, "rename ov");
+  CHECK(renameat(dfd, "ov.new", dfd, "ov") == 0, "rename ov.new");
+  expect_miss(c, "ov/n.txt");
+  CHECK(store_pair(c, dfd, "ov/n.txt", &hit) == 1, "store replaced");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "new", 3) == 0, "new bytes");
+  static_cache_release(hit.hold);
+  static_cache_close(c);
+  unlinkat(dfd, "ov/n.txt", 0);
+  unlinkat(dfd, "ov", AT_REMOVEDIR);
+  unlinkat(dfd, "ov.old/n.txt", 0);
+  unlinkat(dfd, "ov.old", AT_REMOVEDIR);
+}
+#endif
+
 static void test_forced_stat_check(int dfd) {
   StaticCache *c = NULL;
   StaticHit hit;
@@ -360,9 +449,13 @@ int main(void) {
   test_dir_replace(dfd);
   test_symlink_retarget(dfd);
   test_hardlink_replace(dfd);
+  test_symlink_target_unwatched(dfd);
+  test_hardlink_target_unwatched(dfd);
+  test_find_enc_skips_sibling(dfd);
   test_forced_stat_check(dfd);
 #if defined(__linux__)
   test_watch_cap(dfd);
+  test_overflow_dir_replace(dfd);
 #endif
   rm_tree(dfd);
   close(dfd);

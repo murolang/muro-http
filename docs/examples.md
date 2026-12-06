@@ -549,7 +549,7 @@ within 32 MiB. A hit points the response pull at those bytes, so
 the request does not open, stat, or read the file. Every lookup
 `fstat`s the path, following the same in-tree symlinks the server
 would open, and drops the entry when device, inode, mtime, or size
-differs, so a symlink retarget or a hard-link replace is a miss.
+differs, so a symlink retarget or a hard-link replace is a miss. That is up to three `fstatat` calls; a sibling is skipped when the request did not accept that encoding.
 Linux also watches each directory on the request path and drops an
 entry when the file, a sibling, or the directory itself changes,
 including a sibling that appears. When the kernel drops a watch

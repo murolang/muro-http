@@ -1700,6 +1700,7 @@ static int end_pull_frame(HostH2 *c, H2Stream *s) {
     return 0;
   }
   if (put_frame(c, 0, (uint64_t)h2_muro__tag_FrameType_ftData, h2_flagEndStream(), s->id, NULL) < 0) {
+    s->resp_ready = 0;
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return 0;
   }
@@ -1826,6 +1827,8 @@ static int send_one(HostH2 *c, H2Stream *s) {
       ty = first ? (uint64_t)h2_muro__tag_FrameType_ftHeaders
                  : (uint64_t)h2_muro__tag_FrameType_ftContinuation;
       if (put_frame(c, n, ty, flags, s->id, s->resp_block + s->resp_block_off) < 0) {
+        drop_src(s);
+        s->resp_ready = 0;
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
         return 0;
       }

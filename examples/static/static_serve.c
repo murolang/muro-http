@@ -401,6 +401,9 @@ int static_serve_on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void
   MuroHttpSlice hv;
   StaticHit hit;
   int held = 0;
+  int header_ae = 0;
+  int br_q = -1, gzip_q = -1, id_q = -1, star_q = -1;
+  int want_br = 0, want_gz = 0;
   const uint8_t *body_mem = NULL;
   (void)user;
   pr = static_safe_rel(req->path.p, req->path.n, rel, sizeof rel);
@@ -412,8 +415,14 @@ int static_serve_on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void
     return reply_text(resp, 405, "Method Not Allowed", PLAIN_ALLOW, "method\n");
 
   memset(&hit, 0, sizeof hit);
+  if (muro_http_header_find(req, "accept-encoding", &hv) && hv.p &&
+      static_parse_accept_encoding(hv.p, hv.n, &br_q, &gzip_q, &id_q, &star_q) == 0) {
+    header_ae = 1;
+    want_br = (br_q > 0) || (br_q < 0 && star_q > 0);
+    want_gz = (gzip_q > 0) || (gzip_q < 0 && star_q > 0);
+  }
   cache_touch();
-  if (cache && static_cache_find(cache, rel, &hit)) {
+  if (cache && static_cache_find_enc(cache, rel, want_br, want_gz, &hit)) {
     stat_from_blob(&id_st, &hit.id);
     have_br = hit.br.present;
     have_gz = hit.gz.present;
@@ -450,14 +459,11 @@ int static_serve_on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void
      opens them above. A Range header still selects the identity
      bytes: offsets name that file, including when the range parser
      later ignores the field. */
-  if (!have_range && muro_http_header_find(req, "accept-encoding", &hv) && hv.p) {
-    int br_q = -1, gzip_q = -1, id_q = -1, star_q = -1;
-    if (static_parse_accept_encoding(hv.p, hv.n, &br_q, &gzip_q, &id_q, &star_q) == 0) {
-      coding = static_choose_coding(1, br_q, gzip_q, id_q, star_q, have_br, have_gz);
-      if (coding == ST_CODING_NONE) {
-        drop_held(&fd, &fd_br, &fd_gz, &held, &hit.hold);
-        return reply_text(resp, 406, "Not Acceptable", PLAIN, "not acceptable\n");
-      }
+  if (!have_range && header_ae) {
+    coding = static_choose_coding(1, br_q, gzip_q, id_q, star_q, have_br, have_gz);
+    if (coding == ST_CODING_NONE) {
+      drop_held(&fd, &fd_br, &fd_gz, &held, &hit.hold);
+      return reply_text(resp, 406, "Not Acceptable", PLAIN, "not acceptable\n");
     }
   }
   if (coding == ST_CODING_BR) {
