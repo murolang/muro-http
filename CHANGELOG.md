@@ -9,7 +9,10 @@
   `pkg-config --exists libdeflate` succeeds. `LIBDEFLATE_CFLAGS` and
   `LIBDEFLATE_LIBS` override that result. `LIBDEFLATE=0` keeps the
   zlib path. `gzip_level` 1..9 is the libdeflate level, or the zlib
-  level on the fallback. The default stays 1. On one sitting of the
+  level on the fallback. The default stays 1. Item and string size
+  bounds add saturating at SIZE_MAX. After a serialize, a debug
+  assert checks that the write cursor stayed inside the reserved
+  bound. On one sitting of the
   json-comp mix (512 connections, 4 load threads, 4 workers, 5 seconds,
   25 requests per connection) libdeflate level 1 had the highest
   requests/s divided by bytes per response squared. Higher levels

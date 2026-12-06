@@ -5,6 +5,7 @@
 
 #include "json_arena.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -610,8 +611,16 @@ enum {
                      sizeof("},\"total\":") - 1 + sizeof("}") - 1)
 };
 
+static size_t sat_add(size_t a, size_t b) {
+  if (a > SIZE_MAX - b) return SIZE_MAX;
+  return a + b;
+}
+
 static size_t str_bound(const Str *s) {
-  if (!s->escape) return s->n + 2;
+  if (!s->escape) {
+    if (s->n > SIZE_MAX - 2) return SIZE_MAX;
+    return s->n + 2;
+  }
   if (s->n > (SIZE_MAX - 2) / 6) return SIZE_MAX;
   return s->n * 6 + 2;
 }
@@ -619,11 +628,11 @@ static size_t str_bound(const Str *s) {
 static size_t item_bound(const Item *it) {
   size_t b = (size_t)ITEM_FIXED + 6u * (size_t)I64_CHARS;
   int t;
-  b += str_bound(&it->name);
-  b += str_bound(&it->category);
+  b = sat_add(b, str_bound(&it->name));
+  b = sat_add(b, str_bound(&it->category));
   for (t = 0; t < it->ntags; t++) {
-    if (t) b += 1;
-    b += str_bound(&it->tags[t]);
+    if (t) b = sat_add(b, 1);
+    b = sat_add(b, str_bound(&it->tags[t]));
   }
   return b;
 }
@@ -633,13 +642,13 @@ static void compute_item_bounds(void) {
   g_prefix[0] = 0;
   for (i = 0; i < g_nitems; i++) {
     g_item_bound[i] = item_bound(&g_items[i]);
-    g_prefix[i + 1] = g_prefix[i] + g_item_bound[i] + (i > 0 ? 1u : 0u);
+    g_prefix[i + 1] = sat_add(g_prefix[i], sat_add(g_item_bound[i], (i > 0 ? 1u : 0u)));
   }
 }
 
 /* {"items":[ + ],"count": + two count digits + } */
 static size_t response_bound(int count) {
-  return (size_t)23 + g_prefix[count];
+  return sat_add((size_t)23, g_prefix[count]);
 }
 
 static int body_reserve(size_t need) {
@@ -839,6 +848,7 @@ static int serialize(int count, int64_t m) {
   w_i64(&w, (int64_t)count);
   WLIT(&w, "}");
   g_body_len = (size_t)(w.p - g_body);
+  assert(g_body_len <= need);
   return 0;
 }
 

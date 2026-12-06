@@ -489,6 +489,27 @@ def main():
 
         check("shutdown", shutdown)
 
+    def gzip_headers():
+        gz = Srv(plain, ["--dataset", dataset_path, "--gzip", "--gzip-min-bytes", "0"])
+        try:
+            path = "/json/25?m=4"
+            req = ("GET %s HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n" % path).encode()
+            version, status, hdrs, body = read_one(gz.port, req)
+            if version != "HTTP/1.1" or status != 200:
+                raise Fail("gzip status %s %s" % (version, status))
+            if hdrs.get("content-encoding") != "gzip":
+                raise Fail("wanted gzip, got %r" % hdrs.get("content-encoding"))
+            version, status, hdrs, body = one(gz.port, path)
+            assert_ok(dataset, version, status, hdrs, body, 25, 4)
+            req = (
+                "GET %s HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip;q=0\r\n\r\n" % path
+            ).encode()
+            version, status, hdrs, body = read_one(gz.port, req)
+            assert_ok(dataset, version, status, hdrs, body, 25, 4)
+        finally:
+            if gz.stop() != 0:
+                raise Fail("gzip server exit")
+
     def help_text():
         code, out, err = run_fail(plain, ["--help"])
         text = out.decode("utf-8", "replace")
@@ -650,6 +671,7 @@ def main():
                 os.remove(os.path.join(d, fn))
             os.rmdir(d)
 
+    check("gzip-headers", gzip_headers)
     check("help", help_text)
     check("dataset-flag-missing-value", missing_flag_value)
     check("dataset-env-empty", empty_env)
