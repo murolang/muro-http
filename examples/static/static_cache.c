@@ -289,9 +289,11 @@ static const char *watch_dir(const StaticCache *c, int wd) {
 
 static void note_name(StaticCache *c, const char *dir, const char *name) {
   char rel[4096];
-  size_t dn = strlen(dir);
-  size_t nn = strlen(name);
+  size_t dn, nn;
   size_t n;
+  if (!dir || !name || !name[0]) return;
+  dn = strlen(dir);
+  nn = strlen(name);
   if (dn == 0) {
     if (nn >= sizeof rel) return;
     memcpy(rel, name, nn + 1);
@@ -349,6 +351,9 @@ static void apply_event(StaticCache *c, const struct inotify_event *ev, int *rea
     if (is_root) *rearm_root = 1;
     return;
   }
+  /* A nameless event (IN_ATTRIB on the watched directory, often with
+     IN_ISDIR) has no name field. Do not call strlen on ev->name. */
+  if (ev->len == 0) return;
   if (ev->mask & IN_ISDIR) {
     char child[4096];
     size_t dn = strlen(dir);
@@ -647,5 +652,29 @@ void static_cache_test_overflow(StaticCache *c) {
   watch_reset(c);
   drain_inotify(c);
   (void)ensure_watch(c, "");
+#endif
+}
+
+void static_cache_test_nameless_attrib(StaticCache *c) {
+#if defined(__linux__)
+  struct inotify_event ev;
+  int rearm_root = 0;
+  int overflowed = 0;
+  int i, wd = -1;
+  if (!c || c->infd < 0) return;
+  for (i = 0; i < c->nwatch; i++) {
+    if (c->watch[i].dir && c->watch[i].dir[0] == 0) {
+      wd = c->watch[i].wd;
+      break;
+    }
+  }
+  if (wd < 0) return;
+  memset(&ev, 0, sizeof ev);
+  ev.wd = wd;
+  ev.mask = IN_ATTRIB | IN_ISDIR;
+  ev.len = 0;
+  apply_event(c, &ev, &rearm_root, &overflowed);
+#else
+  (void)c;
 #endif
 }

@@ -10,6 +10,8 @@
   A hit is up to three `fstatat` calls; a sibling is skipped when the
   request did not accept that encoding. An inotify queue overflow
   drops every entry and every watch, then re-arms the root watch.
+  A nameless directory event is ignored and does not read the event
+  name.
   Linux also drops an entry when a directory watch sees the file, a
   sibling, or the directory itself change, and frees a watch the
   kernel has dropped so a later store can add it again. A larger

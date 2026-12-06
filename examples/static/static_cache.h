@@ -75,4 +75,7 @@ unsigned static_cache_watch_skipped(const StaticCache *c);
 /* Test hook: behave as if the inotify queue overflowed. */
 void static_cache_test_overflow(StaticCache *c);
 
+/* Test hook: a nameless IN_ATTRIB|IN_ISDIR on the root watch. */
+void static_cache_test_nameless_attrib(StaticCache *c);
+
 #endif

@@ -358,6 +358,28 @@ static void test_overflow_dir_replace(int dfd) {
 }
 #endif
 
+static void test_nameless_attrib(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(write_at(dfd, "keep.txt", "stay", 4) == 0, "write keep");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(store_pair(c, dfd, "keep.txt", &hit) == 1, "store keep");
+  CHECK(hit.id.n == 4 && memcmp(hit.id.p, "stay", 4) == 0, "keep bytes");
+  static_cache_release(hit.hold);
+  static_cache_set_stat_check(c, 0);
+  static_cache_test_nameless_attrib(c);
+  CHECK(static_cache_find(c, "keep.txt", &hit) == 1, "still cached after nameless attrib");
+  CHECK(hit.id.n == 4 && memcmp(hit.id.p, "stay", 4) == 0, "bytes after hook");
+  static_cache_release(hit.hold);
+  CHECK(fchmod(dfd, 0755) == 0, "fchmod watched dir");
+  static_cache_poll(c);
+  CHECK(static_cache_find(c, "keep.txt", &hit) == 1, "still cached after dir chmod");
+  CHECK(hit.id.n == 4 && memcmp(hit.id.p, "stay", 4) == 0, "bytes after chmod");
+  static_cache_release(hit.hold);
+  static_cache_close(c);
+  unlinkat(dfd, "keep.txt", 0);
+}
+
 static void test_forced_stat_check(int dfd) {
   StaticCache *c = NULL;
   StaticHit hit;
@@ -453,6 +475,7 @@ int main(void) {
   test_hardlink_target_unwatched(dfd);
   test_find_enc_skips_sibling(dfd);
   test_forced_stat_check(dfd);
+  test_nameless_attrib(dfd);
 #if defined(__linux__)
   test_watch_cap(dfd);
   test_overflow_dir_replace(dfd);
