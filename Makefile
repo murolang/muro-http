@@ -9,7 +9,7 @@ ALL_CFLAGS = $(CFLAGS) $(DEPFLAGS)
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
-.PHONY: all c-check c-ws-check c-ws-sanitize c-ws-autobahn c-ws-autobahn-main c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec
+.PHONY: all c-check c-ws-check c-ws-sanitize c-ws-autobahn c-ws-autobahn-main c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec c-gzip-zlib c-gzip-libdeflate
 
 # c/host_tls.c and libssl are linked only by the -tls targets.
 # Plain binaries link libcrypto: c/host_ws.c computes
@@ -52,6 +52,31 @@ ifndef ZLIB_LIBS
 endif
 ifeq ($(ZLIB_LIBS),)
   ZLIB_LIBS := -lz
+endif
+
+# libdeflate is optional. pkg-config --exists libdeflate turns it on.
+# LIBDEFLATE=0 forces the zlib gzip path even when the library is
+# installed. LIBDEFLATE_CFLAGS and LIBDEFLATE_LIBS override pkg-config
+# the same way ZLIB_CFLAGS and ZLIB_LIBS do. Compile host_gzip.c with
+# LIBDEFLATE_CFLAGS_USE, which is empty on the zlib path.
+ifndef LIBDEFLATE
+  LIBDEFLATE := $(shell pkg-config --exists libdeflate >/dev/null 2>&1 && echo 1 || echo 0)
+endif
+ifeq ($(LIBDEFLATE),0)
+  override LIBDEFLATE_CFLAGS :=
+  override LIBDEFLATE_LIBS :=
+  LIBDEFLATE_CFLAGS_USE :=
+else
+  ifeq ($(origin LIBDEFLATE_CFLAGS),undefined)
+    LIBDEFLATE_CFLAGS := $(shell pkg-config --cflags libdeflate 2>/dev/null)
+  endif
+  ifeq ($(origin LIBDEFLATE_LIBS),undefined)
+    LIBDEFLATE_LIBS := $(shell pkg-config --libs libdeflate 2>/dev/null)
+  endif
+  ifeq ($(strip $(LIBDEFLATE_LIBS)),)
+    LIBDEFLATE_LIBS := -ldeflate
+  endif
+  LIBDEFLATE_CFLAGS_USE := $(LIBDEFLATE_CFLAGS) -DMURO_HTTP_LIBDEFLATE
 endif
 
 bench/loadgen: bench/loadgen.c
@@ -178,7 +203,7 @@ H2OBJS = c/host_h2.o c/h2.o c/hpack.o c/h2sem.o
 HOST_COMMON = c/host.o c/host_poll.o c/host_timer.o c/host_render.o c/host_date.o c/host_stream.o c/h2c.o c/host_gzip.o c/render.o $(H2OBJS) $(CORE) c/host_ws.o $(WSBOOKS)
 
 c/host_gzip.o: c/host_gzip.c c/host_gzip.h c/muro_http.h
-	$(CC) $(ALL_CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/host_gzip.c
+	$(CC) $(ALL_CFLAGS) $(ZLIB_CFLAGS) $(LIBDEFLATE_CFLAGS_USE) -c -o $@ c/host_gzip.c
 # The default host. The generated step slice plus the buffer adapter
 # (c/step_book.c) decide each HTTP/1.1 connection fact, so every
 # server below and the -tls builds link this step.
@@ -297,7 +322,7 @@ c/test_h2_host.o: c/test_h2_host.c c/host_h2.h
 	$(CC) $(ALL_CFLAGS) -DMURO_H2_TEST_HOOKS -c -o $@ c/test_h2_host.c
 
 c/test_h2_host: c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o c/host_gzip.o
-	$(CC) $(LDFLAGS) -o $@ c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o c/host_gzip.o $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o c/host_gzip.o $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/test_sess: c/test_sess.o c/session.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_sess.o c/session.o c/shim.o
@@ -336,19 +361,19 @@ c/test_hello: c/test_hello.o
 	$(CC) $(LDFLAGS) -o $@ c/test_hello.o
 
 c/test_serve: c/test_serve.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_serve.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_serve.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/test_workers: c/test_workers.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_workers.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_workers.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/test_transport: c/test_transport.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_transport.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_transport.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-httpd: c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) -lsqlite3
+	$(CC) $(LDFLAGS) -o $@ c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS) -lsqlite3
 
 c/muro-hello: c/hello.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/hello.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 # c/step_book.c compiled with -DMURO_STEP_BOOK exports muro_http_step
 # and the rest of the step API. c/step_book.o (no macro) is the same
@@ -358,25 +383,25 @@ c/step_book_host.o: c/step_book.c c/step_book.h c/step.h c/host_render.h c/host_
 	$(CC) $(ALL_CFLAGS) -DMURO_STEP_BOOK -c -o $@ c/step_book.c
 
 c/test_book_host: c/test_book_host.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_book_host.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_book_host.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/test_delay_host: c/test_delay_host.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_delay_host.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_delay_host.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/test_delay_host_ref: c/test_delay_host.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_delay_host.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_delay_host.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/test_pull_end: c/test_pull_end.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_pull_end.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_pull_end.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/test_pull_end_ref: c/test_pull_end.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_pull_end.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_pull_end.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-stream: c/stream.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/stream.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/stream.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-json: c/json.o c/json_arena.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/json.o c/json_arena.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/json.o c/json_arena.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/test_http11: c/test_http11.o
 	$(CC) $(LDFLAGS) -o $@ c/test_http11.o
@@ -385,20 +410,20 @@ c/test_pipebatch: c/test_pipebatch.o
 	$(CC) $(LDFLAGS) -o $@ c/test_pipebatch.o
 
 c/test_step: c/mem_adapter.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/test_step_ref: c/mem_adapter.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 # The reference servers: the same programs on the handwritten step.
 c/muro-hello-ref: c/hello.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/hello.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-count: c/count.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/count.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/count.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-count-ref: c/count.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/count.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/count.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 # The book defines onBufV, the clock-free read verdict. Rename that
 # definition so every call, including the one in onBuf, goes through
@@ -417,7 +442,7 @@ c/step_slice_memo.o: c/step_slice_memo.c c/generated/step_slice.h c/shim.h
 # adapter and the slice. Links REF_HOST, plus the adapter without
 # -DMURO_STEP_BOOK so the two do not collide.
 c/test_step_slice: c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 # TLS builds. Same host and book objects as the plain servers. The
 # transport is chosen at run time: no --tls-cert, no TLS.
@@ -431,25 +456,25 @@ c/json_tls.o: examples/json/json.c examples/json/json_arena.h c/host_tls.h c/mur
 	$(CC) $(ALL_CFLAGS) -I examples/json -DMURO_HTTP_TLS -c -o $@ examples/json/json.c
 
 c/muro-json-tls: c/json_tls.o c/json_arena.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/json_tls.o c/json_arena.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/json_tls.o c/json_arena.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-hello-tls: c/hello_tls.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-hello-ref-tls: c/hello_tls.o c/host_tls.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
-c/test_gzip.o: c/test_gzip.c c/host_gzip.h c/muro_http.h
-	$(CC) $(ALL_CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/test_gzip.c
+c/test_gzip.o: c/test_gzip.c c/host_gzip.h c/muro_http.h examples/json/json_arena.h
+	$(CC) $(ALL_CFLAGS) $(ZLIB_CFLAGS) -I examples/json -c -o $@ c/test_gzip.c
 
-c/test_gzip: c/test_gzip.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_gzip.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+c/test_gzip: c/test_gzip.o c/json_arena.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_gzip.o c/json_arena.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/count_tls.o: examples/count/count.c c/host_tls.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/count/count.c
 
 c/muro-count-tls: c/count_tls.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/static_serve.o: examples/static/static_serve.c examples/static/static_serve.h examples/static/static_http.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) -I examples/static -c -o $@ examples/static/static_serve.c
@@ -461,19 +486,19 @@ c/static_tls.o: examples/static/static.c examples/static/static_serve.h examples
 	$(CC) $(ALL_CFLAGS) -I examples/static -DMURO_HTTP_TLS -c -o $@ examples/static/static.c
 
 c/muro-static: c/static.o c/static_serve.o c/static_http.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/static.o c/static_serve.o c/static_http.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/static.o c/static_serve.o c/static_http.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-static-tls: c/static_tls.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/static_tls.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/static_tls.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/arena.o: examples/arena/arena.c examples/json/json_arena.h examples/static/static_serve.h c/host_tls.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) -I examples/json -I examples/static -DMURO_HTTP_TLS -c -o $@ examples/arena/arena.c
 
 c/muro-arena: c/arena.o c/json_arena.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/arena.o c/json_arena.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/arena.o c/json_arena.o c/static_serve.o c/static_http.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-count-ref-tls: c/count_tls.o c/host_tls.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c-tls: c/muro-hello-tls c/muro-hello-ref-tls c/muro-static-tls
 
@@ -568,6 +593,24 @@ c-sanitize:
 	$(MAKE) clean
 	$(MAKE) c-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
+# Gzip tests on the zlib fallback, then the same binaries removed so
+# the next build does not keep host_gzip.o from LIBDEFLATE=0.
+c-gzip-zlib:
+	rm -f c/host_gzip.o c/test_gzip c/muro-hello c/muro-hello-ref c/muro-hello-tls
+	$(MAKE) c/test_gzip c/muro-hello c/muro-hello-ref c/muro-hello-tls LIBDEFLATE=0
+	./c/test_gzip
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_gzip.py c/muro-hello c/muro-hello-ref c/muro-hello-tls
+	rm -f c/host_gzip.o c/test_gzip c/muro-hello c/muro-hello-ref c/muro-hello-tls
+
+# Gzip tests with libdeflate when this tree was configured with it.
+# LIBDEFLATE=0 is the fallback target above. A tree built without
+# libdeflate runs the zlib path here too.
+c-gzip-libdeflate:
+	rm -f c/host_gzip.o c/test_gzip c/muro-hello c/muro-hello-ref c/muro-hello-tls
+	$(MAKE) c/test_gzip c/muro-hello c/muro-hello-ref c/muro-hello-tls
+	./c/test_gzip
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_gzip.py c/muro-hello c/muro-hello-ref c/muro-hello-tls
+
 clean:
 	rm -f c/muro-hello-book c/muro-hello-book-tls
 	rm -rf fuzz/obj
@@ -600,13 +643,13 @@ FUZZ_REF_OBJS = $(call fuzz_obj,$(FUZZ_OBJDIR_REF),$(FUZZ_REF_SRCS))
 
 define FUZZ_BOOK_RULE
 $(FUZZ_OBJDIR_BOOK)/$(notdir $(1:.c=.o)): $(1) | $(FUZZ_OBJDIR_BOOK)
-	$$(FUZZ_CC) $$(FUZZ_CFLAGS) $$(DEPFLAGS) $$(ZLIB_CFLAGS) -DMURO_STEP_BOOK -c -o $$@ $$<
+	$$(FUZZ_CC) $$(FUZZ_CFLAGS) $$(DEPFLAGS) $$(ZLIB_CFLAGS) $$(LIBDEFLATE_CFLAGS_USE) -DMURO_STEP_BOOK -c -o $$@ $$<
 endef
 $(foreach src,$(FUZZ_SRCS),$(eval $(call FUZZ_BOOK_RULE,$(src))))
 
 define FUZZ_REF_RULE
 $(FUZZ_OBJDIR_REF)/$(notdir $(1:.c=.o)): $(1) | $(FUZZ_OBJDIR_REF)
-	$$(FUZZ_CC) $$(FUZZ_CFLAGS) $$(DEPFLAGS) $$(ZLIB_CFLAGS) -c -o $$@ $$<
+	$$(FUZZ_CC) $$(FUZZ_CFLAGS) $$(DEPFLAGS) $$(ZLIB_CFLAGS) $$(LIBDEFLATE_CFLAGS_USE) -c -o $$@ $$<
 endef
 $(foreach src,$(FUZZ_REF_SRCS),$(eval $(call FUZZ_REF_RULE,$(src))))
 
@@ -614,10 +657,10 @@ $(FUZZ_OBJDIR_BOOK) $(FUZZ_OBJDIR_REF):
 	mkdir -p $@
 
 fuzz/step_fuzz: $(FUZZ_BOOK_OBJS)
-	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -DMURO_STEP_BOOK -o $@ $(FUZZ_BOOK_OBJS) $(ZLIB_LIBS)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -DMURO_STEP_BOOK -o $@ $(FUZZ_BOOK_OBJS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 fuzz/step_fuzz_ref: $(FUZZ_REF_OBJS)
-	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -o $@ $(FUZZ_REF_OBJS) $(ZLIB_LIBS)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -o $@ $(FUZZ_REF_OBJS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 fuzz: fuzz/step_fuzz
 

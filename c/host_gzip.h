@@ -5,9 +5,11 @@
    The books still choose framing. This only rewrites the body and
    the extra header block the host is about to frame.
 
-   One worker owns one z_stream. deflateReset runs before each
-   request. deflateEnd runs from host_gzip_shutdown when that worker
-   leaves muro_http_serve. There is no cache of compressed bodies.
+   One worker owns one compressor, allocated in host_gzip_install
+   and freed in host_gzip_shutdown when that worker leaves
+   muro_http_serve. libdeflate is used when the host is built with
+   it. Otherwise the compressor is a zlib z_stream reset before
+   each request. There is no cache of compressed bodies.
    The scratch buffers stay valid until the next apply or shutdown,
    which is after the host has copied them into the send buffer.
    A connection close, a short write, or a failed write does not
@@ -21,8 +23,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* 0 when gzip is off or the stream is ready. -1 if zlib init fails.
-   Replaces a previous install. Off frees any previous stream and
+/* 0 when gzip is off or the compressor is ready. -1 if setup fails.
+   Replaces a previous install. Off frees any previous compressor and
    leaves no allocation. */
 int host_gzip_install(const MuroHttpConfig *cfg);
 void host_gzip_shutdown(void);
