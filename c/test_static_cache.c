@@ -194,6 +194,132 @@ static void test_nested(int dfd) {
   static_cache_close(c);
 }
 
+static void test_dir_replace(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(mkdirat(dfd, "sub", 0755) == 0 || errno == EEXIST, "mkdir sub");
+  CHECK(write_at(dfd, "sub/n.txt", "old", 3) == 0, "write old");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(store_pair(c, dfd, "sub/n.txt", &hit) == 1, "store old");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "old", 3) == 0, "old bytes");
+  static_cache_release(hit.hold);
+  CHECK(mkdirat(dfd, "sub.new", 0755) == 0, "mkdir sub.new");
+  CHECK(write_at(dfd, "sub.new/n.txt", "new", 3) == 0, "write new");
+  CHECK(renameat(dfd, "sub", dfd, "sub.old") == 0, "rename sub");
+  CHECK(renameat(dfd, "sub.new", dfd, "sub") == 0, "rename sub.new");
+  expect_miss(c, "sub/n.txt");
+  CHECK(store_pair(c, dfd, "sub/n.txt", &hit) == 1, "store after replace");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "new", 3) == 0, "new bytes");
+  static_cache_release(hit.hold);
+#if defined(__linux__)
+  /* With the identity check off, a later rewrite is visible only if
+     the watch on the new directory was added after the old one died. */
+  static_cache_set_stat_check(c, 0);
+  CHECK(write_at(dfd, "sub/n.txt", "NEW!", 4) == 0, "rewrite after re-watch");
+  bump_mtime(dfd, "sub/n.txt");
+  expect_miss(c, "sub/n.txt");
+#endif
+  static_cache_close(c);
+  unlinkat(dfd, "sub/n.txt", 0);
+  unlinkat(dfd, "sub", AT_REMOVEDIR);
+  unlinkat(dfd, "sub.old/n.txt", 0);
+  unlinkat(dfd, "sub.old", AT_REMOVEDIR);
+}
+
+static void test_symlink_retarget(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(write_at(dfd, "t1.txt", "AAA", 3) == 0, "t1");
+  CHECK(write_at(dfd, "t2.txt", "BBB", 3) == 0, "t2");
+  CHECK(symlinkat("t1.txt", dfd, "link.txt") == 0, "symlink");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(static_cache_stat_check(c) == 1, "stat_check default");
+  CHECK(store_pair(c, dfd, "link.txt", &hit) == 1, "store link");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "AAA", 3) == 0, "link AAA");
+  static_cache_release(hit.hold);
+  CHECK(unlinkat(dfd, "link.txt", 0) == 0, "unlink link");
+  CHECK(symlinkat("t2.txt", dfd, "link.txt") == 0, "retarget");
+  expect_miss(c, "link.txt");
+  CHECK(store_pair(c, dfd, "link.txt", &hit) == 1, "store retarget");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "BBB", 3) == 0, "link BBB");
+  static_cache_release(hit.hold);
+  static_cache_close(c);
+  unlinkat(dfd, "link.txt", 0);
+  unlinkat(dfd, "t1.txt", 0);
+  unlinkat(dfd, "t2.txt", 0);
+}
+
+static void test_hardlink_replace(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(write_at(dfd, "h1.txt", "AAA", 3) == 0, "h1");
+  CHECK(write_at(dfd, "h2.txt", "BBB", 3) == 0, "h2");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(store_pair(c, dfd, "h1.txt", &hit) == 1, "store h1");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "AAA", 3) == 0, "h1 AAA");
+  static_cache_release(hit.hold);
+  CHECK(unlinkat(dfd, "h1.txt", 0) == 0, "unlink h1");
+  CHECK(linkat(dfd, "h2.txt", dfd, "h1.txt", 0) == 0, "link h2 to h1");
+  expect_miss(c, "h1.txt");
+  CHECK(store_pair(c, dfd, "h1.txt", &hit) == 1, "store replaced");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "BBB", 3) == 0, "h1 BBB");
+  static_cache_release(hit.hold);
+  static_cache_close(c);
+  unlinkat(dfd, "h1.txt", 0);
+  unlinkat(dfd, "h2.txt", 0);
+}
+
+static void test_forced_stat_check(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(write_at(dfd, "s.txt", "old", 3) == 0, "write s");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  static_cache_set_stat_check(c, 1);
+  CHECK(static_cache_stat_check(c) == 1, "forced on");
+  CHECK(store_pair(c, dfd, "s.txt", &hit) == 1, "store");
+  static_cache_release(hit.hold);
+  /* Different size, no poll: the identity check must miss without a
+     directory event. */
+  CHECK(write_at(dfd, "s.txt", "newer", 5) == 0, "rewrite s");
+  CHECK(static_cache_find(c, "s.txt", &hit) == 0, "miss without poll");
+  static_cache_close(c);
+  unlinkat(dfd, "s.txt", 0);
+}
+
+#if defined(__linux__)
+static void test_watch_cap(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  int i;
+  char dir[16], rel[32];
+  CHECK(static_cache_open(&c, dfd, 1024, 256 * 1024) == 0, "open");
+  for (i = 0; i < 80; i++) {
+    int rc;
+    snprintf(dir, sizeof dir, "w%02d", i);
+    snprintf(rel, sizeof rel, "w%02d/f.txt", i);
+    CHECK(mkdirat(dfd, dir, 0755) == 0 || errno == EEXIST, "mkdir %s", dir);
+    CHECK(write_at(dfd, rel, "x", 1) == 0, "write %s", rel);
+    rc = store_pair(c, dfd, rel, &hit);
+    if (rc == 1) static_cache_release(hit.hold);
+    else CHECK(rc == 0, "store %s rc %d", rel, rc);
+  }
+  CHECK(static_cache_watch_skipped(c) > 0, "cap not counted: %u",
+        static_cache_watch_skipped(c));
+  /* Identity check stays on, so a store past the cap still caches. */
+  CHECK(store_pair(c, dfd, "w79/f.txt", &hit) == 1, "store past cap with stat_check");
+  static_cache_release(hit.hold);
+  static_cache_set_stat_check(c, 0);
+  CHECK(store_pair(c, dfd, "w78/f.txt", &hit) == 0, "skip past cap without stat_check");
+  static_cache_close(c);
+  for (i = 0; i < 80; i++) {
+    snprintf(rel, sizeof rel, "w%02d/f.txt", i);
+    snprintf(dir, sizeof dir, "w%02d", i);
+    unlinkat(dfd, rel, 0);
+    unlinkat(dfd, dir, AT_REMOVEDIR);
+  }
+}
+#endif
+
 static void rm_tree(int dfd) {
   unlinkat(dfd, "a.txt", 0);
   unlinkat(dfd, "a.txt.br", 0);
@@ -207,8 +333,15 @@ static void rm_tree(int dfd) {
 }
 
 int main(void) {
-  char tmpl[] = "/tmp/muro-static-cache-XXXXXX";
-  char *dir = mkdtemp(tmpl);
+  const char *base = getenv("TMPDIR");
+  char tmpl[512];
+  char *dir;
+  if (!base || !base[0]) base = "/tmp";
+  if (snprintf(tmpl, sizeof tmpl, "%s/muro-static-cache-XXXXXX", base) >= (int)sizeof tmpl) {
+    fprintf(stderr, "TMPDIR too long\n");
+    return 1;
+  }
+  dir = mkdtemp(tmpl);
   int dfd;
   if (!dir) {
     perror("mkdtemp");
@@ -224,6 +357,13 @@ int main(void) {
   test_budget(dfd);
   test_held_blocks_budget(dfd);
   test_nested(dfd);
+  test_dir_replace(dfd);
+  test_symlink_retarget(dfd);
+  test_hardlink_replace(dfd);
+  test_forced_stat_check(dfd);
+#if defined(__linux__)
+  test_watch_cap(dfd);
+#endif
   rm_tree(dfd);
   close(dfd);
   rmdir(dir);

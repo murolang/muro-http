@@ -4,10 +4,13 @@
 /* Process-local cache of small static files and their .br and .gz
    siblings. Each worker is a process, so the cache is not shared.
    A hit holds bytes until static_cache_release. The bytes are the
-   cache's; the caller does not free them. Linux drops an entry when
-   the directory watch sees the file or a sibling change. Other
-   platforms compare mtime, size, and inode on lookup. A file larger
-   than max_file is not stored. The total of stored bytes stays within
+   cache's; the caller does not free them. A lookup revalidates the
+   resolved file identity (device, inode, mtime, size) so a symlink
+   retarget or a hard-link replace is a miss. Linux also drops an
+   entry when a directory watch sees the file, a sibling, or the
+   directory itself change, and frees a watch that the kernel has
+   dropped so a later store can add it again. A file larger than
+   max_file is not stored. The total of stored bytes stays within
    max_bytes, and a referenced entry is not evicted. */
 
 #include <stddef.h>
@@ -53,5 +56,16 @@ int static_cache_store(StaticCache *c, const char *rel, int fd, const struct sta
                        StaticHit *hit);
 
 void static_cache_release(void *hold);
+
+
+/* Default is on: find() revalidates the resolved identity (device,
+   inode, mtime, size) with fstatat, following the same in-tree
+   symlinks the server would open. 0 skips that check. */
+void static_cache_set_stat_check(StaticCache *c, int on);
+int static_cache_stat_check(const StaticCache *c);
+
+/* Stores skipped because the directory-watch cap was reached. Zero
+   when the cache has no inotify fd. */
+unsigned static_cache_watch_skipped(const StaticCache *c);
 
 #endif

@@ -1624,6 +1624,189 @@ static void test_pull_short(int mode, const char *what) {
   CHECK(pst.ends == 1, "%s free ended again", what);
 }
 
+static int pull_handle_n(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  struct PullSt *st = user;
+  (void)req;
+  resp->status = 200;
+  resp->headers = "content-type: text/plain\r\n";
+  resp->headers_len = strlen(resp->headers);
+  resp->pull = test_pull;
+  resp->pull_user = st;
+  resp->pull_end = test_end;
+  resp->has_length = 1;
+  resp->content_length = st->n;
+  return 0;
+}
+
+static struct PullSt pst_m[2];
+static int pull_seq;
+
+static int pull_handle_multi(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  int i = pull_seq;
+  (void)user;
+  if (pull_seq < 2) pull_seq++;
+  return pull_handle_n(req, resp, &pst_m[i]);
+}
+
+static void scan_sid(const uint8_t *p, size_t n, uint32_t want, uint8_t *acc, size_t acc_cap,
+                     size_t *got, int *rst, int *goaway) {
+  size_t i = 0;
+  while (i + 9 <= n) {
+    size_t len = ((size_t)p[i] << 16) | ((size_t)p[i + 1] << 8) | (size_t)p[i + 2];
+    uint8_t ty = p[i + 3];
+    uint32_t id;
+    if (i + 9 + len > n) return;
+    id = ((uint32_t)p[i + 5] << 24) | ((uint32_t)p[i + 6] << 16) | ((uint32_t)p[i + 7] << 8) |
+         (uint32_t)p[i + 8];
+    id &= 0x7fffffffu;
+    if (ty == 7) *goaway = 1;
+    if (id == want && ty == 0) {
+      if (acc && *got + len <= acc_cap) memcpy(acc + *got, p + i + 9, len);
+      *got += len;
+    } else if (id == want && ty == 3 && len >= 4) {
+      const uint8_t *c = p + i + 9;
+      *rst = (int)(((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) | ((uint32_t)c[2] << 8) | c[3]);
+    }
+    i += 9 + len;
+  }
+}
+
+static int push_sids(HostH2 *c, const uint8_t *extra, size_t extra_n, uint8_t *acc1, size_t cap1,
+                     size_t *got1, uint8_t *acc3, size_t cap3, size_t *got3, int *rst1, int *rst3,
+                     int *goaway) {
+  int rc = 0;
+  int guard = 0;
+  if (extra && extra_n) rc = host_h2_input(c, extra, extra_n);
+  while (guard++ < 80) {
+    size_t n = 0;
+    const uint8_t *p = host_h2_pending(c, &n);
+    if (!p || !n) break;
+    scan_sid(p, n, 1, acc1, cap1, got1, rst1, goaway);
+    scan_sid(p, n, 3, acc3, cap3, got3, rst3, goaway);
+    host_h2_consume(c, n);
+  }
+  return rc;
+}
+
+/* Peer RST_STREAM while a pull is mid-body. pull_end runs and no
+   further DATA is written on that stream. */
+static void test_pull_peer_rst_mid(void) {
+  uint8_t body[4000];
+  uint8_t acc[4000];
+  uint8_t set[6];
+  uint8_t req[128];
+  uint8_t rst[16];
+  size_t req_n, rst_n, i;
+  HostH2 *c;
+  struct Wire w;
+  uint8_t code[4] = {0, 0, 0, 8};
+  size_t got = 0;
+  int rst_code = -1;
+  int goaway = 0;
+  for (i = 0; i < sizeof body; i++) body[i] = (uint8_t)i;
+  pst_reset(body, sizeof body, 0);
+  put_setting(set, 4, 1000);
+  req_n = build_req(req, sizeof req, GET_BLOCK, sizeof GET_BLOCK, set, sizeof set, 0);
+  c = host_h2_new(pull_handle, NULL, 100, 4);
+  CHECK(c != NULL, "alloc");
+  wire_init(&w);
+  if (!c) return;
+  CHECK(req_n > 0 && push_wire(c, req, req_n, acc, sizeof acc, &w, NULL) == 0, "input");
+  CHECK(pst.ends == 0 && pst.off == 1000, "off %lu ends %d", (unsigned long)pst.off, pst.ends);
+  CHECK(w.got == 1000, "sent %lu", (unsigned long)w.got);
+  rst_n = put_frame(rst, sizeof rst, 3, 0, 1, code, 4);
+  CHECK(rst_n > 0, "rst frame");
+  got = w.got;
+  CHECK(push_sids(c, rst, rst_n, acc, sizeof acc, &got, NULL, 0, &got, &rst_code, &rst_code,
+                  &goaway) == 0,
+        "peer rst");
+  CHECK(pst.ends == 1, "ends %d", pst.ends);
+  CHECK(got == 1000, "data after rst %lu", (unsigned long)got);
+  CHECK(!goaway, "goaway");
+  host_h2_free(c);
+  CHECK(pst.ends == 1, "free ended again");
+}
+
+/* Two streams share the connection window. Neither finishes until the
+   connection window is raised, and both complete after it is. */
+static void test_pull_conn_window(void) {
+  enum { N = 40000 };
+  uint8_t *a;
+  uint8_t *b;
+  uint8_t *acc1;
+  uint8_t *acc3;
+  uint8_t set[6];
+  uint8_t req[256];
+  uint8_t wu[16];
+  size_t n = 0, k, i;
+  size_t got1 = 0, got3 = 0;
+  int rst1 = -1, rst3 = -1, goaway = 0;
+  HostH2 *c;
+  a = malloc(N);
+  b = malloc(N);
+  acc1 = malloc(N);
+  acc3 = malloc(N);
+  CHECK(a && b && acc1 && acc3, "alloc");
+  if (!a || !b || !acc1 || !acc3) {
+    free(a);
+    free(b);
+    free(acc1);
+    free(acc3);
+    return;
+  }
+  for (i = 0; i < N; i++) {
+    a[i] = (uint8_t)(i * 3u + 1u);
+    b[i] = (uint8_t)(i * 5u + 2u);
+  }
+  memset(pst_m, 0, sizeof pst_m);
+  pst_m[0].p = a;
+  pst_m[0].n = N;
+  pst_m[1].p = b;
+  pst_m[1].n = N;
+  pull_seq = 0;
+  put_setting(set, 4, 1u << 20);
+  memcpy(req, PREFACE, sizeof PREFACE - 1);
+  n = sizeof PREFACE - 1;
+  k = put_frame(req + n, sizeof req - n, 4, 0, 0, set, sizeof set);
+  CHECK(k > 0, "settings");
+  n += k;
+  k = put_frame(req + n, sizeof req - n, 1, 0x5, 1, GET_BLOCK, sizeof GET_BLOCK);
+  CHECK(k > 0, "headers 1");
+  n += k;
+  k = put_frame(req + n, sizeof req - n, 1, 0x5, 3, GET_BLOCK, sizeof GET_BLOCK);
+  CHECK(k > 0, "headers 3");
+  n += k;
+  c = host_h2_new(pull_handle_multi, NULL, 100, 4);
+  CHECK(c != NULL, "alloc conn");
+  if (!c) {
+    free(a);
+    free(b);
+    free(acc1);
+    free(acc3);
+    return;
+  }
+  CHECK(push_sids(c, req, n, acc1, N, &got1, acc3, N, &got3, &rst1, &rst3, &goaway) == 0, "input");
+  CHECK(got1 + got3 == 65535, "conn window used %lu + %lu", (unsigned long)got1, (unsigned long)got3);
+  CHECK(got1 + got3 < (size_t)N * 2, "both finished on the initial window");
+  CHECK(got1 < N || got3 < N, "finished early %lu %lu", (unsigned long)got1, (unsigned long)got3);
+  CHECK(pst_m[0].ends == 0 && pst_m[1].ends == 0, "ended early");
+  CHECK(rst1 < 0 && rst3 < 0 && !goaway, "rst %d %d goaway %d", rst1, rst3, goaway);
+  k = window_pair(wu, sizeof wu, 0, 1u << 20);
+  CHECK(k > 0, "conn wu");
+  CHECK(push_sids(c, wu, k, acc1, N, &got1, acc3, N, &got3, &rst1, &rst3, &goaway) == 0, "resume");
+  CHECK(got1 == N && got3 == N, "got %lu %lu", (unsigned long)got1, (unsigned long)got3);
+  CHECK(memcmp(acc1, a, N) == 0, "body 1");
+  CHECK(memcmp(acc3, b, N) == 0, "body 3");
+  CHECK(pst_m[0].ends == 1 && pst_m[1].ends == 1, "ends %d %d", pst_m[0].ends, pst_m[1].ends);
+  CHECK(rst1 < 0 && rst3 < 0 && !goaway, "rst after %d %d", rst1, rst3);
+  host_h2_free(c);
+  CHECK(pst_m[0].ends == 1 && pst_m[1].ends == 1, "free ended again");
+  free(a);
+  free(b);
+  free(acc1);
+  free(acc3);
+}
+
 int main(void) {
   test_dyn_decode_oom();
   test_dyn_encode_oom();
@@ -1659,6 +1842,8 @@ int main(void) {
   test_pull_free_mid();
   test_pull_short(1, "short");
   test_pull_short(2, "pull -1");
+  test_pull_peer_rst_mid();
+  test_pull_conn_window();
   if (failures) {
     fprintf(stderr, "%d failed, %lu checks\n", failures, checks);
     return 1;

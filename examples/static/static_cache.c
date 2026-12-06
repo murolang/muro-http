@@ -51,6 +51,7 @@ struct StaticCache {
   Entry *lru_tail;
   Watch watch[CACHE_WATCHES];
   int nwatch;
+  unsigned watch_skipped;
 };
 
 static uint64_t mtime_ns_of(const struct stat *st) {
@@ -196,14 +197,47 @@ static void invalidate_prefix(StaticCache *c, const char *prefix) {
   }
 }
 
+/* IN_IGNORED already removed the kernel watch. Do not call
+   inotify_rm_watch: that wd may have been reused. */
+static void watch_drop_at(StaticCache *c, int i, int already_gone) {
+  if (!already_gone && c->infd >= 0 && c->watch[i].wd >= 0)
+    (void)inotify_rm_watch(c->infd, c->watch[i].wd);
+  free(c->watch[i].dir);
+  c->nwatch--;
+  if (i < c->nwatch) c->watch[i] = c->watch[c->nwatch];
+  c->watch[c->nwatch].wd = -1;
+  c->watch[c->nwatch].dir = NULL;
+}
+
+static void watch_drop_wd(StaticCache *c, int wd, int already_gone) {
+  int i;
+  for (i = 0; i < c->nwatch; i++) {
+    if (c->watch[i].wd == wd) {
+      watch_drop_at(c, i, already_gone);
+      return;
+    }
+  }
+}
+
+static void watch_note_skip(StaticCache *c) {
+  c->watch_skipped++;
+  if (c->watch_skipped == 1 || (c->watch_skipped % 16) == 0) {
+    fprintf(stderr,
+            "static-cache: directory watch cap %d reached, skipped watch %u%s\n",
+            CACHE_WATCHES, c->watch_skipped,
+            c->stat_check ? " (identity revalidation still on)" : ", not caching");
+  }
+}
+
 static int ensure_watch(StaticCache *c, const char *dir) {
   int i, fd = -1, wd;
   char proc[64];
+  char *copy;
   if (c->infd < 0) return 0;
   for (i = 0; i < c->nwatch; i++) {
     if (strcmp(c->watch[i].dir, dir) == 0) return 0;
   }
-  if (c->nwatch >= CACHE_WATCHES) return -1;
+  if (c->nwatch >= CACHE_WATCHES) return -2;
   if (dir[0] == 0) {
     snprintf(proc, sizeof proc, "/proc/self/fd/%d", c->dirfd);
   } else {
@@ -211,25 +245,35 @@ static int ensure_watch(StaticCache *c, const char *dir) {
     if (fd < 0) return -1;
     snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
   }
+  copy = strdup(dir);
+  if (!copy) {
+    if (fd >= 0) close(fd);
+    return -1;
+  }
   wd = inotify_add_watch(c->infd, proc, CACHE_WATCH_MASK);
   if (fd >= 0) close(fd);
-  if (wd < 0) return -1;
+  if (wd < 0) {
+    free(copy);
+    return -1;
+  }
   c->watch[c->nwatch].wd = wd;
-  c->watch[c->nwatch].dir = strdup(dir);
-  if (!c->watch[c->nwatch].dir) return -1;
+  c->watch[c->nwatch].dir = copy;
   c->nwatch++;
   return 0;
 }
 
 static int watch_parents(StaticCache *c, const char *rel) {
   const char *slash = rel;
+  int rc = ensure_watch(c, "");
+  if (rc < 0) return rc;
   while ((slash = strchr(slash, '/')) != NULL) {
     char dir[4096];
     size_t n = (size_t)(slash - rel);
     if (n == 0 || n >= sizeof dir) return -1;
     memcpy(dir, rel, n);
     dir[n] = 0;
-    if (ensure_watch(c, dir) < 0) return -1;
+    int wr = ensure_watch(c, dir);
+    if (wr < 0) return wr;
     slash++;
   }
   return 0;
@@ -274,8 +318,15 @@ static void apply_event(StaticCache *c, const struct inotify_event *ev) {
   dir = watch_dir(c, ev->wd);
   if (!dir) return;
   if (ev->len == 0 || (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED))) {
-    if (dir[0] == 0) drop_all(c);
+    int wd = ev->wd;
+    int ignored = (ev->mask & IN_IGNORED) != 0;
+    int is_root = (dir[0] == 0);
+    if (is_root) drop_all(c);
     else invalidate_prefix(c, dir);
+    /* Free the slot so the next store can add a watch on the path
+       that now lives at this name (a directory replace, for example). */
+    watch_drop_wd(c, wd, ignored);
+    if (is_root) (void)ensure_watch(c, "");
     return;
   }
   if (ev->mask & IN_ISDIR) {
@@ -322,9 +373,12 @@ static void poll_inotify(StaticCache *c) {
 }
 #endif
 
+/* Follow in-tree symlinks the same way the server opens the file, so
+   a retarget or a hard-link replace is a miss even when a directory
+   watch is still armed on the request path. */
 static int same_file(int dirfd, const char *path, const StaticBlob *b) {
   struct stat st;
-  int rc = fstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW);
+  int rc = fstatat(dirfd, path, &st, 0);
   if (!b->present) return !(rc == 0 && S_ISREG(st.st_mode));
   if (rc < 0 || !S_ISREG(st.st_mode)) return 0;
   if ((uint64_t)st.st_dev != b->dev || (uint64_t)st.st_ino != b->ino) return 0;
@@ -389,9 +443,17 @@ int static_cache_open(StaticCache **out, int dirfd, size_t max_file, size_t max_
   c->max_bytes = max_bytes;
 #if defined(__linux__)
   c->infd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-  if (c->infd >= 0 && ensure_watch(c, "") == 0) c->stat_check = 0;
-  else c->stat_check = 1;
+  if (c->infd >= 0) (void)ensure_watch(c, "");
 #endif
+  /* Directory watches evict early, but they are keyed by the request
+     path. Revalidation compares the resolved file identity, so a
+     symlink retarget or a hard-link replace is still a miss. Set
+     MURO_HTTP_STATIC_STAT_CHECK=0 only to measure the watch path. */
+  {
+    const char *env = getenv("MURO_HTTP_STATIC_STAT_CHECK");
+    if (env && env[0] == '0' && env[1] == 0) c->stat_check = 0;
+    else if (env && env[0] == '1' && env[1] == 0) c->stat_check = 1;
+  }
   *out = c;
   return 0;
 }
@@ -444,7 +506,15 @@ int static_cache_store(StaticCache *c, const char *rel, int fd, const struct sta
   if (fd_br >= 0 && br && (br->st_size < 0 || (uint64_t)br->st_size > c->max_file)) return 0;
   if (fd_gz >= 0 && gz && (gz->st_size < 0 || (uint64_t)gz->st_size > c->max_file)) return 0;
 #if defined(__linux__)
-  if (!c->stat_check && watch_parents(c, rel) < 0) return 0;
+  if (c->infd >= 0) {
+    int wr = watch_parents(c, rel);
+    if (wr == -2) {
+      watch_note_skip(c);
+      if (!c->stat_check) return 0;
+    } else if (wr < 0 && !c->stat_check) {
+      return 0;
+    }
+  }
 #endif
   e = calloc(1, sizeof *e);
   if (!e) return -1;
@@ -504,4 +574,16 @@ void static_cache_release(void *hold) {
   if (!e) return;
   if (e->refs > 0) e->refs--;
   if (e->refs == 0 && e->stale) entry_free(e);
+}
+
+void static_cache_set_stat_check(StaticCache *c, int on) {
+  if (c) c->stat_check = on ? 1 : 0;
+}
+
+int static_cache_stat_check(const StaticCache *c) {
+  return c ? c->stat_check : 0;
+}
+
+unsigned static_cache_watch_skipped(const StaticCache *c) {
+  return c ? c->watch_skipped : 0;
 }

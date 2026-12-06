@@ -5,9 +5,12 @@
 - Static files keep a process-local cache of each file up to 1 MiB
   and of its `.br` and `.gz` siblings, bounded to 32 MiB in that
   process. A hit serves the cached bytes and does not open the file.
-  Linux drops an entry when the directory watch sees the file or a
-  sibling change. Other platforms compare mtime, size, and inode on
-  lookup. A larger file is still streamed with `pread`. HTTP/2 pulls
+  A lookup revalidates the resolved identity (device, inode, mtime,
+  size), so a symlink retarget or a hard-link replace is a miss.
+  Linux also drops an entry when a directory watch sees the file, a
+  sibling, or the directory itself change, and frees a watch the
+  kernel has dropped so a later store can add it again. A larger
+  file is still streamed with `pread`. HTTP/2 pulls
   a response body into the next DATA frame, sized by the peer max
   frame and the connection and stream windows. It does not buffer
   the whole pull, and `max_body` does not limit it. `HEAD` carries

@@ -546,16 +546,25 @@ the range is ignored and the whole original is sent.
 A file and its `.br` and `.gz` siblings are cached in the worker
 when each of them is at most 1 MiB and the process total stays
 within 32 MiB. A hit points the response pull at those bytes, so
-the request does not open, stat, or read the file. Linux watches
-the directory and drops an entry when the file or a sibling
-changes, including a sibling that appears. Other platforms `fstat`
-the path on lookup and drop the entry when mtime, size, or inode
-differs. A file above 1 MiB, or a set that does not fit because
+the request does not open, stat, or read the file. Every lookup
+`fstat`s the path, following the same in-tree symlinks the server
+would open, and drops the entry when device, inode, mtime, or size
+differs, so a symlink retarget or a hard-link replace is a miss.
+Linux also watches each directory on the request path and drops an
+entry when the file, a sibling, or the directory itself changes,
+including a sibling that appears. When the kernel drops a watch
+(`IN_DELETE_SELF`, `IN_MOVE_SELF`, or `IN_IGNORED`), the slot is
+freed so a later store can watch the path that now lives at that
+name. If the 64-watch cap is reached, the store is skipped unless
+this identity check is on, and a counter (and a stderr line) records
+the skip. A file above 1 MiB, or a set that does not fit because
 live responses still hold the budget, is not cached. That request
 opens the file and streams it with `pread`. `pull_end` releases
 the cache entry or closes the fd, including when the client goes
 away mid-body. Replacing or deleting a file is visible on the next
-request, including on a keep-alive connection. A `pread` that
+request, including on a keep-alive connection. Replacing a
+directory (`mv sub sub.old; mv sub.new sub`) is visible the same
+way. A `pread` that
 returns no bytes while some of the announced length is still
 unread returns -1, and the host closes instead of padding. Each
 response, including `HEAD`, has its own pull state. `HEAD` sets

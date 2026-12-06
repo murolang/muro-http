@@ -1799,7 +1799,11 @@ static int send_one(HostH2 *c, H2Stream *s) {
         s->resp_ready = 0;
         return 0;
       }
-      if (encode_response(c, s) < 0) return 0;
+      if (encode_response(c, s) < 0) {
+        drop_src(s);
+        s->resp_ready = 0;
+        return 0;
+      }
       if (s->resp_no_body) drop_src(s);
     }
     es = s->resp_no_body;
