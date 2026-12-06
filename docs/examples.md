@@ -341,7 +341,7 @@ and the fixed date. That is a test. It does not sweep tag
 combinations. `c/test_tags` checks the decide `*From` helpers.
 
 muro 0.21.15 and 0.21.16 add a temporal check and a synthesis cover.
-They do not change response bytes or this loop. The pin is 0.22.72.
+They do not change response bytes or this loop. The pin is 0.26.11.
 The per-key reply-order check is `priv/muro/http/family.muro`. It is
 a hold rule over a fixed script, not this loop.
 

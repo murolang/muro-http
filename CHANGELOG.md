@@ -26,6 +26,10 @@
 
 ## 0.2.1 - 2026-12-06
 
+- Pin muro `0.26.11` (`{:muro, "~> 0.26.11"}` in `mix.exs`,
+  `muro: "0.26.11"` in `muro.exs`; `mix.lock` names Hex `0.26.11`)
+  and regenerate every book. The header stamp is 0.26.11.
+
 - The header block limit and the buffered body limit are `headerLimit`
   and `bodyLimit` in `priv/muro/http/limits.muro`. Both default to
   16384. A host that wants other values replaces that file before

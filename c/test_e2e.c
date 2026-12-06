@@ -160,7 +160,10 @@ static pid_t start_server(int idle_ms, int max_conn, int *port, const char *writ
     ssize_t r;
     pfd.fd = sp[0];
     pfd.events = POLLIN;
-    if (poll(&pfd, 1, 3000) <= 0) break;
+    /* The banner is one short flushed line. Opening a file database
+       can sit in the filesystem journal before that line is printed.
+       10s is the cap. Bytes already written return on this poll. */
+    if (poll(&pfd, 1, 10000) <= 0) break;
     r = read(sp[0], buf + n, 1);
     if (r <= 0) break;
     if (buf[n] == '\n') {
@@ -194,7 +197,11 @@ static int stop_with(pid_t pid, int sig, const char *name) {
   int i;
   if (pid <= 0) return -1;
   kill(pid, sig);
-  for (i = 0; i < 50; i++) {
+  /* 2.5s (50 * 50ms) reported "did not stop" while the process was
+     still committing the database journal on the way out. 10s is the
+     cap. A process that has already exited is reaped on the next
+     wait, so a healthy stop does not sit here. */
+  for (i = 0; i < 200; i++) {
     pid_t got = waitpid(pid, &status, WNOHANG);
     if (got == pid) {
       if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;

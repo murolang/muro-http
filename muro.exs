@@ -1,5 +1,5 @@
 [
-  muro: "0.22.72",
+  muro: "0.26.11",
   fuel: 5_000_000,
   modules: [
     {"priv/muro/http/request.muro", "c/generated/request.c", [kind: :c]},
