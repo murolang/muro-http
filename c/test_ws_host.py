@@ -595,17 +595,32 @@ def main():
         up = upgrade_req("/ws")
 
         def no_upgrade_yet(sock):
-            sock.settimeout(0.08)
+            # Bound the wait with select and the client clock.
+            # sock.settimeout plus recv can block until the held 200
+            # arrives if the timeout is rounded up, and that would
+            # treat a timely write as bytes while the hold is pending.
+            deadline = time.monotonic() + 0.08
+            prev = sock.gettimeout()
             try:
-                chunk = sock.recv(64)
-            except socket.timeout:
-                sock.settimeout(3)
-                return
-            sock.settimeout(3)
-            if chunk and (b"101" in chunk or b"Switching" in chunk):
-                raise Fail("upgrade before delay released %r" % chunk[:80])
-            if chunk:
-                raise Fail("bytes while hold pending %r" % chunk[:80])
+                while True:
+                    remain = deadline - time.monotonic()
+                    if remain <= 0:
+                        return
+                    ready, _, _ = select.select([sock], [], [], remain)
+                    if not ready:
+                        return
+                    sock.settimeout(0)
+                    try:
+                        chunk = sock.recv(64)
+                    except (socket.timeout, BlockingIOError):
+                        continue
+                    if chunk and (b"101" in chunk or b"Switching" in chunk):
+                        raise Fail("upgrade before delay released %r" % chunk[:80])
+                    if chunk:
+                        raise Fail("bytes while hold pending %r" % chunk[:80])
+                    return
+            finally:
+                sock.settimeout(3 if prev is None else prev)
 
         def finish(sock, srv, t0):
             try:
