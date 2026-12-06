@@ -174,6 +174,13 @@ typedef struct Slot {
   int hold_closing;
   uint8_t *hold_close;
   size_t hold_close_len;
+  /* 1 when a later read returned 0, or the wait reported a hangup,
+     in the same turn as bytes, or while a write was still parked.
+     The bytes are stepped first so every complete request already
+     in the recv buffer is served. PEER_CLOSED is delivered only
+     after those writes finish; delivering it with the bytes would
+     set keep 1 and drop the pipelined tail. */
+  int peer_eof;
 } Slot;
 
 typedef struct Server {
@@ -403,6 +410,7 @@ static int sync_listen(Server *sv) {
 
 static void close_slot(Server *sv, Slot *s);
 static void status_before_close(Server *sv, Slot *s);
+static void flush_peer_eof(Server *sv, Slot *s);
 
 static void sync_watch(Server *sv, Slot *s) {
   int err;
@@ -1301,6 +1309,7 @@ static int ws_enter(Server *sv, Slot *s, const uint8_t *buf, size_t n) {
   WsConfig wcfg;
   int cap;
   s->ws_peer_eof = 0;
+  s->peer_eof = 0;
   c = calloc(1, sizeof *c);
   if (!c) {
     close_slot(sv, s);
@@ -1477,6 +1486,7 @@ static void resume_write(Server *sv, Slot *s) {
     if (fr <= 0) {
       if (s->used) {
         ws_consider(sv, s);
+        if (s->used) flush_peer_eof(sv, s);
         if (s->used) sync_watch(sv, s);
       }
       return;
@@ -1489,6 +1499,7 @@ static void resume_write(Server *sv, Slot *s) {
   if (!s->used || !s->pend || s->pend_len == 0) {
     if (s->used) {
       ws_consider(sv, s);
+      if (s->used) flush_peer_eof(sv, s);
       if (s->used) sync_watch(sv, s);
     }
     return;
@@ -1519,6 +1530,7 @@ static void resume_write(Server *sv, Slot *s) {
   drive(sv, s, &in);
   if (s->used) {
     ws_consider(sv, s);
+    if (s->used) flush_peer_eof(sv, s);
     if (s->used) sync_watch(sv, s);
   }
 }
@@ -1547,6 +1559,27 @@ static void promote_h2c(Server *sv, Slot *s, const uint8_t *buf, size_t len, int
     return;
   }
   h2_readable(sv, s, 0);
+}
+
+/* Deliver a remembered peer half-close once every complete
+   request from that read has been written. A parked write or a
+   held response still owns the order of bytes on the wire. */
+static void flush_peer_eof(Server *sv, Slot *s) {
+  StepIn in;
+  if (!s->used || !s->peer_eof) return;
+  /* A pipelined upgrade holds the close as ws_peer_eof and applies
+     it in ws_enter. Driving PEER_CLOSED here would drop that hold. */
+  if (s->app == APP_WS) {
+    s->peer_eof = 0;
+    return;
+  }
+  if (s->ws_hold) return;
+  if (s->hold_at) return;
+  if (tail_owed(s) || (s->pend && s->pend_len)) return;
+  memset(&in, 0, sizeof in);
+  in.kind = MURO_STEP_PEER_CLOSED;
+  s->peer_eof = 0;
+  drive(sv, s, &in);
 }
 
 static void on_readable(Server *sv, Slot *s, int hangup) {
@@ -1590,9 +1623,26 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
          (epoll or kqueue) reports bytes that arrive later. A TLS
          short read can still leave a later record in the transport
          (read-ahead), so keep reading while pending is set; otherwise
-         the socket is drained too, and a further read would only
-         return EAGAIN. */
-      if ((size_t)n < want && (!s->xc || !sv->xt->pending(s->xc))) break;
+         the socket is drained too. A half-close can still be readable
+         as a 0-byte read, so one more read distinguishes that FIN
+         from a short read whose FIN will arrive as its own event. */
+      if ((size_t)n < want && (!s->xc || !sv->xt->pending(s->xc))) {
+        uint8_t peek;
+        uint8_t *dst = (len < cap) ? p + len : &peek;
+        size_t dn = (len < cap) ? cap - len : 1;
+        ssize_t e = slot_read(sv, s, dst, dn);
+        if (e == 0) hit_eof = 1;
+        else if (e > 0 && len < cap) {
+          len += (size_t)e;
+          muro_http_step_set_in_len(&s->step, len);
+          if ((size_t)e == dn) continue;
+        } else if (e < 0 && errno == EINTR) continue;
+        else if (e < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+          close_slot(sv, s);
+          return;
+        }
+        break;
+      }
       continue;
     }
     if (n == 0) {
@@ -1646,12 +1696,25 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
     if (peer && s->used && !s->ws_hold) s->ws_peer_eof = 0;
   }
   s->deadline = 0;
+  if (hit_eof || hangup) s->peer_eof = 1;
   memset(&in, 0, sizeof in);
-  in.kind = (hit_eof || hangup) ? MURO_STEP_PEER_CLOSED : MURO_STEP_BYTES;
   in.empty_before = fresh;
-  drive(sv, s, &in);
+  /* Bytes already in the recv buffer are a BYTES fact even when this
+     read also saw a half-close. PEER_CLOSED with those bytes would
+     finish the first request with keep 1 and drop every complete
+     request behind it. Remember the FIN and deliver it after the
+     write of that batch, or at once when there were no bytes. */
+  if (got) {
+    in.kind = MURO_STEP_BYTES;
+    drive(sv, s, &in);
+  } else {
+    in.kind = MURO_STEP_PEER_CLOSED;
+    s->peer_eof = 0;
+    drive(sv, s, &in);
+  }
   if (s->used) {
     ws_consider(sv, s);
+    if (s->used) flush_peer_eof(sv, s);
     if (s->used) sync_watch(sv, s);
   }
 }

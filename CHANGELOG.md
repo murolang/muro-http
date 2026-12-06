@@ -117,6 +117,20 @@
   `make c-check`. `make c-ws-autobahn-main` runs the Autobahn
   fuzzingclient against that `/ws`.
 
+- An HTTP/1.1 read is memoized on the request frame. The frame is
+  the request's own bytes when the request is finished and bytes
+  remain after it. A short body, an open header, a streaming body,
+  and a request that fills the buffer stay keyed on the whole slice.
+  A pipelined request therefore hits the same memo entry as that
+  request sent alone. `frameEnd` in `request.muro` is that cut. The
+  connection step still records whether bytes follow the frame, so
+  a lone request is not replayed as a pipelined one.
+
+- A peer half-close that arrives with a read of complete pipelined
+  HTTP/1.1 requests no longer drops the requests behind the first.
+  The host steps those bytes first and delivers the close after
+  the responses are written.
+
 - A cleartext listener serves HTTP/2 when the first bytes of the
   connection are the 24-octet connection preface (prior knowledge).
   A strict prefix waits for more bytes, including a preface split

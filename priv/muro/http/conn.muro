@@ -563,3 +563,33 @@ def reply-bad-write : evidence {sawBadReply ≡ mode-write : Mode} := refl
 def reply-bad-done : evidence {sawBadReplyDone ≡ mode-closed : Mode} := refl
 
 def reply-bad-n1 : evidence {sawBadN1 ≡ mode-closed : Mode} := refl
+
+-- step records whether bytes follow the frame. Clearing that one
+-- field makes a pipelined read the same connection state as the
+-- first request alone. Two different tails with bytes after the
+-- same frame are the same state, including that field.
+
+def clearMore : run Π (+ st : Conn) → Conn :=
+  λ (+ st : Conn) →
+    match st motive (λ _ → Conn)
+      | conn phase half keep idc action timer code err act off len endOff _more =>
+          conn phase half keep idc action timer code err act off len endOff (toU64 0)
+
+def pipeTail : run Slice :=
+  b"GET /health HTTP/1.1\r\nHost: t\r\n\r\nPOST /p HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\n\r\nZ"
+
+def pipe-frame-end : evidence {frameEnd pipeReq ≡ sliceLen healthReq : U64} := refl
+
+def pipe-frame-stable : evidence {frameStable pipeReq ≡ true : Bool} := refl
+
+def pipe-lone-stable : evidence {frameStable healthReq ≡ false : Bool} := refl
+
+def pipe-frame-step : evidence {clearMore (step begin (evBytes pipeReq)) ≡ step begin (evBytes healthReq) : Conn} := refl
+
+def pipe-frame-eof : evidence {clearMore (step begin (evEof pipeReq)) ≡ step begin (evEof healthReq) : Conn} := refl
+
+def pipe-frame-tails : evidence {step begin (evBytes pipeReq) ≡ step begin (evBytes pipeTail) : Conn} := refl
+
+def pipe-more-yes : evidence {moreAt pipeReq ≡ toU64 1 : U64} := refl
+
+def pipe-more-no : evidence {moreAt healthReq ≡ toU64 0 : U64} := refl

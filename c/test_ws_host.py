@@ -8,7 +8,8 @@ which does not set a WebSocket path. DATASET is the 50-item file the
 JSON server loads. The checks are one listener: the RFC sample
 handshake, refused upgrades, text and binary echo, sixteen frames in
 one send, a fragmented message, Ping, Close, invalid UTF-8, an
-oversize frame, a keep-alive GET before the upgrade, an upgrade
+oversize frame, a keep-alive GET before the upgrade, a pipelined GET
+and upgrade with a half-close, an upgrade
 that arrives while a large response is still parked, a /delay hold
 then a /ws upgrade on the same connection, Close 1001 on an idle
 open socket, a stall before the handshake that drops TCP with no
@@ -372,6 +373,22 @@ def main():
                 raise Fail("pipelined upgrade %s" % status)
             if rest:
                 raise Fail("bytes after pipelined 101 %r" % rest)
+            sock.close()
+
+            # A half-close with the pipelined GET and upgrade must still
+            # answer the GET and complete the handshake. The HTTP close
+            # is deferred so it cannot drop the held upgrade.
+            sock = connect(srv.port)
+            sock.sendall(get + upgrade_req("/ws"))
+            sock.shutdown(socket.SHUT_WR)
+            status, _hdrs, body, rest = read_http(sock)
+            if status != 200 or body != b"3":
+                raise Fail("pipelined+FIN baseline %s %r" % (status, body))
+            status, hdrs, _body, rest = read_http(sock, rest)
+            if status != 101 or hdrs.get(b"sec-websocket-accept", b"").decode() != RFC_ACCEPT:
+                raise Fail("pipelined+FIN upgrade %s" % status)
+            if rest:
+                raise Fail("bytes after pipelined+FIN 101 %r" % rest)
             sock.close()
 
             sock = connect(srv.port)
