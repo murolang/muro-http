@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Static files keep a process-local cache of each file up to 1 MiB
+  and of its `.br` and `.gz` siblings, bounded to 32 MiB in that
+  process. A hit serves the cached bytes and does not open the file.
+  A lookup revalidates the resolved identity (device, inode, mtime,
+  size), so a symlink retarget or a hard-link replace is a miss.
+  A hit is up to three `fstatat` calls; a sibling is skipped when the
+  request did not accept that encoding. An inotify queue overflow
+  drops every entry and every watch, then re-arms the root watch.
+  A nameless directory event is ignored and does not read the event
+  name.
+  Linux also drops an entry when a directory watch sees the file, a
+  sibling, or the directory itself change, and frees a watch the
+  kernel has dropped so a later store can add it again. A larger
+  file is still streamed with `pread`. HTTP/2 pulls
+  a response body into the next DATA frame, sized by the peer max
+  frame and the connection and stream windows. It does not buffer
+  the whole pull, and `max_body` does not limit it. `HEAD` carries
+  `content_length` on its own pull state. The host does not call
+  `pull` for `HEAD`. A pull allocation failure is 500. The cache
+  and handler live in `static_serve.c` and are used by `c/muro-static`
+  and `c/muro-arena`.
+
 ## 0.2.1 - 2026-12-06
 
 - The header block limit and the buffered body limit are `headerLimit`

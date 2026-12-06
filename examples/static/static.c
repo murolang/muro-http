@@ -1,10 +1,10 @@
 /* Static files on the host API. GET and HEAD /static/<name> stream
-   a regular file from --static-dir. Bytes are pread into the host
-   window. The host calls pull_end when it drops the pull, which
-   closes the file. There is no sendfile and no on-the-fly
-   compression. A sibling name.br or name.gz is chosen from
-   Accept-Encoding. A Range request is always the identity file.
-   The handler lives in static_serve.c. */
+   a regular file from --static-dir. The handler lives in
+   static_serve.c and is shared with muro-arena. Small files and
+   their .br and .gz siblings are cached in the process. A larger
+   file is pread into the host window. HEAD sends content_length
+   and does not pull. There is no sendfile and no on-the-fly
+   compression. A Range request is always the identity file. */
 
 #include "muro_http.h"
 #include "static_serve.h"
