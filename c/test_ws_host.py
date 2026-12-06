@@ -577,18 +577,36 @@ def main():
         delay = b"GET /delay/200 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         up = upgrade_req("/ws")
 
-        def no_upgrade_yet(sock):
-            sock.settimeout(0.08)
+        def no_upgrade_yet(sock, started):
+            # The mid-hold case calls this 50ms after the /delay request.
+            # A short recv or select timeout can overshoot on some
+            # platforms and meet the delayed 200 at 200ms, which is
+            # not an early write. Bound the wait from started, well
+            # before the hold ends. finish() still rejects a 200
+            # before 150ms.
+            deadline = started + 0.12
+            prev = sock.gettimeout()
             try:
-                chunk = sock.recv(64)
-            except socket.timeout:
-                sock.settimeout(3)
-                return
-            sock.settimeout(3)
-            if chunk and (b"101" in chunk or b"Switching" in chunk):
-                raise Fail("upgrade before delay released %r" % chunk[:80])
-            if chunk:
-                raise Fail("bytes while hold pending %r" % chunk[:80])
+                while True:
+                    remain = deadline - time.monotonic()
+                    if remain <= 0:
+                        return
+                    ready, _, _ = select.select([sock], [], [], remain)
+                    if not ready:
+                        return
+                    sock.settimeout(0)
+                    try:
+                        chunk = sock.recv(64)
+                    except (socket.timeout, BlockingIOError):
+                        continue
+                    dt = time.monotonic() - started
+                    if chunk and (b"101" in chunk or b"Switching" in chunk):
+                        raise Fail("upgrade before delay released at %.3fs %r" % (dt, chunk[:80]))
+                    if chunk:
+                        raise Fail("bytes while hold pending at %.3fs %r" % (dt, chunk[:80]))
+                    return
+            finally:
+                sock.settimeout(3 if prev is None else prev)
 
         def finish(sock, srv, t0):
             try:
@@ -617,7 +635,7 @@ def main():
         sock = connect(srv.port)
         t0 = time.monotonic()
         sock.sendall(delay + up)
-        no_upgrade_yet(sock)
+        no_upgrade_yet(sock, t0)
         finish(sock, srv, t0)
 
         srv = Srv(json_bin, ["--dataset", dataset])
@@ -626,7 +644,7 @@ def main():
         sock.sendall(delay)
         time.sleep(0.05)
         sock.sendall(up)
-        no_upgrade_yet(sock)
+        no_upgrade_yet(sock, t0)
         finish(sock, srv, t0)
 
     def idle_preopen():
