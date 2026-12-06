@@ -197,7 +197,7 @@ c/json_arena.o: examples/json/json_arena.c examples/json/json_arena.h c/muro_htt
 c/json.o: examples/json/json.c examples/json/json_arena.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) -I examples/json -c -o $@ examples/json/json.c
 
-CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o
+CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o c/memo_fill.o
 # HTTP/2 books plus the connection engine. No OpenSSL in these objects.
 H2OBJS = c/host_h2.o c/h2.o c/hpack.o c/h2sem.o
 HOST_COMMON = c/host.o c/host_poll.o c/host_timer.o c/host_render.o c/host_date.o c/host_stream.o c/h2c.o c/host_gzip.o c/render.o $(H2OBJS) $(CORE) c/host_ws.o $(WSBOOKS)
@@ -626,12 +626,13 @@ FUZZ_CC = clang
 FUZZ_SAN = -fsanitize=fuzzer,address,undefined
 FUZZ_CFLAGS = -std=c11 -g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=undefined $(FUZZ_SAN) -Wall -Wextra -Werror -D_GNU_SOURCE -I c -I c/generated -include c/shim.h
 # The server steps through c/conn.patched.c plus the scan cache and
-# the step and view memos. The fuzzer links that same path.
+# the step and view memos. The fuzzer links that same path, including
+# the fill guard those memos call.
 # c/generated/conn.c and c/generated/request.c define those symbols
 # again. render.c is separate. The default fuzz target links the
 # default step: the adapter (compiled with -DMURO_STEP_BOOK) and the
 # patched slice with its memo. The -ref target links c/step.c.
-FUZZ_COMMON = c/shim.c c/proto.c c/admit_glue.c c/host_render.c c/host_stream.c c/host_gzip.c c/conn.patched.c c/scan_cache.c c/step_memo.c c/view_memo.c c/generated/session.c c/generated/admit.c c/generated/render.c
+FUZZ_COMMON = c/shim.c c/proto.c c/admit_glue.c c/host_render.c c/host_stream.c c/host_gzip.c c/conn.patched.c c/scan_cache.c c/step_memo.c c/view_memo.c c/memo_fill.c c/generated/session.c c/generated/admit.c c/generated/render.c
 FUZZ_SRCS = fuzz/step_fuzz.c c/step_book.c c/step_slice.patched.c c/step_slice_memo.c $(FUZZ_COMMON)
 FUZZ_REF_SRCS = fuzz/step_fuzz.c c/step.c $(FUZZ_COMMON)
 FUZZ_OBJDIR_BOOK = fuzz/obj/book

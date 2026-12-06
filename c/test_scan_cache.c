@@ -15,6 +15,7 @@
 
 HSt scan_uncached(muro__slice s);
 uint64_t crlfEnd_uncached(muro__slice s);
+Classified *classify_uncached(muro__slice s);
 uint64_t methodCode_uncached(muro__slice s);
 uint64_t teCode_uncached(muro__slice s);
 uint64_t framedEnd_uncached(muro__slice s);
@@ -22,7 +23,11 @@ uint64_t streamTake_uncached(muro__slice s);
 muro__slice bodyView_uncached(muro__slice s);
 Conn step_uncached(Conn st, Ev ev);
 void step_memo_reset(void);
+unsigned step_memo_misses(void);
 void view_memo_reset(void);
+unsigned view_memo_misses(void);
+void scan_cache_reset(void);
+unsigned scan_cache_misses(void);
 void admit_memo_reset(void);
 unsigned admit_memo_misses(void);
 void sess_memo_reset(void);
@@ -517,9 +522,141 @@ static void check_corpus(const char *dir) {
   if (nfiles == 0) bad("corpus", "empty");
 }
 
+/* A pipelined batch of the same request hits after the first. A
+   short body and a streaming body do not share a longer buffer. */
+static void check_frame_memo(void) {
+  const char *one = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+  const char *part = "POST /p HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\nab";
+  const char *done = "POST /p HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\nabcd";
+  const char *stream = "POST /p HTTP/1.1\r\nHost: t\r\nContent-Length: 16385\r\n\r\n";
+  const char *mixed =
+      "GET / HTTP/1.1\r\nHost: t\r\n\r\nPOST /z HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\n\r\nZ";
+  size_t n = strlen(one);
+  enum { N = 4 };
+  uint8_t buf[256];
+  uint8_t sx[80];
+  uint8_t sy[80];
+  unsigned i;
+  unsigned misses;
+  Classified *cu;
+  Classified *cm;
+  muro__slice full;
+  muro__slice lone;
+  muro__slice tail;
+  HSt su;
+  HSt sm;
+  Conn begin_st;
+  Conn got;
+  Conn want;
+  size_t sn;
+
+  if (N * n > sizeof buf) {
+    bad("frame", "buf");
+    return;
+  }
+  for (i = 0; i < N; i++) memcpy(buf + (size_t)i * n, one, n);
+  full = muro__slice_of(buf, (size_t)N * n);
+  lone = muro__slice_of(buf, n);
+
+  view_memo_reset();
+  muro_http_reset();
+  cu = classify_uncached(full);
+  cm = classify(full);
+  if (!class_eq(cu, cm)) bad("frame", "classify full");
+  if (view_memo_misses() != 1) bad("frame", "first classify");
+  for (i = 1; i < N; i++) {
+    tail = muro__slice_of(buf + (size_t)i * n, (size_t)(N - i) * n);
+    muro_http_reset();
+    cu = classify_uncached(tail);
+    cm = classify(tail);
+    if (!class_eq(cu, cm)) bad("frame", "classify tail");
+  }
+  muro_http_reset();
+  cu = classify_uncached(lone);
+  cm = classify(lone);
+  if (!class_eq(cu, cm)) bad("frame", "classify lone");
+  if (view_memo_misses() != 1) bad("frame", "tails missed");
+  if (framedEnd(full) != framedEnd_uncached(lone)) bad("frame", "framedEnd");
+
+  view_memo_reset();
+  muro_http_reset();
+  full = muro__slice_of((const uint8_t *)mixed, strlen(mixed));
+  lone = muro__slice_of((const uint8_t *)one, n);
+  classify(full);
+  if (view_memo_misses() != 1) bad("frame", "mixed first");
+  muro_http_reset();
+  cu = classify_uncached(lone);
+  cm = classify(lone);
+  if (!class_eq(cu, cm) || view_memo_misses() != 1) bad("frame", "mixed prefix");
+
+  view_memo_reset();
+  muro_http_reset();
+  classify(muro__slice_of((const uint8_t *)part, strlen(part)));
+  misses = view_memo_misses();
+  muro_http_reset();
+  cu = classify_uncached(muro__slice_of((const uint8_t *)done, strlen(done)));
+  cm = classify(muro__slice_of((const uint8_t *)done, strlen(done)));
+  if (!class_eq(cu, cm) || view_memo_misses() == misses) bad("frame", "short body hit");
+
+  sn = strlen(stream);
+  if (sn + 2 > sizeof sx) {
+    bad("frame", "stream");
+    return;
+  }
+  memcpy(sx, stream, sn);
+  sx[sn] = 'x';
+  memcpy(sy, sx, sn + 1);
+  sy[sn + 1] = 'y';
+  view_memo_reset();
+  muro_http_reset();
+  if (framedEnd(muro__slice_of(sx, sn + 1)) != framedEnd_uncached(muro__slice_of(sx, sn + 1)))
+    bad("frame", "stream x");
+  muro_http_reset();
+  if (framedEnd(muro__slice_of(sy, sn + 2)) != framedEnd_uncached(muro__slice_of(sy, sn + 2)))
+    bad("frame", "stream shared");
+  if (framedEnd_uncached(muro__slice_of(sx, sn + 1)) == framedEnd_uncached(muro__slice_of(sy, sn + 2)))
+    bad("frame", "stream ends");
+
+  scan_cache_reset();
+  muro_http_reset();
+  full = muro__slice_of(buf, (size_t)N * n);
+  su = scan_uncached(full);
+  sm = scan(full);
+  if (!hst_eq(su, sm) || scan_cache_misses() != 1) bad("frame", "scan first");
+  for (i = 1; i < N; i++) {
+    tail = muro__slice_of(buf + (size_t)i * n, (size_t)(N - i) * n);
+    su = scan_uncached(tail);
+    sm = scan(tail);
+    if (!hst_eq(su, sm)) bad("frame", "scan tail");
+  }
+  if (scan_cache_misses() != 1) bad("frame", "scan tails missed");
+
+  step_memo_reset();
+  muro_http_reset();
+  begin_st = begin();
+  want = step_uncached(begin_st, evBytes(full));
+  got = step(begin_st, evBytes(full));
+  if (!conn_eq(want, got) || step_memo_misses() != 1) bad("frame", "step first");
+  for (i = 1; i < N - 1; i++) {
+    tail = muro__slice_of(buf + (size_t)i * n, (size_t)(N - i) * n);
+    muro_http_reset();
+    want = step_uncached(begin_st, evBytes(tail));
+    got = step(begin_st, evBytes(tail));
+    if (!conn_eq(want, got)) bad("frame", "step tail");
+  }
+  if (step_memo_misses() != 1) bad("frame", "step tails missed");
+  muro_http_reset();
+  lone = muro__slice_of(buf, n);
+  want = step_uncached(begin_st, evBytes(lone));
+  got = step(begin_st, evBytes(lone));
+  if (!conn_eq(want, got) || step_memo_misses() != 2) bad("frame", "lone step shared");
+}
+
 int main(void) {
   uint8_t *big;
   size_t i;
+
+  check_frame_memo();
 
   check_lit("empty", "");
   check_lit("get", "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
