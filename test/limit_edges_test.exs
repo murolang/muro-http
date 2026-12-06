@@ -10,13 +10,7 @@ defmodule MuroHttp.LimitEdgesTest do
     for name <- ~w(request.muro step.muro) do
       src = File.read!(Path.join("priv/muro/http", name))
 
-      stripped =
-        src
-        |> String.split("\n")
-        |> Enum.reject(&String.contains?(&1, ": evidence"))
-        |> Enum.join("\n")
-
-      File.write!(Path.join(dir, name), stripped)
+      File.write!(Path.join(dir, name), strip_evidence(src, name))
     end
 
     File.write!(Path.join(dir, "limits.muro"), """
@@ -91,6 +85,41 @@ defmodule MuroHttp.LimitEdgesTest do
     def edge-step-431 : evidence {step0 readSt factBytes limHdr431 maxBig (toU64 0) (toU64 0) ≡ owe (toU64 431) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
     """
   end
+
+  # A top-level declaration is a line at column 0 plus the indented or
+  # blank lines after it. An evidence declaration is dropped whole, even
+  # when its statement or proof spans several lines, and the word
+  # evidence must not survive in any code line.
+  defp strip_evidence(src, name) do
+    kept =
+      src
+      |> String.split("\n")
+      |> Enum.chunk_while(
+        [],
+        fn line, acc ->
+          if acc != [] and line != "" and not String.match?(line, ~r/^\s/) do
+            {:cont, Enum.reverse(acc), [line]}
+          else
+            {:cont, [line | acc]}
+          end
+        end,
+        fn
+          [] -> {:cont, []}
+          acc -> {:cont, Enum.reverse(acc), []}
+        end
+      )
+      |> Enum.reject(fn block ->
+        flat = Enum.map_join(block, " ", &(&1 |> code() |> String.trim()))
+        String.match?(flat, ~r/^def\s+\S+\s*:\s*evidence\b/)
+      end)
+      |> List.flatten()
+
+    left = Enum.filter(kept, &String.match?(code(&1), ~r/\bevidence\b/))
+    assert left == [], "evidence survives in #{name}: #{inspect(Enum.take(left, 3))}"
+    Enum.join(kept, "\n")
+  end
+
+  defp code(line), do: line |> String.split("--", parts: 2) |> hd()
 
   defp muro_bytes(bin) do
     inner =

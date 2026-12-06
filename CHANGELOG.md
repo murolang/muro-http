@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.2.1 - 2026-12-06
+
+- The header block limit and the buffered body limit are `headerLimit`
+  and `bodyLimit` in `priv/muro/http/limits.muro`. Both default to
+  16384. A host that wants other values replaces that file before
+  check and emit. `gt16384` stays the body predicate: true when the
+  length is past `bodyLimit`. A header block past `headerLimit` is
+  still malformed, and the 431, 414, 400, 501 split is the same scan
+  of the first `headerLimit` bytes. A body of `bodyLimit` bytes stays
+  buffered. One byte past it is streamed, and the host still answers
+  413. Exactly at either limit is legal.
+
 - The JSON handler serializes each response with one capacity check,
   digit-pair integers, and a per-string escape flag recorded when the
   dataset is loaded. The JSON text is not cached. A product that does
@@ -281,6 +293,9 @@
   handshake). Emitted to `MuroHttp.WsUtf8`, `MuroHttp.WsFrame`, and
   `MuroHttp.WsUpgrade`, with generated ExUnit suites and
   `test/ws_book_test.exs`. See [docs/websocket.md](docs/websocket.md).
+
+## 0.2.0 — 2026-12-03
+
 - The HTTP/2 concurrent stream limit is configurable and defaults to
   100 (it was a fixed 32). `--h2-max-streams N` and
   `MURO_HTTP_H2_MAX_STREAMS` take 1 through 256, and
@@ -300,20 +315,6 @@
   refused values. `c/test_h2_tls.py` runs the default (101 streams, the
   101st refused), `--h2-max-streams` 1, 4, 32, and 256,
   `MURO_HTTP_H2_MAX_STREAMS`, and the bad flag and environment values.
-
-## 0.2.1 - 2026-12-06
-
-- The header block limit and the buffered body limit are `headerLimit`
-  and `bodyLimit` in `priv/muro/http/limits.muro`. Both default to
-  16384. A host that wants other values replaces that file before
-  check and emit. `gt16384` stays the body predicate: true when the
-  length is past `bodyLimit`. A header block past `headerLimit` is
-  still malformed, and the 431, 414, 400, 501 split is the same scan
-  of the first `headerLimit` bytes. A body of `bodyLimit` bytes stays
-  buffered. One byte past it is streamed, and the host still answers
-  413. Exactly at either limit is legal.
-
-## 0.2.0 — 2026-12-03
 
 - Release `0.2.0`. The library version is `0.2.0`.
 
