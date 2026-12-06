@@ -816,19 +816,21 @@ int host_poll_watch(HostPoll *p, int fd, int read, int write) {
 int host_poll_arm(HostPoll *p, unsigned ms) {
   if (!p) return -1;
   if (ms == 0) {
-    if (p->timer_on && hold_trace_on())
+    if (p->timer_on && hold_trace_on()) {
       fprintf(stderr, "hold-trace %llu poll-arm disarm was_at=%llu\n",
               (unsigned long long)host_poll_now_ms(), (unsigned long long)p->timer_at);
-    fflush(stderr);
+      fflush(stderr);
+    }
     p->timer_on = 0;
     return 0;
   }
   p->timer_on = 1;
   p->timer_at = host_poll_now_ms() + (uint64_t)ms;
-  if (hold_trace_on())
+  if (hold_trace_on()) {
     fprintf(stderr, "hold-trace %llu poll-arm ms=%u timer_at=%llu\n",
             (unsigned long long)host_poll_now_ms(), ms, (unsigned long long)p->timer_at);
     fflush(stderr);
+  }
   return 0;
 }
 
