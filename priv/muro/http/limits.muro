@@ -1,0 +1,13 @@
+-- Header block limit and buffered body limit.
+-- A host replaces this file before check and emit.
+-- The default of each is 16384. The two limits are independent.
+-- A header block of headerLimit bytes is still legal.
+-- A declared body of bodyLimit bytes stays buffered.
+-- One byte past either limit is the same refusal as before:
+-- the header block is malformed, and the body is streamed.
+
+def headerLimit : run internal U64 :=
+  toU64 16384
+
+def bodyLimit : run internal U64 :=
+  toU64 16384

@@ -18,11 +18,12 @@
 -- The scan is app-agnostic. It does not name a route. Method, target,
 -- path, query, version, header values, and the body are views.
 -- HTTP/1.1 needs one Host header. A second Host is malformed on any
--- version. HTTP/1.0 may omit Host. A body declared longer than 16384
--- is not buffered here: the host streams it. Chunked bodies are a
+-- version. HTTP/1.0 may omit Host. A body declared longer than
+-- bodyLimit is not buffered here: the host streams it. Chunked bodies are a
 -- separate scan. Transfer-Encoding together with Content-Length is
 -- malformed.
 import "std:bool.muro"
+import "limits.muro"
 
 data Status : Type where
   status-ok : Status
@@ -82,10 +83,19 @@ def u64lt : run Π (x : U64) → Π (y : U64) → Bool :=
       | wtrue => true
       | wfalse => false
 
--- True when n > 16384. A header block of 16384 is still legal.
--- A declared body longer than this is streamed, not rejected.
+-- True when n is past bodyLimit. A declared body of bodyLimit bytes
+-- stays buffered. The header block uses headerLimit, not this predicate.
+-- The name stays, because hosts already call it for the body.
 def gt16384 : run Π (n : U64) → Bool :=
-  λ (n : U64) → u64lt (toU64 16384) n
+  λ (n : U64) → u64lt bodyLimit n
+
+def body-limit-at : evidence {gt16384 bodyLimit ≡ false : Bool} := refl
+
+def body-limit-past : evidence {gt16384 (addi bodyLimit (toU64 1)) ≡ true : Bool} := refl
+
+def header-limit-at : evidence {u64lt headerLimit headerLimit ≡ false : Bool} := refl
+
+def header-limit-past : evidence {u64lt headerLimit (addi headerLimit (toU64 1)) ≡ true : Bool} := refl
 
 -- floor((2^64-1)/10). A larger accumulator cannot take another digit.
 def clLim : run U64 :=
@@ -438,7 +448,7 @@ def noBit : run Π (f : U64) → Π (bit : U64) → U64 :=
 -- 2^32 is not a Content-Length. A well-formed length is below it.
 -- The test is the value, not one bit: 2^33 is above the bound too.
 -- Overflow during the digit fold returns this same sentinel.
--- A declared body longer than 16384, and still below the bound, is
+-- A declared body longer than bodyLimit, and still below the bound, is
 -- streamed by the host when the length is within --max-body.
 -- Above that max the host answers 413 and does not read the body.
 -- A closed word, so the C emit is a literal and not a Nat walk.
@@ -1578,8 +1588,8 @@ def expectCode : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) → expectCodeSt (scan s)
 
 -- A body the header scan will not buffer. Headers must be finished,
--- Content-Length must be past 16384, and those bytes must not all be
--- here yet. 16384 itself stays on the buffered path.
+-- Content-Length must be past bodyLimit, and those bytes must not all be
+-- here yet. bodyLimit itself stays on the buffered path.
 def streamLenSt : run Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
   λ (+ st : HSt) → λ (+ s : Slice) →
     and (headersDone s) (and (bodyShortSt st s) (gt16384 (contentLengthSt st)))
@@ -2059,7 +2069,7 @@ def chunkStatusAt : run Π (+ hend : U64) → Π (+ s : Slice) → Status :=
                 (match (u64eq ph (toU64 8)) motive (λ _ → Status)
                   | true => status-ok
                   | false =>
-                      (match (u64lt (toU64 16384) (tailLenAt hend s)) motive (λ _ → Status)
+                      (match (u64lt bodyLimit (tailLenAt hend s)) motive (λ _ → Status)
                         | true => status-ok
                         | false => status-need-more)))
 
@@ -2293,7 +2303,7 @@ def statusOfAt : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) 
       | false =>
           (match (headersDoneAt hend s) motive (λ _ → Status)
             | true =>
-                (match (gt16384 (headerEndAt hend s)) motive (λ _ → Status)
+                (match (u64lt headerLimit (headerEndAt hend s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false =>
                       (match (lineOk s) motive (λ _ → Status)
@@ -2318,7 +2328,7 @@ def statusOfAt : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) 
                               | false => status-malformed)
                         | false => status-malformed))
             | false =>
-                (match (gt16384 (sliceLen s)) motive (λ _ → Status)
+                (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false => status-need-more))
 
@@ -2411,7 +2421,7 @@ def chunkScan : run Π (+ s : Slice) → Ck :=
       (bodyTail s)
 
 -- One scan. Bad framing is malformed. A finished body is ok. A tail
--- already longer than 16384 is ok so the host can stream it. Anything
+-- already longer than bodyLimit is ok so the host can stream it. Anything
 -- shorter, including a header block with no chunk bytes yet, waits.
 def chunkStatus : run Π (+ s : Slice) → Status :=
   λ (+ s : Slice) →
@@ -2423,7 +2433,7 @@ def chunkStatus : run Π (+ s : Slice) → Status :=
                 (match (u64eq ph (toU64 8)) motive (λ _ → Status)
                   | true => status-ok
                   | false =>
-                      (match (u64lt (toU64 16384) (tailLen s)) motive (λ _ → Status)
+                      (match (u64lt bodyLimit (tailLen s)) motive (λ _ → Status)
                         | true => status-ok
                         | false => status-need-more)))
 
@@ -2438,7 +2448,7 @@ def statusOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Status :=
       | false =>
           (match (headersDone s) motive (λ _ → Status)
             | true =>
-                (match (gt16384 (headerEnd s)) motive (λ _ → Status)
+                (match (u64lt headerLimit (headerEnd s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false =>
                       (match (lineOk s) motive (λ _ → Status)
@@ -2463,7 +2473,7 @@ def statusOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Status :=
                               | false => status-malformed)
                         | false => status-malformed))
             | false =>
-                (match (gt16384 (sliceLen s)) motive (λ _ → Status)
+                (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false => status-need-more))
 
@@ -2513,7 +2523,7 @@ def streamTakeSt : run Π (+ st : HSt) → Π (+ s : Slice) → U64 :=
                       (match (or (u64eq ph (toU64 8)) (u64eq ph (toU64 9))) motive (λ _ → U64)
                         | true => toU64 0
                         | false =>
-                            (match (u64lt (toU64 16384) (tailLen s)) motive (λ _ → U64)
+                            (match (u64lt bodyLimit (tailLen s)) motive (λ _ → U64)
                               | true => toU64 1
                               | false => toU64 0)))
             | false => toU64 0)
