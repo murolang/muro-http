@@ -591,45 +591,68 @@ def main():
     def delay_then_upgrade():
         # A held /delay response is not a quiet HTTP boundary, so a
         # pipelined or mid-hold upgrade waits until the hold is released.
-        delay = b"GET /delay/200 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        # 400ms gives the mid-hold probe margin under load. The probe
+        # window is 250ms from the request start, well before the hold
+        # ends. finish() rejects a 200 that arrives before 300ms.
+        delay = b"GET /delay/400 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         up = upgrade_req("/ws")
+        probe_s = 0.25
+        early_s = 0.30
 
-        def no_upgrade_yet(sock):
-            # Bound the wait with select and the client clock.
-            # sock.settimeout plus recv can block until the held 200
-            # arrives if the timeout is rounded up, and that would
-            # treat a timely write as bytes while the hold is pending.
-            deadline = time.monotonic() + 0.08
+        def no_upgrade_yet(sock, started):
+            # The mid-hold case calls this 50ms after the /delay request.
+            # A short recv or select timeout can overshoot on some
+            # platforms and meet the delayed 200 at the hold deadline,
+            # which is not an early write. Bound the wait from started.
+            # Bytes at or after early_s are leftover for finish(), which
+            # still checks the status and that the 200 is not early.
+            deadline = started + probe_s
+            leftover = b""
             prev = sock.gettimeout()
+            now = time.monotonic()
+            if now >= deadline:
+                print(
+                    "delay-then-upgrade: quiet window already elapsed at %.3fs"
+                    % (now - started)
+                )
+                return leftover
             try:
                 while True:
                     remain = deadline - time.monotonic()
                     if remain <= 0:
-                        return
-                    ready, _, _ = select.select([sock], [], [], remain)
+                        return leftover
+                    try:
+                        ready, _, _ = select.select([sock], [], [], remain)
+                    except InterruptedError:
+                        continue
                     if not ready:
-                        return
+                        continue
                     sock.settimeout(0)
                     try:
                         chunk = sock.recv(64)
-                    except (socket.timeout, BlockingIOError):
+                    except (socket.timeout, BlockingIOError, InterruptedError):
                         continue
+                    dt = time.monotonic() - started
+                    if chunk and dt >= early_s:
+                        leftover = chunk
+                        return leftover
                     if chunk and (b"101" in chunk or b"Switching" in chunk):
-                        raise Fail("upgrade before delay released %r" % chunk[:80])
+                        raise Fail("upgrade before delay released at %.3fs %r" % (dt, chunk[:80]))
                     if chunk:
-                        raise Fail("bytes while hold pending %r" % chunk[:80])
-                    return
+                        raise Fail("bytes while hold pending at %.3fs %r" % (dt, chunk[:80]))
+                    # Peer closed with no bytes; finish() will report it.
+                    return leftover
             finally:
                 sock.settimeout(3 if prev is None else prev)
 
-        def finish(sock, srv, t0):
+        def finish(sock, srv, t0, leftover=b""):
             try:
-                sock.settimeout(1.5)
-                status, _hdrs, body, rest = read_http(sock)
+                sock.settimeout(2.0)
+                status, _hdrs, body, rest = read_http(sock, leftover)
                 dt = time.monotonic() - t0
-                if status != 200 or body != b"200":
+                if status != 200 or body != b"400":
                     raise Fail("delay %s %r after %.3fs" % (status, body, dt))
-                if dt < 0.15:
+                if dt < early_s:
                     raise Fail("delay arrived too soon %.3fs" % dt)
                 status, hdrs, _body, rest = read_http(sock, rest)
                 if status != 101 or hdrs.get(b"sec-websocket-accept", b"").decode() != RFC_ACCEPT:
@@ -649,8 +672,8 @@ def main():
         sock = connect(srv.port)
         t0 = time.monotonic()
         sock.sendall(delay + up)
-        no_upgrade_yet(sock)
-        finish(sock, srv, t0)
+        leftover = no_upgrade_yet(sock, t0)
+        finish(sock, srv, t0, leftover)
 
         srv = Srv(json_bin, ["--dataset", dataset])
         sock = connect(srv.port)
@@ -658,8 +681,8 @@ def main():
         sock.sendall(delay)
         time.sleep(0.05)
         sock.sendall(up)
-        no_upgrade_yet(sock)
-        finish(sock, srv, t0)
+        leftover = no_upgrade_yet(sock, t0)
+        finish(sock, srv, t0, leftover)
 
     def idle_preopen():
         srv = Srv(json_bin, ["--dataset", dataset, "--idle-ms", "200"])
