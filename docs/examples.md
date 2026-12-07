@@ -559,7 +559,9 @@ is a miss. That is up to three `fstatat` calls; a sibling is skipped
 when the request did not accept that encoding. On Linux, when the
 directory watch is armed and the identity and each present sibling
 are regular files with one link and are not symlinks, the server
-trusts the watch and skips those calls. A symlink, a link count
+trusts the watch and skips those calls. The inotify fd is drained
+when the worker poll reports it readable, and also when an event
+batch is full, before sockets in that batch are served. A symlink, a link count
 above 1, a watch that could not be armed, and an inotify overflow
 still use `fstatat`. Overflow drops every entry, and the next store
 decides coverage again. A second hard link created after the entry

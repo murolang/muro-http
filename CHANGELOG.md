@@ -10,7 +10,10 @@
   A hit is up to three `fstatat` calls; a sibling is skipped when the
   request did not accept that encoding. When the directory watch
   covers the entry (regular files, one link, not symlinks) the
-  server trusts the watch and skips those calls. A symlink, a link
+  server trusts the watch and skips those calls. The inotify fd is
+  drained when the worker poll reports it readable, and when an
+  event batch is full, before sockets in that batch are served.
+  A symlink, a link
   count above 1, and an entry whose watch could not be armed still
   use `fstatat` on every lookup. When no inotify fd can be opened,
   each worker revalidates an entry at most once per second. An inotify queue overflow
