@@ -388,14 +388,15 @@ static void test_streams_cap(int max) {
 
 static int memo_status = 200;
 static const char *memo_body = "hello\n";
+static const char *memo_headers = "content-type: text/plain\r\n";
 
 /* Answers with the request path as the body, or memo_body when the
    path is "/". */
 static int memo_handle(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   (void)user;
   resp->status = memo_status;
-  resp->headers = "content-type: text/plain\r\n";
-  resp->headers_len = strlen(resp->headers);
+  resp->headers = memo_headers;
+  resp->headers_len = strlen(memo_headers);
   if (req->path.n == 1) {
     resp->body = (const uint8_t *)memo_body;
     resp->body_len = strlen(memo_body);
@@ -555,7 +556,8 @@ static void test_response_memo(void) {
   uint8_t first[256];
   size_t first_n;
   char d0[30], d1[30];
-  static const uint8_t len8[] = {0x0f, 0x0d, 0x01, '8'};
+  /* Incremental indexing of static name 28 (content-length), value "8". */
+  static const uint8_t len8[] = {0x5c, 0x01, '8'};
   HostH2 *c = memo_conn();
   CHECK(c != NULL, "alloc");
   if (!c) return;
@@ -734,8 +736,8 @@ static void test_encoder_table_size_update(void) {
   CHECK(h && hn == warm_n && memcmp(h, warm, hn) == 0, "unchanged settings rewrote the block");
 
   /* A lower cap: one size update, then the same field octets (256
-     still holds the date and content-type entries). The memo must
-     not send the warmed block as-is. */
+     still holds date, content-type, and content-length). The memo
+     must not send the warmed block as-is. */
   CHECK(send_table_size(c, 256) == 0, "settings 256");
   CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after lower");
   h = resp_block(p, n, 7, &hn);
@@ -940,6 +942,104 @@ static int t_find(const TFld *f, int nf, const char *name, const char *value) {
   for (k = 0; k < nf; k++)
     if (strcmp(f[k].n, name) == 0 && (!value || strcmp(f[k].v, value) == 0)) return 1;
   return 0;
+}
+
+/* Two responses with the repeated static fields. An independent
+   decoder (this file's RFC 7541 table, not the encoder) must recover
+   the same fields from both blocks. The second block indexes the
+   repeated values, and leaves set-cookie and authorization literal. */
+static void test_response_index_roundtrip(void) {
+  static const char *extra =
+      "content-type: text/css\r\n"
+      "content-encoding: br\r\n"
+      "vary: accept-encoding\r\n"
+      "cache-control: public\r\n"
+      "etag: \"abc\"\r\n"
+      "last-modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n"
+      "server: muro\r\n"
+      "accept-ranges: bytes\r\n"
+      "x-content-type-options: nosniff\r\n"
+      "set-cookie: a=b\r\n"
+      "authorization: secret\r\n";
+  static const char *names[] = {
+      ":status", "content-type", "content-encoding", "vary", "cache-control", "etag",
+      "last-modified", "server", "accept-ranges", "x-content-type-options", "set-cookie",
+      "authorization", "content-length", "date"};
+  static const char *vals[] = {
+      "200", "text/css", "br", "accept-encoding", "public", "\"abc\"",
+      "Mon, 01 Jan 2024 00:00:00 GMT", "muro", "bytes", "nosniff", "a=b", "secret", "6", NULL};
+  const uint8_t *p, *h1, *h2;
+  size_t n, n1 = 0, n2 = 0;
+  TDec td;
+  TFld f1[16], f2[16];
+  int nf1 = 0, nf2 = 0, i;
+  const char *saved = memo_headers;
+  HostH2 *c;
+  memo_headers = extra;
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) {
+    memo_headers = saved;
+    return;
+  }
+  t_init(&td);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "first");
+  h1 = resp_block(p, n, 1, &n1);
+  CHECK(h1 && t_decode(&td, h1, n1, f1, 16, &nf1) == 0, "first decode");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "second");
+  h2 = resp_block(p, n, 3, &n2);
+  CHECK(h2 && t_decode(&td, h2, n2, f2, 16, &nf2) == 0, "second decode");
+  CHECK(nf1 == 14 && nf2 == 14, "field counts %d %d", nf1, nf2);
+  for (i = 0; i < 14; i++) {
+    CHECK(t_find(f1, nf1, names[i], vals[i]) && t_find(f2, nf2, names[i], vals[i]),
+          "field %s", names[i]);
+  }
+  CHECK(h2 && n2 < n1, "second block is not smaller (%zu vs %zu)", n2, n1);
+  CHECK(h2 && !contains(h2, n2, "text/css") && !contains(h2, n2, "nosniff") &&
+            !contains(h2, n2, "accept-encoding") && contains(h2, n2, "a=b") &&
+            contains(h2, n2, "secret"),
+        "second block indexing");
+  host_h2_free(c);
+  memo_headers = saved;
+}
+
+/* A new field in the middle of a block shifts indexes the decoder
+   has already applied. Later fields must name the entries from
+   before that insert. */
+static void test_index_shift(void) {
+  const char *saved = memo_headers;
+  const uint8_t *p, *h;
+  size_t n, hn = 0;
+  TDec td;
+  TFld f[16];
+  int nf = 0, nlen = 0, i;
+  HostH2 *c;
+  memo_headers = "content-type: text/plain\r\n";
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) {
+    memo_headers = saved;
+    return;
+  }
+  t_init(&td);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm");
+  h = resp_block(p, n, 1, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "warm decode");
+  memo_headers = "content-type: text/plain\r\netag: \"abc\"\r\n";
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "shifted");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "shifted decode");
+  for (i = 0; i < nf; i++)
+    if (strcmp(f[i].n, "content-length") == 0) nlen++;
+  CHECK(nlen == 1 && t_find(f, nf, "content-length", "6") && t_find(f, nf, "etag", "\"abc\"") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "date", NULL),
+        "shifted fields len=%d nf=%d", nlen, nf);
+  host_h2_free(c);
+  memo_headers = saved;
 }
 
 /* Decodes every HEADERS block in p, in the order written, on td.
@@ -1831,6 +1931,8 @@ int main(void) {
   test_response_memo();
   test_response_memo_table_size();
   test_encoder_table_size_update();
+  test_response_index_roundtrip();
+  test_index_shift();
   test_header_order();
   test_header_order_size_update();
   test_header_order_reset();

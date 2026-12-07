@@ -845,14 +845,16 @@ static uint64_t enc_find(const H2Dyn *d, const uint8_t *n, size_t nl, const uint
    dynamic-table insert waits until h2sem_blockEnd accepts the block,
    so a rejected block does not move the encoder table. */
 static int enc_field(HostH2 *c, uint8_t *dst, size_t cap, size_t *u, const uint8_t *n, size_t nl,
-                     const uint8_t *v, size_t vl, int add) {
+                     const uint8_t *v, size_t vl, int add, int shift) {
   muro__slice ns = S(n, nl);
   muro__slice vs = S(v, vl);
   uint64_t full = hpack_staticFull(ns, vs);
   uint64_t dyn, name_ix;
   if (full) return enc_rep(dst, cap, u, 0, full);
+  /* Inserts earlier in this block are not in the table yet. The
+     decoder has already applied them, so a real index moves up. */
   dyn = enc_find(&c->enc, n, nl, v, vl);
-  if (dyn) return enc_rep(dst, cap, u, 0, dyn);
+  if (dyn) return enc_rep(dst, cap, u, 0, dyn + (uint64_t)shift);
   name_ix = hpack_staticNameIx(ns);
   if (add) {
     if (enc_rep(dst, cap, u, 1, name_ix) < 0) return -1;
@@ -893,6 +895,16 @@ static int name_is(const uint8_t *n, size_t nl, const char *s) {
     if (c != (uint8_t)s[i]) return 0;
   }
   return 1;
+}
+
+/* Repeated response fields go into the dynamic table. Anything else,
+   including set-cookie, cookie, and authorization, stays a literal
+   without indexing. The table cap and size updates still evict. */
+static int index_response_name(const uint8_t *n, size_t nl) {
+  return name_is(n, nl, "content-type") || name_is(n, nl, "content-encoding") ||
+         name_is(n, nl, "vary") || name_is(n, nl, "cache-control") || name_is(n, nl, "etag") ||
+         name_is(n, nl, "last-modified") || name_is(n, nl, "server") ||
+         name_is(n, nl, "accept-ranges") || name_is(n, nl, "x-content-type-options");
 }
 
 static int skip_extra(const uint8_t *n, size_t nl) {
@@ -1445,6 +1457,22 @@ static const uint8_t *out_name(const struct H2OutField *f) {
   return f->np ? f->np : f->name;
 }
 
+/* Index of a value this block will insert before field upto.
+   62 is the newest. 0 if it is not among those inserts. The real
+   table does not contain them yet. */
+static int pending_ix(const struct H2OutField *fs, const int *will, int upto, const uint8_t *n,
+                      size_t nl, const uint8_t *v, size_t vl) {
+  int i, after = 0;
+  for (i = upto - 1; i >= 0; i--) {
+    if (!will[i]) continue;
+    if (fs[i].nl == nl && fs[i].vl == vl && memcmp(out_name(&fs[i]), n, nl) == 0 &&
+        memcmp(fs[i].vp, v, vl) == 0)
+      return 62 + after;
+    after++;
+  }
+  return 0;
+}
+
 /* The response block is a function of the status, the content-length
    text, the date, the handler's header lines, and the encoder table.
    A response with the same inputs on the same table reuses the
@@ -1553,7 +1581,7 @@ static int encode_response(HostH2 *c, H2Stream *s) {
             fs[nf].nl = nl;
             fs[nf].vp = (const uint8_t *)extra + vs;
             fs[nf].vl = ve - vs;
-            fs[nf].add = name_is(fs[nf].name, nl, "content-type");
+            fs[nf].add = index_response_name(fs[nf].name, nl);
             nf++;
           }
         }
@@ -1566,7 +1594,7 @@ static int encode_response(HostH2 *c, H2Stream *s) {
       fs[nf].nl = 14;
       fs[nf].vp = (const uint8_t *)len_txt;
       fs[nf].vl = (size_t)len_n;
-      fs[nf].add = 0;
+      fs[nf].add = 1;
       nf++;
     }
     if (nf < 48) {
@@ -1594,14 +1622,26 @@ static int encode_response(HostH2 *c, H2Stream *s) {
       else prefix = fu;
     }
     if (!failed) {
+      int shift = 0;
       for (k = 0; k < nf; k++) {
-        int er = enc_field(c, final, sizeof final, &fu, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl,
-                           fs[k].add);
+        int er;
+        int pix = pending_ix(fs, insert, k, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl);
+        if (pix) {
+          if (enc_rep(final, sizeof final, &fu, 0, (uint64_t)pix) < 0) {
+            failed = 1;
+            break;
+          }
+          insert[k] = 0;
+          continue;
+        }
+        er = enc_field(c, final, sizeof final, &fu, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl,
+                       fs[k].add, shift);
         if (er < 0) {
           failed = 1;
           break;
         }
         insert[k] = er == 1;
+        if (er == 1) shift++;
       }
     }
     if (!failed) rs_store(c, status, send_len ? len_txt : "", date, extra, extra_len, final + prefix,
@@ -1612,7 +1652,7 @@ static int encode_response(HostH2 *c, H2Stream *s) {
     nf = 0;
     if (enc_write_updates(c, final, sizeof final, &fu) < 0 ||
         enc_field(c, final, sizeof final, &fu, (const uint8_t *)":status", 7, (const uint8_t *)"500", 3,
-                  0) < 0) {
+                  0, 0) < 0) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
     }
