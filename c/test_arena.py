@@ -32,9 +32,17 @@ class Fail(Exception):
     pass
 
 
+class Skip(Exception):
+    pass
+
+
 def check(name, fn):
     try:
         fn()
+    except Skip as e:
+        results.append((name, "skip"))
+        print("SKIP %s: %s" % (name, e))
+        return
     except Exception as e:
         results.append((name, False))
         print("FAIL %s: %s: %s" % (name, type(e).__name__, e))
@@ -625,22 +633,19 @@ def main():
         def pid1():
             unshare = shutil.which("unshare")
             if unshare is None:
-                print("skip pid 1: unshare is not installed")
-                return None
+                raise Skip("unshare is not installed")
             if not sys.platform.startswith("linux"):
-                print("skip pid 1: PID namespaces need Linux")
-                return None
+                raise Skip("PID namespaces need Linux")
             probe = subprocess.run(
-                [unshare, "--user", "--pid", "--fork", "--mount-proc", "true"],
+                [unshare, "--user", "--pid", "--fork", "true"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             if probe.returncode != 0:
-                print("skip pid 1: unshare --user --pid --fork --mount-proc failed: %s"
-                      % probe.stderr.decode("utf-8", "replace").strip()[:200])
-                return None
+                raise Skip("unshare --user --pid --fork failed: %s"
+                           % probe.stderr.decode("utf-8", "replace").strip()[:200])
             ports4 = [free_port() for _ in range(4)]
             args = [
-                unshare, "--user", "--pid", "--fork", "--mount-proc",
+                unshare, "--user", "--pid", "--fork",
                 os.path.abspath(binary), "--bind", HOST, "--workers", "1",
                 "--drain-ms", "200", "--cert", cert, "--key", key,
                 "--dataset", dataset_path, "--static-dir", static_dir,
@@ -648,7 +653,7 @@ def main():
                 "--port-h2c", str(ports4[2]), "--port-h2", str(ports4[3]),
             ]
             proc = subprocess.Popen(
-                args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=clean_env(), start_new_session=True,
             )
             sup = None
@@ -682,6 +687,35 @@ def main():
                 listeners = child_pids(sup)
                 if len(listeners) < 4:
                     raise Fail("%d listener groups, want 4" % len(listeners))
+                # Listener processes exist before they bind. Wait for one
+                # "listening <addr> <port>" line per port, as Srv does.
+                deadline = time.time() + 8
+                want = {str(p) for p in ports4}
+                seen = set()
+                pending = b""
+                out_fd = proc.stdout.fileno()
+                out_flags = fcntl_nonblock(out_fd)
+                while time.time() < deadline and not want <= seen:
+                    if proc.poll() is not None:
+                        raise Fail("arena exited %s as PID 1 before listening" % proc.returncode)
+                    ready, _, _ = select.select([out_fd], [], [], 0.2)
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(out_fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        break
+                    pending += chunk
+                    while b"\n" in pending:
+                        line, pending = pending.split(b"\n", 1)
+                        text = line.decode("ascii", "replace").strip()
+                        if text.startswith("listening "):
+                            seen.add(text.split()[-1])
+                fcntl_restore(out_fd, out_flags)
+                if not want <= seen:
+                    raise Fail("listening on %s, want %s" % (sorted(seen), sorted(want)))
                 status, hdrs, body = socket_req(
                     ports4[0], "GET", "/baseline11?a=1&b=2")
                 if status != 200 or body.strip() != b"3":
@@ -708,14 +742,22 @@ def main():
                     except ProcessLookupError:
                         pass
                     proc.wait(timeout=5)
+                proc.stdout.close()
                 proc.stderr.close()
 
         check("pid 1", pid1)
     finally:
         shutil.rmtree(parent, ignore_errors=True)
 
-    failed = [name for name, ok in results if not ok]
-    print("%d passed, %d failed" % (len(results) - len(failed), len(failed)))
+    failed = [name for name, ok in results if ok is False]
+    skipped = [name for name, ok in results if ok == "skip"]
+    passed = len(results) - len(failed) - len(skipped)
+    print("%d passed, %d failed, %d skipped" % (passed, len(failed), len(skipped)))
+    # CI sets ARENA_REQUIRE_PID1=1 so the PID 1 regression test cannot
+    # silently stop running: a skip then fails the run.
+    if skipped and os.environ.get("ARENA_REQUIRE_PID1") == "1":
+        print("FAIL required checks skipped: %s (ARENA_REQUIRE_PID1=1)" % ", ".join(skipped))
+        return 1
     return 1 if failed else 0
 
 
