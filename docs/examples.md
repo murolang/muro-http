@@ -551,10 +551,21 @@ the range is ignored and the whole original is sent.
 A file and its `.br` and `.gz` siblings are cached in the worker
 when each of them is at most 1 MiB and the process total stays
 within 32 MiB. A hit points the response pull at those bytes, so
-the request does not open, stat, or read the file. Every lookup
-`fstat`s the path, following the same in-tree symlinks the server
-would open, and drops the entry when device, inode, mtime, or size
-differs, so a symlink retarget or a hard-link replace is a miss. That is up to three `fstatat` calls; a sibling is skipped when the request did not accept that encoding.
+the request does not open or read the file. A lookup revalidates the
+resolved identity (device, inode, mtime, size), following the same
+in-tree symlinks the server would open, and drops the entry when
+that identity differs, so a symlink retarget or a hard-link replace
+is a miss. That is up to three `fstatat` calls; a sibling is skipped
+when the request did not accept that encoding. On Linux, when the
+directory watch is armed and the identity and each present sibling
+are regular files with one link and are not symlinks, the server
+trusts the watch and skips those calls. A symlink, a link count
+above 1, a watch that could not be armed, and an inotify overflow
+still use `fstatat`. Overflow drops every entry, and the next store
+decides coverage again. A second hard link created after the entry
+was stored is outside that decision. When the process cannot open
+an inotify fd, each worker revalidates an entry at most once per
+second, so a replace is visible within that second.
 Linux also watches each directory on the request path and drops an
 entry when the file, a sibling, or the directory itself changes,
 including a sibling that appears. When the kernel drops a watch
@@ -567,7 +578,9 @@ live responses still hold the budget, is not cached. That request
 opens the file and streams it with `pread`. `pull_end` releases
 the cache entry or closes the fd, including when the client goes
 away mid-body. Replacing or deleting a file is visible on the next
-request, including on a keep-alive connection. Replacing a
+request, including on a keep-alive connection, when a directory
+watch covers it or when every lookup revalidates. Without a watch,
+it is visible within one second. Replacing a
 directory (`mv sub sub.old; mv sub.new sub`) is visible the same
 way. A `pread` that
 returns no bytes while some of the announced length is still

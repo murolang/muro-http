@@ -223,12 +223,17 @@ static void stat_from_blob(struct stat *st, const StaticBlob *b) {
 #endif
 }
 
+/* Drain the watch, then trust a covered entry. The read of the
+   inotify fd still happens on this call. When no watch can be
+   opened, revalidate each entry at most once per second. */
 static void cache_touch(void) {
-  if (cache) {
-    static_cache_poll(cache);
-    return;
+  if (!cache) {
+    if (static_cache_open(&cache, dirfd_root, (size_t)1 << 20, (size_t)32 << 20) < 0) cache = NULL;
   }
-  if (static_cache_open(&cache, dirfd_root, (size_t)1 << 20, (size_t)32 << 20) < 0) cache = NULL;
+  if (!cache) return;
+  static_cache_poll(cache);
+  if (static_cache_inotify_fd(cache) >= 0) static_cache_set_trust_watch(cache, 1);
+  else static_cache_set_revalidate_ms(cache, 1000);
 }
 
 static int hdr_add(size_t *n, const char *s) {
