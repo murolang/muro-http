@@ -313,6 +313,16 @@ static int tls_attach(MuroHttpConfig *cfg, SSL_CTX_alpn_select_cb_func alpn) {
      5-octet header read and a body read per record. tls_pending
      reports what stays buffered. */
   SSL_CTX_set_read_ahead(ctx, 1);
+  /* TLS 1.3: AES-128-GCM first. AES-256-GCM and ChaCha20 stay
+     available. Server preference is already set above. TLS 1.2
+     keeps the OpenSSL default cipher list. */
+  if (SSL_CTX_set_ciphersuites(
+          ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256") !=
+      1) {
+    log_ssl("ciphersuites", NULL);
+    SSL_CTX_free(ctx);
+    return -1;
+  }
   if (SSL_CTX_use_certificate_chain_file(ctx, cfg->tls_cert) != 1) {
     log_ssl("cannot load certificate", cfg->tls_cert);
     SSL_CTX_free(ctx);

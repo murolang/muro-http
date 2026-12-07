@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- TLS 1.3 prefers `TLS_AES_128_GCM_SHA256`, then
+  `TLS_AES_256_GCM_SHA384`, then `TLS_CHACHA20_POLY1305_SHA256`.
+  The server suite order is used. TLS 1.2 keeps the OpenSSL default
+  cipher list.
+
 - Static files keep a process-local cache of each file up to 1 MiB
   and of its `.br` and `.gz` siblings, bounded to 32 MiB in that
   process. A hit serves the cached bytes and does not open the file.
