@@ -621,6 +621,96 @@ def main():
                 raise
 
         check("default workers", workers_default)
+
+        def pid1():
+            unshare = shutil.which("unshare")
+            if unshare is None:
+                print("skip pid 1: unshare is not installed")
+                return None
+            if not sys.platform.startswith("linux"):
+                print("skip pid 1: PID namespaces need Linux")
+                return None
+            probe = subprocess.run(
+                [unshare, "--user", "--pid", "--fork", "--mount-proc", "true"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            if probe.returncode != 0:
+                print("skip pid 1: unshare --user --pid --fork --mount-proc failed: %s"
+                      % probe.stderr.decode("utf-8", "replace").strip()[:200])
+                return None
+            ports4 = [free_port() for _ in range(4)]
+            args = [
+                unshare, "--user", "--pid", "--fork", "--mount-proc",
+                os.path.abspath(binary), "--bind", HOST, "--workers", "1",
+                "--drain-ms", "200", "--cert", cert, "--key", key,
+                "--dataset", dataset_path, "--static-dir", static_dir,
+                "--port-h1", str(ports4[0]), "--port-tls", str(ports4[1]),
+                "--port-h2c", str(ports4[2]), "--port-h2", str(ports4[3]),
+            ]
+            proc = subprocess.Popen(
+                args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                env=clean_env(), start_new_session=True,
+            )
+            sup = None
+            try:
+                # The forked child of unshare is PID 1 of the new PID namespace.
+                deadline = time.time() + 8
+                while time.time() < deadline and sup is None:
+                    kids = child_pids(proc.pid)
+                    if kids:
+                        sup = kids[0]
+                    elif proc.poll() is not None:
+                        raise Fail("unshare exited %s" % proc.returncode)
+                    else:
+                        time.sleep(0.05)
+                if sup is None:
+                    raise Fail("no child of unshare")
+                nspid = ""
+                with open("/proc/%d/status" % sup) as f:
+                    for line in f:
+                        if line.startswith("NSpid:"):
+                            nspid = line.split()[-1]
+                if nspid != "1":
+                    raise Fail("arena NSpid %r, want 1" % nspid)
+                while time.time() < deadline:
+                    listeners = child_pids(sup)
+                    if len(listeners) >= 4:
+                        break
+                    if proc.poll() is not None:
+                        raise Fail("arena exited %s as PID 1" % proc.returncode)
+                    time.sleep(0.05)
+                listeners = child_pids(sup)
+                if len(listeners) < 4:
+                    raise Fail("%d listener groups, want 4" % len(listeners))
+                status, hdrs, body = socket_req(
+                    ports4[0], "GET", "/baseline11?a=1&b=2")
+                if status != 200 or body.strip() != b"3":
+                    raise Fail("baseline11 status %s body %r" % (status, body[:80]))
+                time.sleep(0.5)
+                if proc.poll() is not None:
+                    raise Fail("arena exited %s as PID 1 after answering" % proc.returncode)
+                if len(child_pids(sup)) < 4:
+                    raise Fail("listener groups gone while the supervisor lived")
+                os.kill(sup, signal.SIGTERM)
+                try:
+                    rc = proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    raise Fail("still running 8 s after SIGTERM")
+                if rc != 0:
+                    raise Fail("SIGTERM exit %s" % rc)
+                left = child_pids(sup) if os.path.exists("/proc/%d" % sup) else []
+                if left:
+                    raise Fail("listeners left after shutdown: %s" % left)
+            finally:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=5)
+                proc.stderr.close()
+
+        check("pid 1", pid1)
     finally:
         shutil.rmtree(parent, ignore_errors=True)
 
