@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `c/muro-arena` stays up when it is PID 1 of a container. Each
+  listener group recorded its parent's death with
+  `prctl(PR_SET_PDEATHSIG, SIGTERM)` and then exited when
+  `getppid() == 1`. With the arena binary as the container's
+  entrypoint, the supervisor is PID 1, so every listener exited at
+  once and the container stopped with status 1 and no output. The
+  supervisor now saves its own PID before it forks, and a listener
+  exits only when `getppid()` differs from that saved PID.
+
 - Static files keep a process-local cache of each file up to 1 MiB
   and of its `.br` and `.gz` siblings, bounded to 32 MiB in that
   process. A hit serves the cached bytes and does not open the file.
