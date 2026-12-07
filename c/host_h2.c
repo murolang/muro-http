@@ -177,9 +177,17 @@ struct HostH2 {
   uint16_t ix[H2_IX];
   int ix_dead;
   uint8_t *inb;
-  size_t in_len, in_cap;
+  /* in_off is the first byte not yet parsed. in_len is the end.
+     The live span is inb[in_off, in_len). A frame consume advances
+     in_off. The dead prefix is slid only when an append would pass
+     the allocation. */
+  size_t in_off, in_len, in_cap;
   uint8_t *outb;
-  size_t out_len, out_cap;
+  /* out_off is the first byte not yet written. out_len is the end.
+     The live span is outb[out_off, out_len). A consume advances
+     out_off and does not slide the tail. The next batch is produced
+     only after this one has been written. */
+  size_t out_off, out_len, out_cap;
   size_t skip;
   /* Decoded strings of the block being decoded. */
   uint8_t *scr;
@@ -483,7 +491,10 @@ static void stream_drop(H2Stream *s) {
   free(s);
 }
 
+static void out_compact(HostH2 *c);
+
 static int out_add(HostH2 *c, const void *p, size_t n) {
+  if (c->out_off && c->out_cap >= c->out_len && n > c->out_cap - c->out_len) out_compact(c);
   return grow(&c->outb, &c->out_len, &c->out_cap, p, n);
 }
 
@@ -1667,12 +1678,27 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
   return 0;
 }
 
-/* Room for n more output bytes. out_len stays put, so the caller can
-   fill the tail itself. */
+static size_t out_live(const HostH2 *c) { return c->out_len - c->out_off; }
+
+/* Slide the live tail to the start when an append would pass the
+   allocation. A flush does not call this: it advances out_off. */
+static void out_compact(HostH2 *c) {
+  size_t live;
+  if (!c->out_off) return;
+  live = c->out_len - c->out_off;
+  if (live) memmove(c->outb, c->outb + c->out_off, live);
+  c->out_len = live;
+  c->out_off = 0;
+}
+
+/* Room for n more output bytes. A dead prefix is compacted first when
+   the physical tail has no room. out_len then stays put, so the
+   caller can fill the tail itself. */
 static int out_reserve(HostH2 *c, size_t n) {
   size_t fake;
   size_t cap;
   uint8_t *b;
+  if (c->out_off && (n > (size_t)-1 - c->out_len || c->out_cap < c->out_len + n)) out_compact(c);
   if (n > (size_t)-1 - c->out_len) return -1;
   if (c->out_cap >= c->out_len + n) return 0;
   fake = c->out_len;
@@ -1728,8 +1754,8 @@ static int send_pull(HostH2 *c, H2Stream *s) {
   }
   if (s->pull_known && s->pull_left == 0) return end_pull_frame(c, s);
   room = h2sem_sendable(c->send_conn, s->send_win, c->peer_max_frame);
-  if (room == 0 || c->out_len + 9 >= H2_OUT_PAUSE) return 0;
-  space = H2_OUT_PAUSE - c->out_len - 9;
+  if (room == 0 || out_live(c) + 9 >= H2_OUT_PAUSE) return 0;
+  space = H2_OUT_PAUSE - out_live(c) - 9;
   if (room > space) room = space;
   if (s->pull_known && s->pull_left < room) room = s->pull_left;
   if (room > (uint64_t)INT_MAX) room = (uint64_t)INT_MAX;
@@ -1889,11 +1915,14 @@ static void release_done(HostH2 *c) {
   }
 }
 
-/* One frame per used stream per pass, in slot order. */
+/* One frame per used stream per pass, in slot order. A dead prefix
+   means a flush has not finished this buffer. Body frames wait so
+   the allocation does not grow by one record per partial write. */
 static void pump(HostH2 *c) {
   int guard = 0;
   int progress = 1;
-  while (progress && !c->goaway && c->out_len < H2_OUT_PAUSE && guard++ < 100000) {
+  if (c->out_off) return;
+  while (progress && !c->goaway && out_live(c) < H2_OUT_PAUSE && guard++ < 100000) {
     int w;
     int stop = 0;
     progress = 0;
@@ -1902,7 +1931,7 @@ static void pump(HostH2 *c) {
       while (m) {
         int i = w * 64 + __builtin_ctzll(m);
         m &= m - 1;
-        if (c->out_len >= H2_OUT_PAUSE || c->goaway) {
+        if (out_live(c) >= H2_OUT_PAUSE || c->goaway) {
           stop = 1;
           break;
         }
@@ -2280,28 +2309,51 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
   return 0;
 }
 
+static size_t in_have(const HostH2 *c) { return c->in_len - c->in_off; }
+
+static const uint8_t *in_at(const HostH2 *c) { return c->inb + c->in_off; }
+
+static void in_compact(HostH2 *c) {
+  size_t have;
+  if (!c->in_off) return;
+  have = c->in_len - c->in_off;
+  if (have && c->inb) memmove(c->inb, c->inb + c->in_off, have);
+  c->in_len = have;
+  c->in_off = 0;
+}
+
 static void consume_in(HostH2 *c, size_t n) {
-  if (n > c->in_len) n = c->in_len;
-  memmove(c->inb, c->inb + n, c->in_len - n);
-  c->in_len -= n;
+  size_t have = in_have(c);
+  if (n > have) n = have;
+  c->in_off += n;
+  if (c->in_off == c->in_len) {
+    c->in_off = 0;
+    c->in_len = 0;
+  }
 }
 
 static int process_in(HostH2 *c) {
   int guard = 0;
-  while (!c->goaway && c->out_len < H2_OUT_PAUSE && guard++ < 100000) {
+  while (!c->goaway && out_live(c) < H2_OUT_PAUSE && guard++ < 100000) {
     h2_Preface pre;
     h2_Verdict v;
     h2_Class cls;
     uint64_t len, ty, flags, sid;
+    size_t have;
+    const uint8_t *at;
     if (c->skip) {
-      size_t n = c->skip < c->in_len ? c->skip : c->in_len;
+      size_t n;
+      have = in_have(c);
+      n = c->skip < have ? c->skip : have;
       consume_in(c, n);
       c->skip -= n;
-      if (c->skip || !c->in_len) return 0;
+      if (c->skip || !in_have(c)) return 0;
       continue;
     }
+    have = in_have(c);
+    at = in_at(c);
     if (!c->preface_ok) {
-      pre = h2_checkPreface(S(c->inb, c->in_len));
+      pre = h2_checkPreface(S(at, have));
       if (pre == h2_muro__tag_Preface_prefacePartial) return 0;
       if (pre == h2_muro__tag_Preface_prefaceBad) {
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
@@ -2315,19 +2367,19 @@ static int process_in(HostH2 *c) {
       }
       continue;
     }
-    if (c->in_len < 9) return 0;
-    v = h2_checkFrame(S(c->inb, c->in_len), c->our_max_frame, h2_muro__tag_Role_roleServer, c->expect);
+    if (have < 9) return 0;
+    v = h2_checkFrame(S(at, have), c->our_max_frame, h2_muro__tag_Role_roleServer, c->expect);
     cls = h2_classOf(v);
     if (cls == h2_muro__tag_Class_clsMore) return 0;
-    len = h2_hdrLen(S(c->inb, c->in_len));
-    ty = h2_hdrType(S(c->inb, c->in_len));
-    flags = h2_hdrFlags(S(c->inb, c->in_len));
-    sid = h2_hdrSid(S(c->inb, c->in_len));
+    len = h2_hdrLen(S(at, have));
+    ty = h2_hdrType(S(at, have));
+    flags = h2_hdrFlags(S(at, have));
+    sid = h2_hdrSid(S(at, have));
     if (len > (uint64_t)SIZE_MAX - 9) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_frameSizzeError);
       return -1;
     }
-    if (c->in_len < 9 + (size_t)len) {
+    if (have < 9 + (size_t)len) {
       if (cls == h2_muro__tag_Class_clsConn) {
         goaway(c, (uint64_t)h2_codeOf(v));
         return -1;
@@ -2346,13 +2398,13 @@ static int process_in(HostH2 *c) {
         }
         if (s) stream_rst(c, s, (uint64_t)h2_codeOf(v));
         else if (sid) emit_rst(c, sid, (uint64_t)h2_codeOf(v));
-        c->skip = (9 + (size_t)len) - c->in_len;
-        consume_in(c, c->in_len);
+        c->skip = (9 + (size_t)len) - have;
+        consume_in(c, have);
         return 0;
       }
       return 0;
     }
-    if (handle_frame(c, c->inb, len, ty, flags, sid, cls, h2_codeOf(v)) < 0) return -1;
+    if (handle_frame(c, at, len, ty, flags, sid, cls, h2_codeOf(v)) < 0) return -1;
     if (!c->goaway)
       c->expect = h2_nextExpect(ty, flags, sid, c->expect);
     consume_in(c, 9 + (size_t)len);
@@ -2441,11 +2493,12 @@ void host_h2_free(HostH2 *c) {
 int host_h2_input(HostH2 *c, const uint8_t *p, size_t n) {
   if (!c) return -1;
   if (c->goaway) return -1;
+  if (n && c->in_off && c->in_cap >= c->in_len && n > c->in_cap - c->in_len) in_compact(c);
   if (n && grow(&c->inb, &c->in_len, &c->in_cap, p, n) < 0) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return -1;
   }
-  if (c->in_len > H2_IN_MAX) {
+  if (in_have(c) > H2_IN_MAX) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
     return -1;
   }
@@ -2462,25 +2515,35 @@ void host_h2_idle(HostH2 *c) {
 }
 
 const uint8_t *host_h2_pending(const HostH2 *c, size_t *n) {
-  if (!c || !c->out_len) {
+  size_t live;
+  if (!c) {
     if (n) *n = 0;
     return NULL;
   }
-  if (n) *n = c->out_len;
-  return c->outb;
+  live = c->out_len - c->out_off;
+  if (!live) {
+    if (n) *n = 0;
+    return NULL;
+  }
+  if (n) *n = live;
+  return c->outb + c->out_off;
 }
 
 void host_h2_consume(HostH2 *c, size_t n) {
+  size_t live;
   if (!c) return;
-  if (n > c->out_len) n = c->out_len;
-  memmove(c->outb, c->outb + n, c->out_len - n);
-  c->out_len -= n;
+  live = c->out_len - c->out_off;
+  if (n > live) n = live;
+  c->out_off += n;
+  if (c->out_off != c->out_len) return;
+  c->out_off = 0;
+  c->out_len = 0;
   if (!c->goaway) (void)drive(c);
 }
 
 int host_h2_want_read(const HostH2 *c) {
   if (!c || c->goaway) return 0;
-  if (c->out_len >= H2_OUT_PAUSE) return 0;
+  if (out_live(c) >= H2_OUT_PAUSE) return 0;
   return 1;
 }
 
