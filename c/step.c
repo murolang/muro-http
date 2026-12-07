@@ -43,8 +43,10 @@ enum {
   /* close_conn, phase closed, or -1. Later facts must not run. */
   PEND_SHUT = 3,
   PUMP_FUSE = 100000,
-  /* Same cap as gt16384 in the request book. which 6 is 414.
-     which 7 is 431. which 2 is 501. which 0 is 400. */
+  /* Header block cap of this handwritten reference step. It is fixed
+     at 16384 unless c/step.c is edited, and it is independent of
+     headerLimit and bodyLimit in priv/muro/http/limits.muro. which 6
+     is 414. which 7 is 431. which 2 is 501. which 0 is 400. */
   HDR_CAP = 16384
 };
 

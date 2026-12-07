@@ -38,7 +38,11 @@
   still malformed, and the 431, 414, 400, 501 split is the same scan
   of the first `headerLimit` bytes. A body of `bodyLimit` bytes stays
   buffered. One byte past it is streamed, and the host still answers
-  413. Exactly at either limit is legal.
+  413. Exactly at either limit is legal. The stock evidence
+  (`stream-take-edge` and `stream-end-edge` in `request.muro`, and
+  the `capHdr` fixtures in `step.muro`) names 16384, so a host with
+  non-default limits has to strip or rewrite that evidence before
+  `muro.check`, the way `test/limit_edges_test.exs` does.
 
 - The JSON handler serializes each response with one capacity check,
   digit-pair integers, and a per-string escape flag recorded when the
@@ -247,7 +251,7 @@
   on the request line are 400. A percent-encoded octet in the target
   stays, including `%C0%AF`.
   `OPTIONS *` stays accepted (RFC 9112 section 3.2.4). A request line
-  with no LF in the first 16384 bytes is 414 when that window contains
+  with no LF in the first `headerLimit` bytes is 414 when that window contains
   a SP, 501 when every byte is `tchar`, and 400 otherwise (RFC 9112
   section 3, RFC 9110 section 9.1). 414 stays reserved for the
   request-target. `capCode` in `priv/muro/http/step.muro` walks that

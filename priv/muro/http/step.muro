@@ -1,11 +1,13 @@
 -- Write slice of one HTTP/1.1 connection.
 --
--- c/step.c is still the step the production host calls. This book
+-- The default production step is c/step_book.c over the generated
+-- slice of this book. c/step.c is the handwritten reference step,
+-- linked only by the -ref servers and the -ref tests. This book
 -- decides one read, the protocol write, the handler write, and the
 -- idle tick. It does not call the kernel or the clock. It does not
 -- render bytes. The handler, the admit wall, and host_copy_response
 -- stay in C. c/step_book.c owns the buffers and calls this step.
--- It is not linked into the production host. `--backend c` emits
+-- `--backend c` emits
 -- c/generated/step_slice.c with c_prefix http_step_.
 -- c/test_step_slice feeds the same fact and the same buffer to
 -- http_step_stepFact and to muro_http_step, and compares that host

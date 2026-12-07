@@ -5,6 +5,10 @@
 -- A declared body of bodyLimit bytes stays buffered.
 -- One byte past either limit is the same refusal as before:
 -- the header block is malformed, and the body is streamed.
+-- The stock evidence (stream-take-edge and stream-end-edge in
+-- request.muro, and the capHdr fixtures in step.muro) names 16384,
+-- so a host with non-default limits has to strip or rewrite that
+-- evidence before muro.check, the way test/limit_edges_test.exs does.
 
 def headerLimit : run internal U64 :=
   toU64 16384
