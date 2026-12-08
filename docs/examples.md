@@ -560,10 +560,18 @@ when the request did not accept that encoding. On Linux, when the
 directory watch is armed and the identity and each present sibling
 are regular files with one link and are not symlinks, the server
 trusts the watch and skips those calls until one second has passed
-since the last check. That interval is the worst-case staleness on
-every filesystem, including one that never delivers an inotify
-event. An interval of 0 trusts the watch until it is drained and
-does not apply this bound. The inotify fd is drained
+since the last check. At the end of that interval the entry is
+checked again by comparing the device, inode, mtime (to the
+nanosecond the filesystem keeps) and size of the file and of each
+encoding in use. A change that alters one of those fields, such as
+a replace made through a filesystem that sends no inotify event, is
+served fresh within one second. A rewrite that keeps all four
+fields is not caught by the interval: the same size with an mtime
+set back to its old value, or a rewrite inside one mtime tick on a
+filesystem with coarse timestamps. A local watched file still
+drops from the cache on its inotify event. An interval of 0 trusts
+the watch until it is drained and does not check on a timer. The
+inotify fd is drained
 when the worker poll reports it readable, and also when an event
 batch is full, before sockets in that batch are served. A symlink, a link count
 above 1, a watch that could not be armed, and an inotify overflow
@@ -586,7 +594,9 @@ the cache entry or closes the fd, including when the client goes
 away mid-body. Replacing or deleting a file is visible on the next
 request, including on a keep-alive connection, when a directory
 watch reports the change. A covered entry whose watch does not
-report the change is visible within one second. Where there is no
+report the change is visible within one second, as long as the
+replace changes the device, inode, mtime or size (a rewrite that
+keeps all four is not detected by the timer). Where there is no
 watch (no inotify), every request checks the file. Replacing a
 directory (`mv sub sub.old; mv sub.new sub`) is visible the same
 way. A `pread` that

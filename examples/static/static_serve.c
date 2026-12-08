@@ -232,7 +232,8 @@ static void cache_watch_cb(void *user) {
    serve does not call epoll and does not read the fd. The first arm
    drains events already queued, then find may trust a covered entry.
    Trust still restats at most once per second, so a change the watch
-   does not report is visible within that second. If the poll cannot
+   does not report is seen within that second when the file's device,
+   inode, mtime or size changes. If the poll cannot
    watch the fd, every request still drains it and find revalidates.
    If no inotify fd exists, every lookup revalidates. A replace that lands while one connection is being
    read is applied on the next return to the poll, before later

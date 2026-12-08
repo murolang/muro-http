@@ -13,8 +13,10 @@
    static_cache_set_revalidate_ms says the check is due again.
    Interval 0, the default, skips the check for as long as the watch
    fd stays open. A positive interval revalidates a trusted entry at
-   most once per interval, which bounds staleness when the filesystem
-   delivers no inotify event. Trust off, no inotify fd, a symlink,
+   most once per interval. That check compares device, inode, mtime
+   and size, so a change to one of them is seen within the interval
+   even when the filesystem delivers no inotify event. A rewrite that
+   keeps all four is not caught by it. Trust off, no inotify fd, a symlink,
    and a link count above 1 still revalidate on every lookup.
    Overflow drops every entry, so the next store decides coverage
    again. When no inotify fd can be opened, every lookup stats,
@@ -69,8 +71,8 @@ int static_cache_inotify_fd(const StaticCache *c);
 void static_cache_set_trust_watch(StaticCache *c, int on);
 
 /* When ms is positive, find stats an entry at most once per ms.
-   A covered entry with trust on uses that as the staleness bound
-   while the watch fd is open. 0, the default, skips that stat and
+   A covered entry with trust on is re-checked on that timer while
+   the watch fd is open (device, inode, mtime and size only). 0, the default, skips that stat and
    trusts the watch alone. When this cache has no inotify fd, every
    lookup stats, whatever ms is. */
 void static_cache_set_revalidate_ms(StaticCache *c, int ms);
