@@ -1143,6 +1143,135 @@ static void test_date_roll_memo(void) {
   host_h2_free(c);
 }
 
+/* SETTINGS_HEADER_TABLE_SIZE 0, and a drop to 64 then a raise to
+   4096, both evict. The next blocks must decode as the new table,
+   including the block after the size update has been sent. */
+static void test_table_size_memo_decodes(void) {
+  static const uint8_t zero[] = {0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
+  uint8_t b[64];
+  const uint8_t *p, *h;
+  size_t n, hn = 0, len;
+  TDec td;
+  TFld f[16];
+  int nf = 0;
+  HostH2 *c;
+  memo_status = 200;
+  memo_body = "hello\n";
+  memo_headers = "content-type: text/plain\r\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store");
+  host_h2_consume(c, n);
+  len = put_frame(b, sizeof b, 4, 0, 0, zero, sizeof zero);
+  CHECK(host_h2_input(c, b, len) == 0, "settings 0");
+  t_init(&td);
+  t_setting(&td, 0);
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after empty");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6"),
+        "empty table decode");
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after the update was sent");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "date", NULL),
+        "second block after the table was emptied");
+  host_h2_free(c);
+
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm again");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store again");
+  CHECK(send_table_size(c, 64) == 0, "settings 64");
+  CHECK(send_table_size(c, 4096) == 0, "settings 4096");
+  t_init(&td);
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after lower-then-raise");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6"),
+        "lower-then-raise decode");
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after the size updates");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(h && (h[0] & 0xe0) != 0x20 && t_decode(&td, h, hn, f, 16, &nf) == 0 &&
+            t_find(f, nf, ":status", "200") && t_find(f, nf, "content-type", "text/plain"),
+        "block after the size updates");
+  host_h2_free(c);
+}
+
+/* A planted Huffman literal cannot be rewritten when the date is
+   inserted. That failure drops every memo. The next blocks are
+   encoded again and decode; the planted octets are not sent. */
+static void test_huffman_memo_dropped(void) {
+  static const uint8_t poison[] = {0x00, 0x81, 0x1f, 0x81, 0x1f, 0xbe};
+  const char *mark = "\x81\x1f\x81\x1f";
+  const uint8_t *p, *h;
+  size_t n, hn = 0;
+  char d0[30], d1[30];
+  TDec td;
+  TFld f[16];
+  int nf = 0;
+  HostH2 *c;
+  memo_headers = "content-type: text/plain\r\n";
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  t_init(&td);
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm 200");
+  h = resp_block(p, n, 1, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "warm 200 decode");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store 200");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "store 200 decode");
+  memo_status = 404;
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store 404");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "404"),
+        "store 404 decode");
+  CHECK(host_h2_test_replace_rs(c, 404, "6", memo_headers, strlen(memo_headers), poison,
+                                sizeof poison) == 0,
+        "plant Huffman memo");
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  memo_status = 200;
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "date insert");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "date", d1),
+        "date insert decode");
+  host_date_fill(d0);
+  CHECK(memcmp(d0, d1, 29) == 0, "date rolled again");
+  memo_status = 404;
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 9, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after drop");
+  h = resp_block(p, n, 9, &hn);
+  CHECK(host_h2_test_rs_hits() == 0, "Huffman memo was reused (%u)", host_h2_test_rs_hits());
+  CHECK(h && !contains(h, hn, mark), "planted Huffman bytes were sent");
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "404") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6") &&
+            t_find(f, nf, "date", d1),
+        "dropped memo re-encoded");
+  memo_status = 200;
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 11, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "sibling after drop");
+  h = resp_block(p, n, 11, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "date", d1),
+        "sibling after a Huffman drop");
+  host_h2_free(c);
+  memo_status = 200;
+  memo_body = "hello\n";
+  memo_headers = "content-type: text/plain\r\n";
+}
+
 /* Decodes every HEADERS block in p, in the order written, on td.
    Returns how many decoded to a 200 text/plain response with a date.
    *bad is the first failure code, 0 if none, and *order the stream ids
@@ -2036,6 +2165,8 @@ int main(void) {
   test_index_shift();
   test_encoder_evict_under_cap();
   test_date_roll_memo();
+  test_table_size_memo_decodes();
+  test_huffman_memo_dropped();
   test_header_order();
   test_header_order_size_update();
   test_header_order_reset();

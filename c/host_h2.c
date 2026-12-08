@@ -1568,6 +1568,10 @@ static int read_prefix_int(const uint8_t *b, size_t n, size_t *i, int bits, uint
   return -1;
 }
 
+/* The high bit of a string's first octet is the Huffman flag
+   (RFC 7541 §5.2), not an integer continuation. A Huffman literal is
+   not rewritten. The caller drops the memo instead of parsing the
+   coded bytes as header fields. */
 static int copy_hpack_str(const uint8_t *b, size_t n, size_t *i, uint8_t *out, size_t cap, size_t *o) {
   size_t start = *i;
   uint64_t len;
@@ -1657,7 +1661,30 @@ static void rs_invalidate(HostH2 *c) {
   c->date_gen = 0;
 }
 
-/* 0: every stored block now matches enc.gen. -1: left the memos unusable. */
+#ifdef MURO_H2_TEST_HOOKS
+int host_h2_test_replace_rs(HostH2 *c, int status, const char *len, const char *extra,
+                            size_t extra_len, const uint8_t *blk, size_t n) {
+  int i;
+  if (!c || !len || (n && !blk)) return -1;
+  if (!extra) extra_len = 0;
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    H2Rs *s = &c->rs[i];
+    if (!s->ok || s->status != status || strcmp(s->len, len) != 0 || s->extra_len != extra_len)
+      continue;
+    if (extra_len && memcmp(s->extra, extra, extra_len) != 0) continue;
+    s->ok = 0;
+    s->blk_len = 0;
+    if (n && grow(&s->blk, &s->blk_len, &s->blk_cap, blk, n) < 0) return -1;
+    s->ok = 1;
+    return 0;
+  }
+  return -1;
+}
+#endif
+
+/* 0: every stored block now matches enc.gen. -1: one block could not
+   be rewritten (a Huffman string, an insert, or a size update). Every
+   memo is dropped. None of the rewritten bytes are sent. */
 static int patch_memos(HostH2 *c) {
   int i;
   for (i = 0; i < H2_RS_SLOTS; i++) {
@@ -1665,10 +1692,15 @@ static int patch_memos(HostH2 *c) {
     uint8_t tmp[512];
     size_t n = 0;
     if (!s->ok) continue;
-    if (s->blk_len > sizeof tmp || bump_dyn_indexes(s->blk, s->blk_len, tmp, sizeof tmp, &n) < 0)
+    if (s->blk_len > sizeof tmp || bump_dyn_indexes(s->blk, s->blk_len, tmp, sizeof tmp, &n) < 0) {
+      rs_invalidate(c);
       return -1;
+    }
     s->blk_len = 0;
-    if (grow(&s->blk, &s->blk_len, &s->blk_cap, tmp, n) < 0) return -1;
+    if (grow(&s->blk, &s->blk_len, &s->blk_cap, tmp, n) < 0) {
+      rs_invalidate(c);
+      return -1;
+    }
   }
   for (i = 0; i < H2_RS_SLOTS; i++)
     if (c->rs[i].ok) c->rs[i].gen = c->enc.gen;
