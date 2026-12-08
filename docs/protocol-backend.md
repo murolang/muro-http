@@ -314,8 +314,9 @@ Image phases are a different numbering:
 
 Book phase 0 is reading. Book phase 1 owes a protocol span and
 closes when that span finishes: 400, 413, 414, 417, 431, and 501.
-A request line with no LF in the first 16384 bytes is 414. A header
-block past 16384 whose request line fit is 431. Book phase 3 owes
+A request line with no LF in the first `headerLimit` bytes (16384 by
+default, set in `priv/muro/http/limits.muro`) is 414. A header
+block past `headerLimit` whose request line fit is 431. Book phase 3 owes
 the handler span for a finished request the policy accepts. `keep` 0
 returns to book phase 4 (idle) when that span finishes, and bytes
 past the request are classified in that same step. A leftover that
@@ -354,7 +355,7 @@ tick. `NOW` during a write parks that same span again.
 While a read is still open, 413, 417, and 501 are `status_now`.
 Once classify has finished they are an owed span, including an
 unknown transfer coding (501). A streamed body (Content-Length past
-16384, not yet in the buffer) whose length is within max is the
+`bodyLimit`, 16384 by default, not yet in the buffer) whose length is within max is the
 handler reply at the request keep while the peer is still open
 (`stream-open`). The adapter sets `hclose` when that body stays
 open and the response pull does not own it, so the wire says

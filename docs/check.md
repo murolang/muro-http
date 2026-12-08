@@ -99,15 +99,15 @@ is not
 in that target. It reads a trace on stdin. It is not a pass/fail
 driver.
 
-`c/test_transport` (in `make c-check`, no OpenSSL) runs the host against a mock transport whose reads wait for a writable socket and whose writes wait for a readable one: a streamed body past 16384 bytes (Content-Length and chunked), twelve streamed bodies at once so the body wait nests past eight, and a response write that must resume on input without spinning.
+`c/test_transport` (in `make c-check`, no OpenSSL) runs the host against a mock transport whose reads wait for a writable socket and whose writes wait for a readable one: a streamed body past the default `bodyLimit` of 16384 bytes (Content-Length and chunked), twelve streamed bodies at once so the body wait nests past eight, and a response write that must resume on input without spinning.
 
 `make c-tls-check` builds `c/muro-hello-tls` and
 `c/muro-hello-ref-tls` (OpenSSL) and runs `c/test_tls.py` against
 each with a throwaway P-256 certificate from the `openssl` CLI. It
 checks startup refusals (missing or mismatched certificate and key,
 a plain binary given the TLS flags), HTTPS GET, POST with
-Content-Length and chunked bodies (including streamed bodies past
-16384 bytes), keep-alive reuse, pipelining, decrypted bytes left in
+Content-Length and chunked bodies (including streamed bodies past the default `bodyLimit`
+of 16384 bytes), keep-alive reuse, pipelining, decrypted bytes left in
 the transport under `MURO_TEST_IN_CAP=256`, ALPN `http/1.1` from
 Python, `openssl s_client`, and `curl --http1.1`, an `h2` selection
 when the client offers `h2`, TLS 1.2 and 1.3 accepted and 1.1 refused,

@@ -33,6 +33,45 @@
   and handler live in `static_serve.c` and are used by `c/muro-static`
   and `c/muro-arena`.
 
+## 0.2.1 - 2026-12-06
+
+- Pin muro `0.26.11` (`{:muro, "~> 0.26.11"}` in `mix.exs`,
+  `muro: "0.26.11"` in `muro.exs`; `mix.lock` names Hex `0.26.11`)
+  and regenerate every book. The header stamp is 0.26.11.
+
+- The header block limit and the buffered body limit are `headerLimit`
+  and `bodyLimit` in `priv/muro/http/limits.muro`. Both default to
+  16384. A host that wants other values replaces that file before
+  check and emit. `gt16384` stays the body predicate: true when the
+  length is past `bodyLimit`. A header block past `headerLimit` is
+  still malformed, and the 431, 414, 400, 501 split is the same scan
+  of the first `headerLimit` bytes. A body of `bodyLimit` bytes stays
+  buffered. A declared body one byte past `bodyLimit` is streamed by
+  the host when that length is within `--max-body`. Above
+  `--max-body` (8 MiB by default) the host answers 413 at the
+  headers and does not read the body, whatever `bodyLimit` is.
+  Exactly at either limit is legal. Stock evidence pins the default
+  thresholds when its expected result depends on `headerLimit` or
+  `bodyLimit` still being 16384. A host with other limits strips
+  every evidence declaration from `request.muro` and `step.muro`
+  before `muro.check`, the way `test/limit_edges_test.exs` does, and
+  then checks its own edges at the chosen limits. For reference, the
+  stock declarations that write the default thresholds as 16384,
+  16385, or a slice of 16385 bytes are, in `request.muro`,
+  `stream-take-hi`, `stream-end-hi`, `stream-take-edge`,
+  `stream-end-edge`, `stream-take-lf`, `framed-end-at-stream`,
+  `framed-end-hs-stream`, and the `streamOpen` and `streamByte`
+  fixtures with `frame-stream-stable`, `frame-stream-end`,
+  `frame-stream-byte-stable`, and `frame-stream-byte-end`; and in
+  `step.muro`, `streamBuf` with `stream-open`, `stream-413`,
+  `stream-peer-reply`, `stream-peer-done`, `cl-of-stream`,
+  `read-stream-stable`, `read-stream-end`, `status-he-stream`, and
+  `status-he-stream-at`, and `capLine`, `capHdr`, and `capHdrDone`
+  with `cap-line-501`, `cap-hdr-431`, `cap-line-short`,
+  `cap-line-done`, `cap-hdr-done`, `headers-end-431`,
+  `cap-hdr-done-431`, `read-cap-stable`, `read-cap-end`,
+  `read-cap-done-stable`, and `read-cap-done-end`.
+
 - The JSON handler serializes each response with one capacity check,
   digit-pair integers, and a per-string escape flag recorded when the
   dataset is loaded. The JSON text is not cached. A product that does
@@ -240,7 +279,7 @@
   on the request line are 400. A percent-encoded octet in the target
   stays, including `%C0%AF`.
   `OPTIONS *` stays accepted (RFC 9112 section 3.2.4). A request line
-  with no LF in the first 16384 bytes is 414 when that window contains
+  with no LF in the first `headerLimit` bytes is 414 when that window contains
   a SP, 501 when every byte is `tchar`, and 400 otherwise (RFC 9112
   section 3, RFC 9110 section 9.1). 414 stays reserved for the
   request-target. `capCode` in `priv/muro/http/step.muro` walks that
@@ -312,6 +351,9 @@
   handshake). Emitted to `MuroHttp.WsUtf8`, `MuroHttp.WsFrame`, and
   `MuroHttp.WsUpgrade`, with generated ExUnit suites and
   `test/ws_book_test.exs`. See [docs/websocket.md](docs/websocket.md).
+
+## 0.2.0 — 2026-12-03
+
 - The HTTP/2 concurrent stream limit is configurable and defaults to
   100 (it was a fixed 32). `--h2-max-streams N` and
   `MURO_HTTP_H2_MAX_STREAMS` take 1 through 256, and
@@ -331,8 +373,6 @@
   refused values. `c/test_h2_tls.py` runs the default (101 streams, the
   101st refused), `--h2-max-streams` 1, 4, 32, and 256,
   `MURO_HTTP_H2_MAX_STREAMS`, and the bad flag and environment values.
-
-## 0.2.0 — 2026-12-03
 
 - Release `0.2.0`. The library version is `0.2.0`.
 

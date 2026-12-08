@@ -7,10 +7,11 @@ the body, which is what the chunk, expect, and pipeline cases use.
 One worker, --wait epoll. No extra packages.
 
 Limits this server already has, and this file checks on the wire:
-  request line with a SP and no LF in the first 16384 bytes -> 414, close
+  request line with a SP and no LF in the first headerLimit bytes
+  (16384 by default)                            -> 414, close
   no SP in that window, and every byte a method token      -> 501, close
   no SP in that window, and a byte that is not a token      -> 400, close
-  any other header block past 16384                         -> 431, close
+  any other header block past headerLimit (16384 by default) -> 431, close
   Content-Length or chunk size past --max-body -> 413, close
   idle silence longer than --idle-ms    -> close, no status
 
@@ -29,7 +30,8 @@ import time
 
 HOST = "127.0.0.1"
 HELLO = b"hello\n"
-# Book cap. A request line with a SP and no LF in this many bytes is
+# Default book cap (headerLimit in priv/muro/http/limits.muro). A
+# request line with a SP and no LF in this many bytes is
 # 414. No SP and all tchar is 501. No SP and a non-tchar is 400.
 # A header block longer than this is 431.
 HDR_CAP = 16384

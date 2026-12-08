@@ -429,7 +429,8 @@ static uint8_t *make_body(unsigned seed) {
   return b;
 }
 
-/* One streamed body past 16384 bytes, Content-Length or chunked. */
+/* One streamed body past bodyLimit (16384 by default), Content-Length
+   or chunked. */
 static int streamed(int chunked) {
   int port;
   pid_t pid = spawn(MODE_READ, &port);
