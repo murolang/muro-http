@@ -338,8 +338,10 @@ static void note_write(const Server *sv, size_t n) {
 }
 
 /* MURO_TEST_IN_CAP lowers the receive buffer under the image's
-   16384-byte malformed scan. Absent, the cap is IN_CAP. A full
-   buffer the image did not consume still closes with no status. */
+   malformed scan of the first headerLimit bytes (16384 at the default
+   headerLimit in priv/muro/http/limits.muro). Absent, the cap is
+   IN_CAP. A full buffer the image did not consume still closes with no
+   status. */
 static size_t env_in_cap(void) {
   const char *e = getenv("MURO_TEST_IN_CAP");
   char *end = NULL;

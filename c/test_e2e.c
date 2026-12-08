@@ -80,6 +80,8 @@ static pid_t start_server(int idle_ms, int max_conn, int *port, const char *writ
   char maxc[32];
   char buf[128];
   size_t n = 0;
+  int child_gone;
+  int child_status = 0;
   int use_db = pass_db;
   const char *bind = srv_bind;
   const char *bind_env = srv_bind_env;
@@ -155,26 +157,71 @@ static pid_t start_server(int idle_ms, int max_conn, int *port, const char *writ
     _exit(127);
   }
   close(sp[1]);
-  while (n + 1 < sizeof buf) {
-    struct pollfd pfd;
-    ssize_t r;
-    pfd.fd = sp[0];
-    pfd.events = POLLIN;
-    if (poll(&pfd, 1, 3000) <= 0) break;
-    r = read(sp[0], buf + n, 1);
-    if (r <= 0) break;
-    if (buf[n] == '\n') {
-      buf[n] = 0;
-      n += 1;
-      break;
+  child_gone = 0;
+  {
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (n + 1 < sizeof buf) {
+      struct pollfd pfd;
+      struct timespec now;
+      ssize_t r;
+      int pr;
+      long long left;
+      pfd.fd = sp[0];
+      pfd.events = POLLIN;
+      /* The banner is one short flushed line. Opening a file database
+         can sit in the filesystem journal before that line is printed.
+         10s is the cap. The wait is sliced into 100ms polls. Each
+         slice, and the end of the wait, checks waitpid so a child
+         that exits is reported without sitting out the cap, including
+         one that exits after printing the banner. This harness passes
+         --port 0 and leaves workers at the default of 1, so the child
+         is the serve_one process. workers above 1 need a fixed port
+         and return before the banner. */
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      left = 10000 - ((long long)(now.tv_sec - t0.tv_sec) * 1000 +
+                      (now.tv_nsec - t0.tv_nsec) / 1000000);
+      if (left <= 0) break;
+      pr = poll(&pfd, 1, left < 100 ? (int)left : 100);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (pr > 0) {
+        r = read(sp[0], buf + n, 1);
+        if (r <= 0) break;
+        if (buf[n] == '\n') {
+          buf[n] = 0;
+          n += 1;
+          break;
+        }
+        n += (size_t)r;
+        continue;
+      }
+      {
+        pid_t got = waitpid(pid, &child_status, WNOHANG);
+        if (got == pid) {
+          child_gone = 1;
+          break;
+        }
+        if (got < 0) break;
+      }
     }
-    n += (size_t)r;
   }
   close(sp[0]);
   buf[n < sizeof buf ? n : sizeof buf - 1] = 0;
   *port = parse_port(buf, banner_host);
-  if (*port < 0) {
-    fprintf(stderr, "FAIL start: banner '%s'\n", buf);
+  if (!child_gone) {
+    pid_t got = waitpid(pid, &child_status, WNOHANG);
+    if (got == pid) child_gone = 1;
+  }
+  if (*port < 0 || child_gone) {
+    if (child_gone) {
+      fprintf(stderr, "FAIL start: server exited before serving, status %d, banner '%s'\n",
+              child_status, buf);
+    } else {
+      fprintf(stderr, "FAIL start: banner '%s'\n", buf);
+    }
     failures += 1;
     kill(pid, SIGKILL);
     waitpid(pid, NULL, 0);
@@ -194,7 +241,11 @@ static int stop_with(pid_t pid, int sig, const char *name) {
   int i;
   if (pid <= 0) return -1;
   kill(pid, sig);
-  for (i = 0; i < 50; i++) {
+  /* 2.5s (50 * 50ms) reported "did not stop" while the process was
+     still committing the database journal on the way out. 10s is the
+     cap. A process that has already exited is reaped on the next
+     wait, so a healthy stop does not sit here. */
+  for (i = 0; i < 200; i++) {
     pid_t got = waitpid(pid, &status, WNOHANG);
     if (got == pid) {
       if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
@@ -577,7 +628,8 @@ static void check_split_body(int port) {
 
 /* The image leaves a short body in the buffer (need-more) until
    Content-Length is met, and it calls a longer unfinished header
-   malformed at 16384. MURO_TEST_IN_CAP=512 fills the host buffer
+   malformed past headerLimit (16384 by default, set in
+   priv/muro/http/limits.muro). MURO_TEST_IN_CAP=512 fills the host buffer
    while the body is still short. The host closes. That close is not
    a status line. */
 static int send_buf(int fd, const char *p, size_t n) {
