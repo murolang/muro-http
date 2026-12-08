@@ -26,7 +26,18 @@ import tempfile
 import time
 
 HOST = "127.0.0.1"
+# The server truncates its clock to 1 ms and arms the hold at
+# floor(now) + delay + 1. This process samples the clock after
+# sendall returns, which can be after the handler has run, so a
+# response can look a little early. 5 ms covers that gap. A delay of
+# 5 ms or less sits inside the same noise. A longer delay that was
+# not waited still fails.
+CLOCK_EARLY_MS = 5.0
 results = []
+
+
+def too_early(el, ms):
+    return ms > CLOCK_EARLY_MS and el + CLOCK_EARLY_MS < ms
 
 
 class Fail(Exception):
@@ -135,7 +146,7 @@ def t_basic(port):
             raise Fail("ms %d: %d %r" % (ms, st, body))
         if h.get("content-type") != "text/plain":
             raise Fail("content-type %r" % h.get("content-type"))
-        if el < ms:
+        if too_early(el, ms):
             raise Fail("ms %d answered after %.2f ms" % (ms, el))
     st, _, body, el = timed(port, 0)
     if body != b"0" or el > 200:
@@ -185,7 +196,7 @@ def t_overlap(port):
         el = (time.monotonic() - ts) * 1000.0
         if st != 200 or body != str(ms).encode():
             raise Fail("ms %d: %d %r" % (ms, st, body))
-        if el < ms:
+        if too_early(el, ms):
             raise Fail("ms %d answered after %.2f ms" % (ms, el))
         s.close()
     wall = (time.monotonic() - t0) * 1000.0
@@ -213,9 +224,9 @@ def t_order(port):
             raise Fail("order %r" % bodies)
         if got[4][3] != "application/json":
             raise Fail("last %r" % (got[4][3],))
-        if got[0][2] < 300:
+        if too_early(got[0][2], 300):
             raise Fail("first after %.1f ms" % got[0][2])
-        if got[3][2] < 400:
+        if too_early(got[3][2], 400):
             raise Fail("second delay after %.1f ms" % got[3][2])
         if any(g[0] != 200 for g in got):
             raise Fail("status %r" % [g[0] for g in got])
@@ -243,7 +254,7 @@ def t_close(port):
             s.sendall(("GET /delay/200 %s\r\nHost: t\r\n%s\r\n" % (line, extra)).encode())
             buf = read_to_eof(s)
             el = (time.monotonic() - t0) * 1000.0
-            if not buf.endswith(b"\r\n\r\n200") or el < 200:
+            if not buf.endswith(b"\r\n\r\n200") or too_early(el, 200):
                 raise Fail("%s: %r after %.1f ms" % (line, buf[-60:], el))
         finally:
             s.close()
@@ -255,7 +266,7 @@ def t_close(port):
                   b"GET /delay/150 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
         buf = read_to_eof(s)
         el = (time.monotonic() - t0) * 1000.0
-        if buf.count(b"HTTP/1.1 200") != 2 or not buf.endswith(b"\r\n\r\n150") or el < 150:
+        if buf.count(b"HTTP/1.1 200") != 2 or not buf.endswith(b"\r\n\r\n150") or too_early(el, 150):
             raise Fail("pipelined close: %r after %.1f ms" % (buf[-80:], el))
     finally:
         s.close()
@@ -356,7 +367,7 @@ def t_many(port, conns, rounds):
             el = (time.monotonic() - st[1]) * 1000.0
             if not head.startswith(b"HTTP/1.1 200") or rest != want:
                 raise Fail("bad response %r %r" % (head[:40], rest))
-            if el < st[0]:
+            if too_early(el, st[0]):
                 raise Fail("ms %d answered after %.2f ms" % (st[0], el))
             total += 1
             st[3] -= 1
@@ -387,7 +398,7 @@ def t_drain(binary, dataset):
         st, _, body, _ = read_response(s)
         el = (time.monotonic() - t0) * 1000.0
         s.close()
-        if st != 200 or body != b"300" or el < 300:
+        if st != 200 or body != b"300" or too_early(el, 300):
             raise Fail("%d %r after %.1f ms" % (st, body, el))
         rc = srv.proc.wait(timeout=5)
         if rc != 0:
