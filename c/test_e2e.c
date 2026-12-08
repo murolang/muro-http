@@ -160,7 +160,11 @@ static pid_t start_server(int idle_ms, int max_conn, int *port, const char *writ
     ssize_t r;
     pfd.fd = sp[0];
     pfd.events = POLLIN;
-    if (poll(&pfd, 1, 3000) <= 0) break;
+    /* The listening line is printed after the database opens. A file
+       database can sit in the journal for more than 3s, so the wait
+       is 10s. poll returns as soon as a byte arrives. A server that
+       never listens still fails. */
+    if (poll(&pfd, 1, 10000) <= 0) break;
     r = read(sp[0], buf + n, 1);
     if (r <= 0) break;
     if (buf[n] == '\n') {
