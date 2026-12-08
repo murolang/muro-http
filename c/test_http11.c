@@ -1,6 +1,7 @@
 /* HTTP/1.1 completeness against c/muro-stream. Sockets, same shape as
    test_hello. Covers methods, Date, HEAD, chunked bodies, chunked and
-   close-delimited responses, bodies past 16384 bytes, 413, 100-continue,
+   close-delimited responses, bodies past bodyLimit (16384 by default),
+   413, 100-continue,
    and a SIGTERM drain with one request still in flight. */
 
 #include <arpa/inet.h>
@@ -1765,7 +1766,7 @@ static void check_cl_stops(int port, const char *name, const char *cl) {
 }
 
 /* max_body is 20000. The first chunk is 16385 bytes, so the tail is
-   past 16384 and the 200 starts. The next chunk size is past the max.
+   past bodyLimit (16384 by default) and the 200 starts. The next chunk size is past the max.
    The connection closes with no last-chunk and no 413. */
 static void check_late_chunk(void) {
   pid_t pid;
@@ -1821,7 +1822,8 @@ static void check_late_chunk(void) {
 
 /* 17000 tchar bytes then a request line is 501. 17000 non-token
    bytes is 400. A request-target of exactly 17000 bytes is 414.
-   No LF in the first 16384 bytes, so the cap split applies. */
+   No LF in the first headerLimit bytes (16384 by default), so the cap
+   split applies. */
 static void check_line_cap(int port) {
   const char *method_tail = " / HTTP/1.1\r\nHost: h\r\n\r\n";
   const char *target_tail = " HTTP/1.1\r\nHost: h\r\n\r\n";

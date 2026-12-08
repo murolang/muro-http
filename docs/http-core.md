@@ -24,13 +24,15 @@ out-of-range empty. An empty value is a zero-length slice inside
 the buffer. `contentLength` is the parsed length when the header
 is well-formed.
 
-A header block longer than 16384 is `status-malformed`. A
-`Content-Length` of 16384 that has not arrived stays
+A header block longer than `headerLimit` (16384 by default) is
+`status-malformed`. A `Content-Length` of at most `bodyLimit`
+(16384 by default) that has not arrived stays
 `status-need-more`. A longer declared length that has not all
 arrived is `status-ok`: the host streams it. `bodyView` stays the
 bytes already in the buffer, and it is empty for a chunked body.
 The host decodes a finished chunked message, or streams one that
-does not finish inside 16384 bytes. The receive buffer is 65536.
+does not finish inside `bodyLimit` bytes. The receive buffer is 65536.
+`headerLimit` and `bodyLimit` are set in `priv/muro/http/limits.muro`.
 
 `Transfer-Encoding: chunked` is the only coding the host reads.
 A chunk extension is checked against the `chunk-ext` grammar and
@@ -56,9 +58,9 @@ including `gzip` and `gzip, chunked`, is `status-unimplemented`.
 The image stores origin 2 and the host copies `httpNotImplemented`.
 `host_in_policy` does not return 501 for that coding. It returns
 501 only for method code 1. The book does not know the configured
-max body. A well-formed `Content-Length` above 16384 whose bytes
+max body. A well-formed `Content-Length` above `bodyLimit` whose bytes
 have not all arrived is `status-ok`. A `Content-Length` of at most
-16384 whose bytes have not arrived is `status-need-more`, including
+`bodyLimit` whose bytes have not arrived is `status-need-more`, including
 when that length is above the max. The host answers 413 for a known
 length over the max once the headers are done.
 
@@ -76,7 +78,7 @@ a duplicate `Host`, or a `Content-Length` of 4294967296 or more is
 `status-malformed`. `4294967295` is a legal length in the book. The
 host does not stream it. A known `Content-Length` over the max body
 (default 8 MiB) is 413 at the headers, and the host does not read
-that body. A body past 16384 is streamed only up to that max. A
+that body. A body past `bodyLimit` is streamed only up to that max. A
 leading `+` is malformed (RFC
 9110 8.6). A trimmed digit string of 32 bytes or more is malformed,
 so the digit fold does not walk an unbounded value. Space or tab
@@ -104,18 +106,19 @@ tokens, compared without regard to ASCII case. `enclose` and
 `keep-alive` still closes (RFC 9110). `Keep-Alive` on HTTP/1.0 keeps
 the connection. A buffer that has not
 reached a CRLF header terminator, or that is shorter than a
-`Content-Length` of at most 16384, is `status-need-more`. The host
+`Content-Length` of at most `bodyLimit`, is `status-need-more`. The host
 check runs only after the headers are done, so a partial request
 that still uses CRLF stays need-more. The function is total.
 `framedEnd` is the first byte after this message. `streamTake` is 1
 when the host must read the rest from the socket. Both have `refl`s
-for a short `Content-Length`, an empty chunk, and the 16384 / 16385
-boundary with no body bytes (`stream-take-hi`, `stream-end-hi`,
+for a short `Content-Length`, an empty chunk, and the default
+`bodyLimit` / `bodyLimit` + 1 boundary (16384 / 16385) with no
+body bytes (`stream-take-hi`, `stream-end-hi`,
 `stream-take-edge`, `stream-end-edge`). Those terms are the header
 block alone. `c/test_classify` checks the same header-only buffers.
 `stream-cl` and `cap-cl` are C checks in that file, not book
 equations. They name the classify status of those buffers, not a
-body of 16385 or 16384 bytes. A body past 16384 bytes is
+body of 16385 or 16384 bytes. A body past the default `bodyLimit` is
 `c/test_http11` (a response of 1 MiB + 1, and a 20000-byte echo)
 and `c/test_hello` (a 20000-byte echo). The hello echo sends the
 headers, waits until `muro_http_body_read` is entered, then sends

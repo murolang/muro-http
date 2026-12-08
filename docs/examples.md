@@ -496,7 +496,7 @@ literal name `%2e%2e` and is not `..`. A raw path longer than 8192
 bytes, a decoded path that does not fit in 4096 bytes, or a segment
 longer than 255 bytes is 400 and is not truncated into a different
 name. The host still answers 414 or 431 when the request line passes
-its own cap (16384). The query string is not part of the lookup.
+its own cap (`headerLimit`, 16384 by default). The query string is not part of the lookup.
 
 On Linux the file is opened with `openat2` and `RESOLVE_BENEATH |
 RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`, relative to the startup
@@ -588,7 +588,7 @@ go through OpenSSL, including a partial `WANT_WRITE`. There is no
 kernel `sendfile` and no kTLS.
 
 The host write buffer is 69632 bytes. The receive buffer is 65536.
-The request-line cap is 16384. One worker is the default. The
+The request-line cap is `headerLimit` (16384 by default). One worker is the default. The
 directory fd is inherited across workers and is not closed. The
 cache is opened in the worker on the first request, so it is not
 shared across processes.

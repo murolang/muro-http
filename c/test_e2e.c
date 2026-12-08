@@ -628,7 +628,8 @@ static void check_split_body(int port) {
 
 /* The image leaves a short body in the buffer (need-more) until
    Content-Length is met, and it calls a longer unfinished header
-   malformed at 16384. MURO_TEST_IN_CAP=512 fills the host buffer
+   malformed past headerLimit (16384 by default, set in
+   priv/muro/http/limits.muro). MURO_TEST_IN_CAP=512 fills the host buffer
    while the body is still short. The host closes. That close is not
    a status line. */
 static int send_buf(int fd, const char *p, size_t n) {

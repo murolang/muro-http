@@ -11,6 +11,10 @@ defmodule MuroHttp.LimitEdgesTest do
     check_limits(4096, 8192, mixed_edges(4096, 8192))
   end
 
+  test "8192 header and 4096 body limits keep the body edges and the cap split" do
+    check_limits(8192, 4096, mixed_edges(8192, 4096))
+  end
+
   defp check_limits(header_limit, body_limit, edges) do
     dir = Path.join(System.tmp_dir!(), "muro-limits-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
@@ -145,6 +149,18 @@ defmodule MuroHttp.LimitEdgesTest do
     def mixBodyPast : run Slice :=
       #{muro_bytes(declared_body(body_past))}
 
+    def mixHdr400 : run Slice :=
+      #{muro_bytes(pad_to("(", past_header, "a"))}
+
+    def mixHdr501 : run Slice :=
+      #{muro_bytes(String.duplicate("A", past_header))}
+
+    def mixCkAt : run Slice :=
+      #{muro_bytes(chunked_tail(body_limit))}
+
+    def mixCkPast : run Slice :=
+      #{muro_bytes(chunked_tail(body_past))}
+
     def mixed-done-len : evidence {sliceLen mixDoneAt ≡ toU64 #{header_limit} : U64} := refl
 
     def mixed-done-end : evidence {headerEnd mixDoneAt ≡ toU64 #{header_limit} : U64} := refl
@@ -161,16 +177,89 @@ defmodule MuroHttp.LimitEdgesTest do
 
     def mixed-cap-done-past : evidence {capCode mixDonePast ≡ toU64 431 : U64} := refl
 
-    def mixed-hdr-body-indep : evidence {u64lt headerLimit bodyLimit ≡ true : Bool} := refl
+    def mixed-hdr-body-order : evidence {u64lt #{order_lhs(header_limit, body_limit)} #{order_rhs(header_limit, body_limit)} ≡ true : Bool} := refl
 
-    def mixed-body-past-header : evidence {gt16384 (toU64 #{past_header}) ≡ false : Bool} := refl
+    def mixed-body-past-header : evidence {gt16384 (toU64 #{past_header}) ≡ #{if past_header > body_limit, do: "true", else: "false"} : Bool} := refl
 
-    def mixed-take-past-header : evidence {streamTake mixBodyPastHeader ≡ toU64 0 : U64} := refl
+    def mixed-take-past-header : evidence {streamTake mixBodyPastHeader ≡ toU64 #{if past_header > body_limit, do: 1, else: 0} : U64} := refl
 
     def mixed-take-body-at : evidence {streamTake mixBodyAt ≡ toU64 0 : U64} := refl
 
     def mixed-take-body-past : evidence {streamTake mixBodyPast ≡ toU64 1 : U64} := refl
+
+    def mixed-status-past-header : evidence {statusOf mixBodyPastHeader ≡ #{body_status(past_header, body_limit)} : Status} := refl
+
+    def mixed-step-past-header : evidence {step0 readSt factBytes mixBodyPastHeader maxBig (toU64 0) (toU64 0) ≡ #{body_step("mixBodyPastHeader", past_header, body_limit)} : Out} := refl
+
+    def mixed-status-body-at : evidence {statusOf mixBodyAt ≡ status-need-more : Status} := refl
+
+    def mixed-step-body-at : evidence {step0 readSt factBytes mixBodyAt maxBig (toU64 0) (toU64 0) ≡ moreEnd (headerEnd mixBodyAt) (toU64 0) (toU64 1) (toU64 #{body_limit}) : Out} := refl
+
+    def mixed-status-body-past : evidence {statusOf mixBodyPast ≡ status-ok : Status} := refl
+
+    def mixed-step-body-past : evidence {step0 readSt factBytes mixBodyPast maxBig (toU64 0) (toU64 0) ≡ reply (toU64 0) (headerEnd mixBodyPast) (toU64 0) (toU64 1) (toU64 #{body_past}) : Out} := refl
+
+    def mixed-cap-400 : evidence {capCode mixHdr400 ≡ toU64 400 : U64} := refl
+
+    def mixed-cap-501 : evidence {capCode mixHdr501 ≡ toU64 501 : U64} := refl
+
+    def mixed-status-400 : evidence {statusOf mixHdr400 ≡ status-malformed : Status} := refl
+
+    def mixed-status-501 : evidence {statusOf mixHdr501 ≡ status-malformed : Status} := refl
+
+    def mixed-step-400 : evidence {step0 readSt factBytes mixHdr400 maxBig (toU64 0) (toU64 0) ≡ owe (toU64 400) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+
+    def mixed-step-501 : evidence {step0 readSt factBytes mixHdr501 maxBig (toU64 0) (toU64 0) ≡ owe (toU64 501) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+
+    def mixed-ck-at-len : evidence {tailLen mixCkAt ≡ toU64 #{body_limit} : U64} := refl
+
+    def mixed-ck-past-len : evidence {tailLen mixCkPast ≡ toU64 #{body_past} : U64} := refl
+
+    def mixed-ck-at-status : evidence {statusOf mixCkAt ≡ status-need-more : Status} := refl
+
+    def mixed-ck-past-status : evidence {statusOf mixCkPast ≡ status-ok : Status} := refl
+
+    def mixed-ck-at-take : evidence {streamTake mixCkAt ≡ toU64 0 : U64} := refl
+
+    def mixed-ck-past-take : evidence {streamTake mixCkPast ≡ toU64 1 : U64} := refl
+
+    def mixed-ck-at-step : evidence {step0 readSt factBytes mixCkAt maxBig (toU64 0) (toU64 0) ≡ moreEnd (headerEnd mixCkAt) (toU64 1) (toU64 0) (toU64 0) : Out} := refl
+
+    def mixed-ck-past-step : evidence {step0 readSt factBytes mixCkPast maxBig (toU64 0) (toU64 0) ≡ reply (toU64 0) (headerEnd mixCkPast) (toU64 1) (toU64 0) (toU64 0) : Out} := refl
     """
+  end
+
+  # The two limits are independent, so the mixed cases state whichever
+  # order the chosen pair has.
+  defp order_lhs(header_limit, body_limit) do
+    if header_limit < body_limit, do: "headerLimit", else: "bodyLimit"
+  end
+
+  defp order_rhs(header_limit, body_limit) do
+    if header_limit < body_limit, do: "bodyLimit", else: "headerLimit"
+  end
+
+  # A declared Content-Length of cl bytes with no body bytes yet is
+  # streamed (status-ok, the handler reply) when cl is past bodyLimit,
+  # and waits for the body (status-need-more, moreEnd) otherwise.
+  defp body_status(cl, body_limit) do
+    if cl > body_limit, do: "status-ok", else: "status-need-more"
+  end
+
+  defp body_step(name, cl, body_limit) do
+    if cl > body_limit do
+      "reply (toU64 0) (headerEnd #{name}) (toU64 0) (toU64 1) (toU64 #{cl})"
+    else
+      "moreEnd (headerEnd #{name}) (toU64 0) (toU64 1) (toU64 #{cl})"
+    end
+  end
+
+  # Chunked headers, then an unfinished chunk (size 8000 in hex, no
+  # last chunk) padded so the bytes after the header block are n.
+  defp chunked_tail(n) do
+    header = "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+    size_line = "8000\r\n"
+    header <> size_line <> String.duplicate("a", n - byte_size(size_line))
   end
 
   # GET line, Host, X-Pad, and the closing blank line. The pad fills

@@ -5,10 +5,30 @@
 -- A declared body of bodyLimit bytes stays buffered.
 -- One byte past either limit is the same refusal as before:
 -- the header block is malformed, and the body is streamed.
--- The stock evidence (stream-take-edge and stream-end-edge in
--- request.muro, and the capHdr fixtures in step.muro) names 16384,
--- so a host with non-default limits has to strip or rewrite that
--- evidence before muro.check, the way test/limit_edges_test.exs does.
+-- Stock evidence pins the default thresholds when its expected result
+-- depends on headerLimit or bodyLimit still being 16384. A host with
+-- other limits strips every evidence declaration from request.muro and
+-- step.muro before muro.check, the way test/limit_edges_test.exs does,
+-- and then checks its own edges at the chosen limits.
+-- For reference, the stock declarations that write the default
+-- thresholds as 16384, 16385, or a slice of 16385 bytes:
+-- request.muro: stream-take-hi, stream-end-hi, stream-take-edge,
+-- stream-end-edge, stream-take-lf, framed-end-at-stream,
+-- framed-end-hs-stream, and the streamOpen and streamByte fixtures
+-- with frame-stream-stable, frame-stream-end,
+-- frame-stream-byte-stable, and frame-stream-byte-end.
+-- step.muro: streamBuf with stream-open, stream-413,
+-- stream-peer-reply, stream-peer-done, cl-of-stream,
+-- read-stream-stable, read-stream-end, status-he-stream, and
+-- status-he-stream-at; capLine, capHdr, and
+-- capHdrDone with cap-line-501, cap-hdr-431, cap-line-short,
+-- cap-line-done, cap-hdr-done, headers-end-431, cap-hdr-done-431,
+-- read-cap-stable, read-cap-end, read-cap-done-stable, and
+-- read-cap-done-end.
+-- A declaration that only reads a stored length, or compares one
+-- function with another on the same buffer, can still hold at other
+-- limits. Stripping all evidence does not depend on telling those
+-- apart.
 
 def headerLimit : run internal U64 :=
   toU64 16384

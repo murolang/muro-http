@@ -6,7 +6,7 @@ usage: test_tls.py [--conformance-only] TLS_BIN [PLAIN_BIN]
 Makes a throwaway self-signed P-256 certificate with the openssl
 CLI, then checks on the wire: startup refusals for a bad certificate
 or key, GET and POST (Content-Length, chunked, and bodies past the
-16384-byte streaming threshold), keep-alive reuse and pipelining,
+streaming threshold, bodyLimit, 16384 by default), keep-alive reuse and pipelining,
 ALPN (Python, openssl s_client, curl), TLS 1.2 as the floor,
 rejection of plain HTTP and junk on the TLS port, a stalled handshake
 that does not hold up other connections, close_notify on close,
