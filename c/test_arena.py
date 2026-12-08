@@ -32,9 +32,17 @@ class Fail(Exception):
     pass
 
 
+class Skip(Exception):
+    pass
+
+
 def check(name, fn):
     try:
         fn()
+    except Skip as e:
+        results.append((name, "skip"))
+        print("SKIP %s: %s" % (name, e))
+        return
     except Exception as e:
         results.append((name, False))
         print("FAIL %s: %s: %s" % (name, type(e).__name__, e))
@@ -621,11 +629,135 @@ def main():
                 raise
 
         check("default workers", workers_default)
+
+        def pid1():
+            unshare = shutil.which("unshare")
+            if unshare is None:
+                raise Skip("unshare is not installed")
+            if not sys.platform.startswith("linux"):
+                raise Skip("PID namespaces need Linux")
+            probe = subprocess.run(
+                [unshare, "--user", "--pid", "--fork", "true"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            if probe.returncode != 0:
+                raise Skip("unshare --user --pid --fork failed: %s"
+                           % probe.stderr.decode("utf-8", "replace").strip()[:200])
+            ports4 = [free_port() for _ in range(4)]
+            args = [
+                unshare, "--user", "--pid", "--fork",
+                os.path.abspath(binary), "--bind", HOST, "--workers", "1",
+                "--drain-ms", "200", "--cert", cert, "--key", key,
+                "--dataset", dataset_path, "--static-dir", static_dir,
+                "--port-h1", str(ports4[0]), "--port-tls", str(ports4[1]),
+                "--port-h2c", str(ports4[2]), "--port-h2", str(ports4[3]),
+            ]
+            proc = subprocess.Popen(
+                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=clean_env(), start_new_session=True,
+            )
+            sup = None
+            try:
+                # The forked child of unshare is PID 1 of the new PID namespace.
+                deadline = time.time() + 8
+                while time.time() < deadline and sup is None:
+                    kids = child_pids(proc.pid)
+                    if kids:
+                        sup = kids[0]
+                    elif proc.poll() is not None:
+                        raise Fail("unshare exited %s" % proc.returncode)
+                    else:
+                        time.sleep(0.05)
+                if sup is None:
+                    raise Fail("no child of unshare")
+                nspid = ""
+                with open("/proc/%d/status" % sup) as f:
+                    for line in f:
+                        if line.startswith("NSpid:"):
+                            nspid = line.split()[-1]
+                if nspid != "1":
+                    raise Fail("arena NSpid %r, want 1" % nspid)
+                while time.time() < deadline:
+                    listeners = child_pids(sup)
+                    if len(listeners) >= 4:
+                        break
+                    if proc.poll() is not None:
+                        raise Fail("arena exited %s as PID 1" % proc.returncode)
+                    time.sleep(0.05)
+                listeners = child_pids(sup)
+                if len(listeners) < 4:
+                    raise Fail("%d listener groups, want 4" % len(listeners))
+                # Listener processes exist before they bind. Wait for one
+                # "listening <addr> <port>" line per port, as Srv does.
+                deadline = time.time() + 8
+                want = {str(p) for p in ports4}
+                seen = set()
+                pending = b""
+                out_fd = proc.stdout.fileno()
+                out_flags = fcntl_nonblock(out_fd)
+                while time.time() < deadline and not want <= seen:
+                    if proc.poll() is not None:
+                        raise Fail("arena exited %s as PID 1 before listening" % proc.returncode)
+                    ready, _, _ = select.select([out_fd], [], [], 0.2)
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(out_fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        break
+                    pending += chunk
+                    while b"\n" in pending:
+                        line, pending = pending.split(b"\n", 1)
+                        text = line.decode("ascii", "replace").strip()
+                        if text.startswith("listening "):
+                            seen.add(text.split()[-1])
+                fcntl_restore(out_fd, out_flags)
+                if not want <= seen:
+                    raise Fail("listening on %s, want %s" % (sorted(seen), sorted(want)))
+                status, hdrs, body = socket_req(
+                    ports4[0], "GET", "/baseline11?a=1&b=2")
+                if status != 200 or body.strip() != b"3":
+                    raise Fail("baseline11 status %s body %r" % (status, body[:80]))
+                time.sleep(0.5)
+                if proc.poll() is not None:
+                    raise Fail("arena exited %s as PID 1 after answering" % proc.returncode)
+                if len(child_pids(sup)) < 4:
+                    raise Fail("listener groups gone while the supervisor lived")
+                os.kill(sup, signal.SIGTERM)
+                try:
+                    rc = proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    raise Fail("still running 8 s after SIGTERM")
+                if rc != 0:
+                    raise Fail("SIGTERM exit %s" % rc)
+                left = child_pids(sup) if os.path.exists("/proc/%d" % sup) else []
+                if left:
+                    raise Fail("listeners left after shutdown: %s" % left)
+            finally:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
+
+        check("pid 1", pid1)
     finally:
         shutil.rmtree(parent, ignore_errors=True)
 
-    failed = [name for name, ok in results if not ok]
-    print("%d passed, %d failed" % (len(results) - len(failed), len(failed)))
+    failed = [name for name, ok in results if ok is False]
+    skipped = [name for name, ok in results if ok == "skip"]
+    passed = len(results) - len(failed) - len(skipped)
+    print("%d passed, %d failed, %d skipped" % (passed, len(failed), len(skipped)))
+    # CI sets ARENA_REQUIRE_PID1=1 so the PID 1 regression test cannot
+    # silently stop running: a skip then fails the run.
+    if skipped and os.environ.get("ARENA_REQUIRE_PID1") == "1":
+        print("FAIL required checks skipped: %s (ARENA_REQUIRE_PID1=1)" % ", ".join(skipped))
+        return 1
     return 1 if failed else 0
 
 
