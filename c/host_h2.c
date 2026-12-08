@@ -33,11 +33,31 @@ enum {
   H2_IX_DEAD = 0xffff,
   /* A stream buffer larger than this is freed with the stream rather
      than kept for the next stream on the slot. */
-  H2_KEEP_MAX = 16384
+  H2_KEEP_MAX = 16384,
+  /* Response memos. One slot holds one shape, so a rotation of files
+     does not overwrite the only block. Power of two for the mask. */
+  H2_RS_SLOTS = 64
 };
 
 _Static_assert(H2_MAX_SLOTS % 64 == 0 && H2_MIN_SLOTS <= H2_MAX_SLOTS, "slot bitmap words");
 _Static_assert(H2_IX >= 2 * H2_MAX_SLOTS && (H2_IX & (H2_IX - 1)) == 0, "id index size");
+_Static_assert(H2_RS_SLOTS >= 2 && (H2_RS_SLOTS & (H2_RS_SLOTS - 1)) == 0, "response memo slots");
+
+/* One memoized response header block. Date and encoder generation are
+   part of the match. A block that inserted into the table is not kept.
+   raw is 1 when bump_dyn_indexes accepts blk. The no-roll hit trusts
+   it and does not scan. */
+typedef struct H2Rs {
+  int ok;
+  int raw;
+  uint64_t gen;
+  int status;
+  char len[32];
+  char *extra;
+  size_t extra_len, extra_cap;
+  uint8_t *blk;
+  size_t blk_len, blk_cap;
+} H2Rs;
 
 typedef struct H2Ent {
   uint8_t *name;
@@ -177,9 +197,17 @@ struct HostH2 {
   uint16_t ix[H2_IX];
   int ix_dead;
   uint8_t *inb;
-  size_t in_len, in_cap;
+  /* in_off is the first byte not yet parsed. in_len is the end.
+     The live span is inb[in_off, in_len). A frame consume advances
+     in_off. The dead prefix is slid only when an append would pass
+     the allocation. */
+  size_t in_off, in_len, in_cap;
   uint8_t *outb;
-  size_t out_len, out_cap;
+  /* out_off is the first byte not yet written. out_len is the end.
+     The live span is outb[out_off, out_len). A consume advances
+     out_off and does not slide the tail. The next batch is produced
+     only after this one has been written. */
+  size_t out_off, out_len, out_cap;
   size_t skip;
   /* Decoded strings of the block being decoded. */
   uint8_t *scr;
@@ -203,17 +231,18 @@ struct HostH2 {
   H2Span rq_span[H2_FIELDS];
   int rq_n;
   uint64_t rq_has_len, rq_length;
-  /* Response block memo. The last response header block that did not
-     insert into the encoder table, with its inputs. */
-  int rs_ok;
-  uint64_t rs_gen;
-  int rs_status;
-  char rs_len[32];
-  char rs_date[30];
-  char *rs_extra;
-  size_t rs_extra_len, rs_extra_cap;
-  uint8_t *rs_blk;
-  size_t rs_blk_len, rs_blk_cap;
+  /* Response block memos. The block stored here is every field except
+     date. Date is appended on send: one indexed octet while the second
+     holds, or one insert when it rolls. A single date insert shifts
+     dynamic indexes by one, and the stored blocks are patched instead
+     of dropped. Each shape (status, content-length text, handler
+     header lines) keeps its own block. */
+  H2Rs rs[H2_RS_SLOTS];
+  int rs_clock;
+  char date_cur[30];
+  uint8_t date_rep[8];
+  size_t date_rep_len;
+  uint64_t date_gen;
 };
 
 static muro__slice S(const uint8_t *p, size_t n) {
@@ -483,7 +512,10 @@ static void stream_drop(H2Stream *s) {
   free(s);
 }
 
+static void out_compact(HostH2 *c);
+
 static int out_add(HostH2 *c, const void *p, size_t n) {
+  if (c->out_off && c->out_cap >= c->out_len && n > c->out_cap - c->out_len) out_compact(c);
   return grow(&c->outb, &c->out_len, &c->out_cap, p, n);
 }
 
@@ -829,19 +861,32 @@ static uint64_t enc_find(const H2Dyn *d, const uint8_t *n, size_t nl, const uint
   return 0;
 }
 
+/* k is steps from the newest entry. dropped is how many oldest
+   entries earlier inserts in this block remove. Evicting the oldest
+   does not renumber a survivor. */
+static int dyn_alive(const H2Dyn *d, uint64_t k, uint64_t dropped) {
+  if (!d->count || k >= d->count) return 0;
+  return dropped <= d->count - 1 - k;
+}
+
 /* 0 encoded, 1 encoded and the caller inserts (n, v) after the whole
    block is accepted, -1 if the buffer cannot hold the field. A
    dynamic-table insert waits until h2sem_blockEnd accepts the block,
-   so a rejected block does not move the encoder table. */
+   so a rejected block does not move the encoder table. dropped is
+   how many oldest entries the earlier inserts of this block evict.
+   A match those inserts remove is sent again instead of indexed. */
 static int enc_field(HostH2 *c, uint8_t *dst, size_t cap, size_t *u, const uint8_t *n, size_t nl,
-                     const uint8_t *v, size_t vl, int add) {
+                     const uint8_t *v, size_t vl, int add, int shift, uint64_t dropped) {
   muro__slice ns = S(n, nl);
   muro__slice vs = S(v, vl);
   uint64_t full = hpack_staticFull(ns, vs);
   uint64_t dyn, name_ix;
   if (full) return enc_rep(dst, cap, u, 0, full);
+  /* Inserts earlier in this block are not in the table yet. The
+     decoder has already applied them, so a real index moves up. */
   dyn = enc_find(&c->enc, n, nl, v, vl);
-  if (dyn) return enc_rep(dst, cap, u, 0, dyn);
+  if (dyn && dyn_alive(&c->enc, dyn - 62, dropped))
+    return enc_rep(dst, cap, u, 0, dyn + (uint64_t)shift);
   name_ix = hpack_staticNameIx(ns);
   if (add) {
     if (enc_rep(dst, cap, u, 1, name_ix) < 0) return -1;
@@ -882,6 +927,16 @@ static int name_is(const uint8_t *n, size_t nl, const char *s) {
     if (c != (uint8_t)s[i]) return 0;
   }
   return 1;
+}
+
+/* Repeated response fields go into the dynamic table. Anything else,
+   including set-cookie, cookie, and authorization, stays a literal
+   without indexing. The table cap and size updates still evict. */
+static int index_response_name(const uint8_t *n, size_t nl) {
+  return name_is(n, nl, "content-type") || name_is(n, nl, "content-encoding") ||
+         name_is(n, nl, "vary") || name_is(n, nl, "cache-control") || name_is(n, nl, "etag") ||
+         name_is(n, nl, "last-modified") || name_is(n, nl, "server") ||
+         name_is(n, nl, "accept-ranges") || name_is(n, nl, "x-content-type-options");
 }
 
 static int skip_extra(const uint8_t *n, size_t nl) {
@@ -1434,36 +1489,300 @@ static const uint8_t *out_name(const struct H2OutField *f) {
   return f->np ? f->np : f->name;
 }
 
-/* The response block is a function of the status, the content-length
-   text, the date, the handler's header lines, and the encoder table.
-   A response with the same inputs on the same table reuses the
-   memo's octets; a block that inserted into the table is not kept. */
-static int rs_hit(const HostH2 *c, int status, const char *len_txt, const char *date,
-                  const char *extra, size_t extra_len) {
-  if (!extra) extra_len = 0;
-  return c->rs_ok && c->rs_gen == c->enc.gen && c->rs_status == status &&
-         strcmp(c->rs_len, len_txt) == 0 && memcmp(c->rs_date, date, 29) == 0 &&
-         c->rs_extra_len == extra_len && (extra_len == 0 || memcmp(c->rs_extra, extra, extra_len) == 0);
+/* Index of a value this block will insert before field upto.
+   62 is the newest. 0 if it is not among those inserts. The real
+   table does not contain them yet. */
+static int pending_ix(const struct H2OutField *fs, const int *will, int upto, const uint8_t *n,
+                      size_t nl, const uint8_t *v, size_t vl) {
+  int i, after = 0;
+  for (i = upto - 1; i >= 0; i--) {
+    if (!will[i]) continue;
+    if (fs[i].nl == nl && fs[i].vl == vl && memcmp(out_name(&fs[i]), n, nl) == 0 &&
+        memcmp(fs[i].vp, v, vl) == 0)
+      return 62 + after;
+    after++;
+  }
+  return 0;
 }
 
-static void rs_store(HostH2 *c, int status, const char *len_txt, const char *date, const char *extra,
-                     size_t extra_len, const uint8_t *blk, size_t n, const int *insert, int nf) {
-  int k;
-  size_t ln = strlen(len_txt);
-  c->rs_ok = 0;
-  for (k = 0; k < nf; k++)
-    if (insert[k]) return;
+/* How many entries that were already in the table the inserts before
+   upto will evict. The queue is oldest-first and gains each new
+   insert, matching dyn_add: an entry larger than the cap empties the
+   table and is not added. */
+static uint64_t pending_dropped(const H2Dyn *d, const struct H2OutField *fs, const int *will, int upto) {
+  uint64_t sizes[192];
+  uint64_t head = 0, n = 0, used, orig, dropped = 0;
+  int i;
+  if (!d->slots || !d->count) return 0;
+  if (d->count > 128) return d->count;
+  for (n = 0; n < d->count; n++) {
+    uint64_t k = d->count - 1 - n;
+    sizes[n] = d->ent[hpack_ringSlot(d->top, k, d->slots)].size;
+  }
+  used = d->used;
+  orig = d->count;
+  for (i = 0; i < upto; i++) {
+    uint64_t e;
+    if (!will[i]) continue;
+    e = hpack_entryOctets(fs[i].nl, fs[i].vl);
+    if (!hpack_entryFits(e, d->cap)) {
+      while (n > 0 && (hpack_mustEvict(used, e, d->cap) || n >= d->slots)) {
+        used = hpack_evictOne(used, sizes[head]);
+        head++;
+        n--;
+        if (dropped < orig) dropped++;
+      }
+      continue;
+    }
+    while (n > 0 && hpack_mustEvict(used, e, d->cap)) {
+      used = hpack_evictOne(used, sizes[head]);
+      head++;
+      n--;
+      if (dropped < orig) dropped++;
+    }
+    while (n >= d->slots && n > 0) {
+      used = hpack_evictOne(used, sizes[head]);
+      head++;
+      n--;
+      if (dropped < orig) dropped++;
+    }
+    if (n >= d->slots || !hpack_entryFits(e, d->cap)) continue;
+    if (head + n >= 192) return orig;
+    sizes[head + n] = e;
+    n++;
+    used += e;
+  }
+  return dropped;
+}
+
+/* HPACK integer. bits is the prefix width. */
+static int read_prefix_int(const uint8_t *b, size_t n, size_t *i, int bits, uint64_t *v) {
+  uint64_t mask = ((uint64_t)1 << bits) - 1;
+  uint64_t m = 1;
+  if (*i >= n) return -1;
+  *v = b[(*i)++] & mask;
+  if (*v < mask) return 0;
+  while (*i < n && m < ((uint64_t)1 << 40)) {
+    uint8_t x = b[(*i)++];
+    *v += (uint64_t)(x & 0x7f) * m;
+    if ((x & 0x80) == 0) return 0;
+    m <<= 7;
+  }
+  return -1;
+}
+
+/* The high bit of a string's first octet is the Huffman flag
+   (RFC 7541 §5.2), not an integer continuation. A Huffman literal is
+   not rewritten. The caller drops the memo instead of parsing the
+   coded bytes as header fields. */
+static int copy_hpack_str(const uint8_t *b, size_t n, size_t *i, uint8_t *out, size_t cap, size_t *o) {
+  size_t start = *i;
+  uint64_t len;
+  if (*i >= n || (b[*i] & 0x80)) return -1;
+  if (read_prefix_int(b, n, i, 7, &len) < 0 || *i + (size_t)len > n) return -1;
+  *i += (size_t)len;
+  if (*o + (*i - start) > cap) return -1;
+  memcpy(out + *o, b + start, *i - start);
+  *o += *i - start;
+  return 0;
+}
+
+/* Rewrite a stored block for one new dynamic entry inserted at the
+   front, with nothing evicted. Static indexes stay. A stored block
+   has no inserts and no size update. */
+static int bump_dyn_indexes(const uint8_t *b, size_t n, uint8_t *out, size_t cap, size_t *out_n) {
+  size_t i = 0;
+  *out_n = 0;
+  while (i < n) {
+    uint8_t m = b[i];
+    uint64_t ix, tag;
+    int name_lit;
+    if (m & 0x80) {
+      if (read_prefix_int(b, n, &i, 7, &ix) < 0) return -1;
+      if (ix >= 62) ix++;
+      if (enc_int(out, cap, out_n, ix, 7, 0x80) < 0) return -1;
+      continue;
+    }
+    if ((m & 0xe0) == 0x20 || (m & 0xc0) == 0x40) return -1;
+    tag = ((m & 0xf0) == 0x10) ? 0x10 : 0x00;
+    if (read_prefix_int(b, n, &i, 4, &ix) < 0) return -1;
+    name_lit = ix == 0;
+    if (ix >= 62) ix++;
+    if (enc_int(out, cap, out_n, ix, 4, tag) < 0) return -1;
+    if (name_lit && copy_hpack_str(b, n, &i, out, cap, out_n) < 0) return -1;
+    if (copy_hpack_str(b, n, &i, out, cap, out_n) < 0) return -1;
+  }
+  return 0;
+}
+
+/* 1 when patch_memos can rewrite blk for one new dynamic entry.
+   A Huffman string, an insert, a size update, or a block that does
+   not fit the patch scratch cannot. The scratch is the same 512
+   bytes patch_memos uses. */
+static int memo_rewritable(const uint8_t *b, size_t n) {
+  uint8_t tmp[512];
+  size_t out_n = 0;
+  if (n > sizeof tmp || (n && !b)) return 0;
+  return bump_dyn_indexes(b ? b : (const uint8_t *)"", n, tmp, sizeof tmp, &out_n) == 0;
+}
+
+/* The stored block is every field except date. Slots are probed from
+   a hash of the shape, so a hit compares one block. Date is not part
+   of the key: it is appended from date_rep while date_gen matches. */
+static unsigned rs_hash(int status, const char *len, const char *extra, size_t extra_len) {
+  unsigned h = 2166136261u;
+  const unsigned char *p = (const unsigned char *)len;
+  size_t i;
+  h ^= (unsigned)status;
+  h *= 16777619u;
+  while (*p) {
+    h ^= *p++;
+    h *= 16777619u;
+  }
+  h ^= (unsigned)extra_len;
+  h *= 16777619u;
+  p = (const unsigned char *)extra;
+  for (i = 0; i < extra_len; i++) {
+    h ^= p[i];
+    h *= 16777619u;
+  }
+  return h & (H2_RS_SLOTS - 1);
+}
+
+static int rs_shape(const H2Rs *s, int status, const char *len, const char *extra, size_t extra_len) {
+  return s->ok && s->status == status && strcmp(s->len, len) == 0 && s->extra_len == extra_len &&
+         (extra_len == 0 || memcmp(s->extra, extra, extra_len) == 0);
+}
+
+static H2Rs *rs_hit(const HostH2 *c, int status, const char *len_txt, const char *extra,
+                    size_t extra_len) {
+  unsigned h;
+  int i;
   if (!extra) extra_len = 0;
-  if (ln >= sizeof c->rs_len) return;
-  c->rs_extra_len = 0;
-  c->rs_blk_len = 0;
-  if (grow((uint8_t **)&c->rs_extra, &c->rs_extra_len, &c->rs_extra_cap, extra, extra_len) < 0) return;
-  if (grow(&c->rs_blk, &c->rs_blk_len, &c->rs_blk_cap, blk, n) < 0) return;
-  memcpy(c->rs_len, len_txt, ln + 1);
-  memcpy(c->rs_date, date, 29);
-  c->rs_status = status;
-  c->rs_gen = c->enc.gen;
-  c->rs_ok = 1;
+  h = rs_hash(status, len_txt, extra, extra_len);
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    const H2Rs *s = &c->rs[(h + (unsigned)i) & (H2_RS_SLOTS - 1)];
+    if (s->ok && s->gen == c->enc.gen && rs_shape(s, status, len_txt, extra, extra_len))
+      return (H2Rs *)s;
+  }
+  return NULL;
+}
+
+static void rs_invalidate(HostH2 *c) {
+  int i;
+  for (i = 0; i < H2_RS_SLOTS; i++) c->rs[i].ok = 0;
+  c->date_rep_len = 0;
+  c->date_gen = 0;
+}
+
+#ifdef MURO_H2_TEST_HOOKS
+int host_h2_test_replace_rs(HostH2 *c, int status, const char *len, const char *extra,
+                            size_t extra_len, const uint8_t *blk, size_t n) {
+  int i;
+  if (!c || !len || (n && !blk)) return -1;
+  if (!extra) extra_len = 0;
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    H2Rs *s = &c->rs[i];
+    if (!s->ok || s->status != status || strcmp(s->len, len) != 0 || s->extra_len != extra_len)
+      continue;
+    if (extra_len && memcmp(s->extra, extra, extra_len) != 0) continue;
+    s->ok = 0;
+    s->raw = 0;
+    s->blk_len = 0;
+    if (n && grow(&s->blk, &s->blk_len, &s->blk_cap, blk, n) < 0) return -1;
+    s->raw = memo_rewritable(s->blk, s->blk_len);
+    s->ok = 1;
+    return 0;
+  }
+  return -1;
+}
+#endif
+
+/* 0: every stored block now matches enc.gen. -1: one block could not
+   be rewritten (a Huffman string, an insert, or a size update). Every
+   memo is dropped. None of the rewritten bytes are sent. */
+static int patch_memos(HostH2 *c) {
+  int i;
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    H2Rs *s = &c->rs[i];
+    uint8_t tmp[512];
+    size_t n = 0;
+    if (!s->ok) continue;
+    if (s->blk_len > sizeof tmp || bump_dyn_indexes(s->blk, s->blk_len, tmp, sizeof tmp, &n) < 0) {
+      rs_invalidate(c);
+      return -1;
+    }
+    s->blk_len = 0;
+    if (grow(&s->blk, &s->blk_len, &s->blk_cap, tmp, n) < 0) {
+      rs_invalidate(c);
+      return -1;
+    }
+  }
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    if (!c->rs[i].ok) continue;
+    c->rs[i].gen = c->enc.gen;
+    c->rs[i].raw = 1;
+  }
+  return 0;
+}
+
+static void remember_date_rep(HostH2 *c, const char *date, const uint8_t *rep, size_t n) {
+  if (n == 0 || n > sizeof c->date_rep) return;
+  memcpy(c->date_rep, rep, n);
+  c->date_rep_len = n;
+  memcpy(c->date_cur, date, 29);
+  c->date_gen = c->enc.gen;
+}
+
+static void remember_new_date(HostH2 *c, const char *date) {
+  c->date_rep[0] = (uint8_t)(0x80 | 62);
+  c->date_rep_len = 1;
+  memcpy(c->date_cur, date, 29);
+  c->date_gen = c->enc.gen;
+}
+
+static void rs_store(HostH2 *c, int status, const char *len_txt, const char *extra, size_t extra_len,
+                     const uint8_t *blk, size_t n) {
+  int i, reuse = -1, empty = -1, ix;
+  size_t ln = strlen(len_txt);
+  unsigned h;
+  H2Rs *s;
+  if (!extra) extra_len = 0;
+  if (ln >= 32) return;
+  /* Checked once, on a small block. The no-roll hit copies blk and
+     does not scan, so a Huffman literal must never be stored. */
+  if (!memo_rewritable(blk, n)) return;
+  h = rs_hash(status, len_txt, extra, extra_len);
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    ix = (int)((h + (unsigned)i) & (H2_RS_SLOTS - 1));
+    s = &c->rs[ix];
+    if (!s->ok) {
+      if (empty < 0) empty = ix;
+      continue;
+    }
+    if (rs_shape(s, status, len_txt, extra, extra_len)) {
+      reuse = ix;
+      break;
+    }
+  }
+  if (reuse >= 0) ix = reuse;
+  else if (empty >= 0) ix = empty;
+  else {
+    ix = c->rs_clock;
+    c->rs_clock = (c->rs_clock + 1) & (H2_RS_SLOTS - 1);
+  }
+  s = &c->rs[ix];
+  s->ok = 0;
+  s->raw = 0;
+  s->extra_len = 0;
+  s->blk_len = 0;
+  if (grow((uint8_t **)&s->extra, &s->extra_len, &s->extra_cap, extra, extra_len) < 0) return;
+  if (grow(&s->blk, &s->blk_len, &s->blk_cap, blk, n) < 0) return;
+  memcpy(s->len, len_txt, ln + 1);
+  s->status = status;
+  s->gen = c->enc.gen;
+  s->raw = 1;
+  s->ok = 1;
 }
 
 /* Encodes the queued response into resp_block, in the same call that
@@ -1490,8 +1809,15 @@ static int encode_response(HostH2 *c, H2Stream *s) {
   size_t i = 0;
   int failed = 0;
   int k;
+  int date_k = -1;
+  int date_ins = 0;
+  int nondate = 0;
+  int fast = 0;
+  int adds = 0;
   size_t block_n = 0;
   size_t prefix = 0;
+  size_t date_at = 0;
+  uint64_t count_before = 0;
   snprintf(status_txt, sizeof status_txt, "%03d", status);
   host_date_fill(date);
   if (send_len) {
@@ -1501,13 +1827,46 @@ static int encode_response(HostH2 *c, H2Stream *s) {
   /* A pending size update is not part of the memo: the memo is the
      field encoding on the current table. enc.gen already changed
      when the cap changed, so this is a miss when an update is due. */
-  if (!c->enc_sync && rs_hit(c, status, send_len ? len_txt : "", date, extra, extra_len)) {
+  memset(insert, 0, sizeof insert);
+  {
+    H2Rs *hit = NULL;
+    int fresh = 1;
+    if (!c->enc_sync)
+      hit = rs_hit(c, status, send_len ? len_txt : "", extra, extra_len);
+    /* Choice: rs_store keeps a block only when memo_rewritable
+       accepts it, and sets raw. The no-roll hit below trusts raw
+       and does not scan. A block planted after the store can still
+       hold a Huffman literal, so the date-roll path dry-runs
+       bump_dyn_indexes before the copy. That path runs about once
+       a second. A block it cannot patch is never copied: every memo
+       is dropped and this response is encoded fresh. */
+    if (hit && hit->raw && c->date_rep_len && c->date_gen == c->enc.gen &&
+        memcmp(c->date_cur, date, 29) == 0 && hit->blk_len + c->date_rep_len <= sizeof final) {
 #ifdef MURO_H2_TEST_HOOKS
-    h2_rs_hits++;
+      h2_rs_hits++;
 #endif
-    memcpy(final, c->rs_blk, c->rs_blk_len);
-    fu = c->rs_blk_len;
-  } else {
+      memcpy(final, hit->blk, hit->blk_len);
+      memcpy(final + hit->blk_len, c->date_rep, c->date_rep_len);
+      fu = hit->blk_len + c->date_rep_len;
+      fast = 1;
+      fresh = 0;
+    } else if (hit && hit->blk_len <= sizeof final && memo_rewritable(hit->blk, hit->blk_len)) {
+      /* The stored fields still match the table. Only the date
+         changed, so append it and keep the other shapes. */
+      int er;
+      size_t base = hit->blk_len;
+      memcpy(final, hit->blk, hit->blk_len);
+      fu = base;
+      er = enc_field(c, final, sizeof final, &fu, (const uint8_t *)"date", 4, (const uint8_t *)date, 29,
+                     1, 0, 0);
+      if (er < 0) failed = 1;
+      else if (er == 1) date_ins = 1;
+      else remember_date_rep(c, date, final + base, fu - base);
+      fresh = 0;
+    } else if (hit && hit->blk_len <= sizeof final) {
+      rs_invalidate(c);
+    }
+    if (fresh) {
     fs[nf].np = (const uint8_t *)":status";
     fs[nf].nl = 7;
     fs[nf].vp = (const uint8_t *)status_txt;
@@ -1542,7 +1901,7 @@ static int encode_response(HostH2 *c, H2Stream *s) {
             fs[nf].nl = nl;
             fs[nf].vp = (const uint8_t *)extra + vs;
             fs[nf].vl = ve - vs;
-            fs[nf].add = name_is(fs[nf].name, nl, "content-type");
+            fs[nf].add = index_response_name(fs[nf].name, nl);
             nf++;
           }
         }
@@ -1555,16 +1914,18 @@ static int encode_response(HostH2 *c, H2Stream *s) {
       fs[nf].nl = 14;
       fs[nf].vp = (const uint8_t *)len_txt;
       fs[nf].vl = (size_t)len_n;
-      fs[nf].add = 0;
+      fs[nf].add = 1;
       nf++;
     }
     if (nf < 48) {
+      date_k = nf;
       fs[nf].np = (const uint8_t *)"date";
       fs[nf].nl = 4;
       fs[nf].vp = (const uint8_t *)date;
       fs[nf].vl = 29;
       /* Indexed: the value changes once a second, so every later
-         response in that second sends one octet for it. */
+         response in that second sends one indexed reference for it,
+         typically one octet. */
       fs[nf].add = 1;
       nf++;
     } else {
@@ -1583,25 +1944,48 @@ static int encode_response(HostH2 *c, H2Stream *s) {
       else prefix = fu;
     }
     if (!failed) {
+      int shift = 0;
       for (k = 0; k < nf; k++) {
-        int er = enc_field(c, final, sizeof final, &fu, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl,
-                           fs[k].add);
+        int er;
+        int pix;
+        if (k == date_k) date_at = fu;
+        pix = pending_ix(fs, insert, k, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl);
+        if (pix) {
+          if (enc_rep(final, sizeof final, &fu, 0, (uint64_t)pix) < 0) {
+            failed = 1;
+            break;
+          }
+          insert[k] = 0;
+          continue;
+        }
+        er = enc_field(c, final, sizeof final, &fu, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl,
+                       fs[k].add, shift, pending_dropped(&c->enc, fs, insert, k));
         if (er < 0) {
           failed = 1;
           break;
         }
         insert[k] = er == 1;
+        if (er == 1) shift++;
       }
     }
-    if (!failed) rs_store(c, status, send_len ? len_txt : "", date, extra, extra_len, final + prefix,
-                          fu - prefix, insert, nf);
+    }
+  }
+  if (!fast && !failed && date_k >= 0) {
+    for (k = 0; k < nf; k++) {
+      if (k == date_k) date_ins = insert[k];
+      else if (insert[k]) nondate = 1;
+    }
+    if (!nondate && date_at >= prefix)
+      rs_store(c, status, send_len ? len_txt : "", extra, extra_len, final + prefix, date_at - prefix);
+    if (!date_ins && !nondate && fu > date_at && fu - date_at <= sizeof c->date_rep)
+      remember_date_rep(c, date, final + date_at, fu - date_at);
   }
   if (failed) {
     fu = 0;
     nf = 0;
     if (enc_write_updates(c, final, sizeof final, &fu) < 0 ||
         enc_field(c, final, sizeof final, &fu, (const uint8_t *)":status", 7, (const uint8_t *)"500", 3,
-                  0) < 0) {
+                  0, 0, 0) < 0) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
     }
@@ -1614,13 +1998,28 @@ static int encode_response(HostH2 *c, H2Stream *s) {
     return -1;
   }
   enc_ack_updates(c);
+  count_before = c->enc.count;
   if (!failed) {
     for (k = 0; k < nf; k++) {
       if (insert[k] && dyn_add(&c->enc, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl) < 0) {
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
         return -1;
       }
+      if (insert[k]) adds++;
     }
+    if (date_ins && date_k < 0 &&
+        dyn_add(&c->enc, (const uint8_t *)"date", 4, (const uint8_t *)date, 29) < 0) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return -1;
+    }
+    if (date_ins && date_k < 0) adds++;
+  }
+  /* A lone date insert is the new front entry. Other shapes stay
+     usable once their dynamic indexes move up by one. An eviction
+     would drop an entry those shapes still name, so drop the memos. */
+  if (!failed && date_ins && !nondate && c->enc.count == count_before + (uint64_t)adds) {
+    if (patch_memos(c) == 0) remember_new_date(c, date);
+    else rs_invalidate(c);
   }
   s->resp_block_len = block_n;
   s->resp_block_off = 0;
@@ -1667,12 +2066,27 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
   return 0;
 }
 
-/* Room for n more output bytes. out_len stays put, so the caller can
-   fill the tail itself. */
+static size_t out_live(const HostH2 *c) { return c->out_len - c->out_off; }
+
+/* Slide the live tail to the start when an append would pass the
+   allocation. A flush does not call this: it advances out_off. */
+static void out_compact(HostH2 *c) {
+  size_t live;
+  if (!c->out_off) return;
+  live = c->out_len - c->out_off;
+  if (live) memmove(c->outb, c->outb + c->out_off, live);
+  c->out_len = live;
+  c->out_off = 0;
+}
+
+/* Room for n more output bytes. A dead prefix is compacted first when
+   the physical tail has no room. out_len then stays put, so the
+   caller can fill the tail itself. */
 static int out_reserve(HostH2 *c, size_t n) {
   size_t fake;
   size_t cap;
   uint8_t *b;
+  if (c->out_off && (n > (size_t)-1 - c->out_len || c->out_cap < c->out_len + n)) out_compact(c);
   if (n > (size_t)-1 - c->out_len) return -1;
   if (c->out_cap >= c->out_len + n) return 0;
   fake = c->out_len;
@@ -1728,8 +2142,8 @@ static int send_pull(HostH2 *c, H2Stream *s) {
   }
   if (s->pull_known && s->pull_left == 0) return end_pull_frame(c, s);
   room = h2sem_sendable(c->send_conn, s->send_win, c->peer_max_frame);
-  if (room == 0 || c->out_len + 9 >= H2_OUT_PAUSE) return 0;
-  space = H2_OUT_PAUSE - c->out_len - 9;
+  if (room == 0 || out_live(c) + 9 >= H2_OUT_PAUSE) return 0;
+  space = H2_OUT_PAUSE - out_live(c) - 9;
   if (room > space) room = space;
   if (s->pull_known && s->pull_left < room) room = s->pull_left;
   if (room > (uint64_t)INT_MAX) room = (uint64_t)INT_MAX;
@@ -1889,11 +2303,14 @@ static void release_done(HostH2 *c) {
   }
 }
 
-/* One frame per used stream per pass, in slot order. */
+/* One frame per used stream per pass, in slot order. A dead prefix
+   means a flush has not finished this buffer. Body frames wait so
+   the allocation does not grow by one record per partial write. */
 static void pump(HostH2 *c) {
   int guard = 0;
   int progress = 1;
-  while (progress && !c->goaway && c->out_len < H2_OUT_PAUSE && guard++ < 100000) {
+  if (c->out_off) return;
+  while (progress && !c->goaway && out_live(c) < H2_OUT_PAUSE && guard++ < 100000) {
     int w;
     int stop = 0;
     progress = 0;
@@ -1902,7 +2319,7 @@ static void pump(HostH2 *c) {
       while (m) {
         int i = w * 64 + __builtin_ctzll(m);
         m &= m - 1;
-        if (c->out_len >= H2_OUT_PAUSE || c->goaway) {
+        if (out_live(c) >= H2_OUT_PAUSE || c->goaway) {
           stop = 1;
           break;
         }
@@ -2280,28 +2697,51 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
   return 0;
 }
 
+static size_t in_have(const HostH2 *c) { return c->in_len - c->in_off; }
+
+static const uint8_t *in_at(const HostH2 *c) { return c->inb + c->in_off; }
+
+static void in_compact(HostH2 *c) {
+  size_t have;
+  if (!c->in_off) return;
+  have = c->in_len - c->in_off;
+  if (have && c->inb) memmove(c->inb, c->inb + c->in_off, have);
+  c->in_len = have;
+  c->in_off = 0;
+}
+
 static void consume_in(HostH2 *c, size_t n) {
-  if (n > c->in_len) n = c->in_len;
-  memmove(c->inb, c->inb + n, c->in_len - n);
-  c->in_len -= n;
+  size_t have = in_have(c);
+  if (n > have) n = have;
+  c->in_off += n;
+  if (c->in_off == c->in_len) {
+    c->in_off = 0;
+    c->in_len = 0;
+  }
 }
 
 static int process_in(HostH2 *c) {
   int guard = 0;
-  while (!c->goaway && c->out_len < H2_OUT_PAUSE && guard++ < 100000) {
+  while (!c->goaway && out_live(c) < H2_OUT_PAUSE && guard++ < 100000) {
     h2_Preface pre;
     h2_Verdict v;
     h2_Class cls;
     uint64_t len, ty, flags, sid;
+    size_t have;
+    const uint8_t *at;
     if (c->skip) {
-      size_t n = c->skip < c->in_len ? c->skip : c->in_len;
+      size_t n;
+      have = in_have(c);
+      n = c->skip < have ? c->skip : have;
       consume_in(c, n);
       c->skip -= n;
-      if (c->skip || !c->in_len) return 0;
+      if (c->skip || !in_have(c)) return 0;
       continue;
     }
+    have = in_have(c);
+    at = in_at(c);
     if (!c->preface_ok) {
-      pre = h2_checkPreface(S(c->inb, c->in_len));
+      pre = h2_checkPreface(S(at, have));
       if (pre == h2_muro__tag_Preface_prefacePartial) return 0;
       if (pre == h2_muro__tag_Preface_prefaceBad) {
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
@@ -2315,19 +2755,19 @@ static int process_in(HostH2 *c) {
       }
       continue;
     }
-    if (c->in_len < 9) return 0;
-    v = h2_checkFrame(S(c->inb, c->in_len), c->our_max_frame, h2_muro__tag_Role_roleServer, c->expect);
+    if (have < 9) return 0;
+    v = h2_checkFrame(S(at, have), c->our_max_frame, h2_muro__tag_Role_roleServer, c->expect);
     cls = h2_classOf(v);
     if (cls == h2_muro__tag_Class_clsMore) return 0;
-    len = h2_hdrLen(S(c->inb, c->in_len));
-    ty = h2_hdrType(S(c->inb, c->in_len));
-    flags = h2_hdrFlags(S(c->inb, c->in_len));
-    sid = h2_hdrSid(S(c->inb, c->in_len));
+    len = h2_hdrLen(S(at, have));
+    ty = h2_hdrType(S(at, have));
+    flags = h2_hdrFlags(S(at, have));
+    sid = h2_hdrSid(S(at, have));
     if (len > (uint64_t)SIZE_MAX - 9) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_frameSizzeError);
       return -1;
     }
-    if (c->in_len < 9 + (size_t)len) {
+    if (have < 9 + (size_t)len) {
       if (cls == h2_muro__tag_Class_clsConn) {
         goaway(c, (uint64_t)h2_codeOf(v));
         return -1;
@@ -2346,13 +2786,13 @@ static int process_in(HostH2 *c) {
         }
         if (s) stream_rst(c, s, (uint64_t)h2_codeOf(v));
         else if (sid) emit_rst(c, sid, (uint64_t)h2_codeOf(v));
-        c->skip = (9 + (size_t)len) - c->in_len;
-        consume_in(c, c->in_len);
+        c->skip = (9 + (size_t)len) - have;
+        consume_in(c, have);
         return 0;
       }
       return 0;
     }
-    if (handle_frame(c, c->inb, len, ty, flags, sid, cls, h2_codeOf(v)) < 0) return -1;
+    if (handle_frame(c, at, len, ty, flags, sid, cls, h2_codeOf(v)) < 0) return -1;
     if (!c->goaway)
       c->expect = h2_nextExpect(ty, flags, sid, c->expect);
     consume_in(c, 9 + (size_t)len);
@@ -2433,19 +2873,22 @@ void host_h2_free(HostH2 *c) {
   free(c->xb);
   free(c->rq_blk);
   free(c->rq_str);
-  free(c->rs_extra);
-  free(c->rs_blk);
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    free(c->rs[i].extra);
+    free(c->rs[i].blk);
+  }
   free(c);
 }
 
 int host_h2_input(HostH2 *c, const uint8_t *p, size_t n) {
   if (!c) return -1;
   if (c->goaway) return -1;
+  if (n && c->in_off && c->in_cap >= c->in_len && n > c->in_cap - c->in_len) in_compact(c);
   if (n && grow(&c->inb, &c->in_len, &c->in_cap, p, n) < 0) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return -1;
   }
-  if (c->in_len > H2_IN_MAX) {
+  if (in_have(c) > H2_IN_MAX) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
     return -1;
   }
@@ -2462,25 +2905,35 @@ void host_h2_idle(HostH2 *c) {
 }
 
 const uint8_t *host_h2_pending(const HostH2 *c, size_t *n) {
-  if (!c || !c->out_len) {
+  size_t live;
+  if (!c) {
     if (n) *n = 0;
     return NULL;
   }
-  if (n) *n = c->out_len;
-  return c->outb;
+  live = c->out_len - c->out_off;
+  if (!live) {
+    if (n) *n = 0;
+    return NULL;
+  }
+  if (n) *n = live;
+  return c->outb + c->out_off;
 }
 
 void host_h2_consume(HostH2 *c, size_t n) {
+  size_t live;
   if (!c) return;
-  if (n > c->out_len) n = c->out_len;
-  memmove(c->outb, c->outb + n, c->out_len - n);
-  c->out_len -= n;
+  live = c->out_len - c->out_off;
+  if (n > live) n = live;
+  c->out_off += n;
+  if (c->out_off != c->out_len) return;
+  c->out_off = 0;
+  c->out_len = 0;
   if (!c->goaway) (void)drive(c);
 }
 
 int host_h2_want_read(const HostH2 *c) {
   if (!c || c->goaway) return 0;
-  if (c->out_len >= H2_OUT_PAUSE) return 0;
+  if (out_live(c) >= H2_OUT_PAUSE) return 0;
   return 1;
 }
 

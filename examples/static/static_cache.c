@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__linux__)
@@ -29,6 +30,14 @@ struct Entry {
   size_t bytes;
   int refs;
   int stale;
+  /* Directory watch covers this path, and the identity and any
+     present sibling are regular files with one link, not symlinks.
+     Set at store time. entry_fresh may skip fstatat only when the
+     cache has been told to trust the watch. */
+  int covered;
+  /* Last identity check, monotonic milliseconds. A positive
+     revalidation interval uses this for a covered watch. */
+  uint64_t checked_ms;
   Entry *hash_next;
   Entry *lru_next;
   Entry *lru_prev;
@@ -43,6 +52,8 @@ struct StaticCache {
   int dirfd;
   int infd;
   int stat_check;
+  int trust_watch;
+  int revalidate_ms;
   size_t max_file;
   size_t max_bytes;
   size_t used;
@@ -435,10 +446,15 @@ static int same_file(int dirfd, const char *path, const StaticBlob *b) {
   return 1;
 }
 
-static int entry_fresh(StaticCache *c, Entry *e, int want_br, int want_gz) {
+static uint64_t mono_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+static int entry_stat_ok(StaticCache *c, Entry *e, int want_br, int want_gz) {
   char path[4096];
   size_t n;
-  if (!c->stat_check) return 1;
   if (!same_file(c->dirfd, e->rel, &e->id)) return 0;
   n = strlen(e->rel);
   if (n + 4 >= sizeof path) return 0;
@@ -452,6 +468,46 @@ static int entry_fresh(StaticCache *c, Entry *e, int want_br, int want_gz) {
     if (!same_file(c->dirfd, path, &e->gz)) return 0;
   }
   return 1;
+}
+
+/* 1 when now is still inside the last check's interval. *now_out is
+   set whenever the interval is positive. */
+static int interval_covers(StaticCache *c, Entry *e, uint64_t *now_out) {
+  uint64_t now;
+  if (c->revalidate_ms <= 0) return 0;
+  now = mono_ms();
+  if (now_out) *now_out = now;
+  return e->checked_ms && now >= e->checked_ms &&
+         now - e->checked_ms < (uint64_t)c->revalidate_ms;
+}
+
+static void stamp_check(Entry *e, uint64_t now) { e->checked_ms = now ? now : 1; }
+
+static int revalidate_now(StaticCache *c, Entry *e, int want_br, int want_gz, uint64_t now) {
+  if (!now) now = mono_ms();
+  if (!entry_stat_ok(c, e, want_br, want_gz)) return 0;
+  stamp_check(e, now);
+  return 1;
+}
+
+static int entry_fresh(StaticCache *c, Entry *e, int want_br, int want_gz) {
+  uint64_t now = 0;
+  if (!c->stat_check) return 1;
+  /* The serve path drains the watch before find. A covered entry has
+     no symlink and no extra link, so a local replace shows up as an
+     inotify event. Overflow drops the entry instead of leaving it
+     covered. Interval 0 trusts that watch until the fd is drained.
+     A positive interval also stats, at most once per interval, so a
+     filesystem that delivers no event cannot stay stale forever. */
+  if (c->trust_watch && e->covered && c->infd >= 0) {
+    if (c->revalidate_ms <= 0) return 1;
+    if (interval_covers(c, e, &now)) return 1;
+    return revalidate_now(c, e, want_br, want_gz, now);
+  }
+  /* Without a watch nothing reports a replace, so every lookup stats.
+     That keeps a replaced file visible on the next request on
+     platforms with no inotify. */
+  return entry_stat_ok(c, e, want_br, want_gz);
 }
 
 static void touch(StaticCache *c, Entry *e) {
@@ -528,6 +584,20 @@ void static_cache_poll(StaticCache *c) {
 #endif
 }
 
+int static_cache_inotify_fd(const StaticCache *c) {
+  if (!c || c->infd < 0) return -1;
+  return c->infd;
+}
+
+void static_cache_set_trust_watch(StaticCache *c, int on) {
+  if (c) c->trust_watch = on ? 1 : 0;
+}
+
+void static_cache_set_revalidate_ms(StaticCache *c, int ms) {
+  if (!c) return;
+  c->revalidate_ms = ms > 0 ? ms : 0;
+}
+
 int static_cache_find_enc(StaticCache *c, const char *rel, int want_br, int want_gz,
                           StaticHit *hit) {
   Entry *e;
@@ -548,6 +618,29 @@ int static_cache_find_enc(StaticCache *c, const char *rel, int want_br, int want
   return 1;
 }
 
+#if defined(__linux__)
+/* The path itself, not a followed symlink. One link, so a rewrite
+   through another directory name cannot change the inode quietly. */
+static int plain_nlink1(int dirfd, const char *path) {
+  struct stat st;
+  if (fstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW) < 0) return 0;
+  return S_ISREG(st.st_mode) && st.st_nlink == 1;
+}
+
+static int sibling_plain(int dirfd, const char *rel, const char *suf, int fd) {
+  char path[4096];
+  size_t n;
+  size_t sn;
+  if (fd < 0) return 1;
+  n = strlen(rel);
+  sn = strlen(suf);
+  if (n + sn + 1 > sizeof path) return 0;
+  memcpy(path, rel, n);
+  memcpy(path + n, suf, sn + 1);
+  return plain_nlink1(dirfd, path);
+}
+#endif
+
 int static_cache_store(StaticCache *c, const char *rel, int fd, const struct stat *id, int fd_br,
                        const struct stat *br, int fd_gz, const struct stat *gz, StaticHit *hit) {
   Entry *e;
@@ -559,9 +652,11 @@ int static_cache_store(StaticCache *c, const char *rel, int fd, const struct sta
   if (fd_br >= 0 && br && (br->st_size < 0 || (uint64_t)br->st_size > c->max_file)) return 0;
   if (fd_gz >= 0 && gz && (gz->st_size < 0 || (uint64_t)gz->st_size > c->max_file)) return 0;
 #if defined(__linux__)
+  int parents_ok = 0;
   if (c->infd >= 0) {
     int wr = watch_parents(c, rel);
-    if (wr == -2) {
+    if (wr == 0) parents_ok = 1;
+    else if (wr == -2) {
       watch_note_skip(c);
       if (!c->stat_check) return 0;
     } else if (wr < 0 && !c->stat_check) {
@@ -589,6 +684,14 @@ int static_cache_store(StaticCache *c, const char *rel, int fd, const struct sta
     return rc < 0 ? -1 : 0;
   }
   e->bytes = bytes;
+#if defined(__linux__)
+  if (parents_ok && plain_nlink1(c->dirfd, rel) && sibling_plain(c->dirfd, rel, ".br", fd_br) &&
+      sibling_plain(c->dirfd, rel, ".gz", fd_gz))
+    e->covered = 1;
+#endif
+  /* Store just read the file. The interval, when set, starts here
+     for a covered watch. */
+  stamp_check(e, mono_ms());
   if (bytes > c->max_bytes) {
     free((void *)e->id.p);
     free((void *)e->br.p);
@@ -652,6 +755,16 @@ void static_cache_test_overflow(StaticCache *c) {
   watch_reset(c);
   drain_inotify(c);
   (void)ensure_watch(c, "");
+#endif
+}
+
+void static_cache_test_disable_inotify(StaticCache *c) {
+  if (!c) return;
+#if defined(__linux__)
+  if (c->infd >= 0) close(c->infd);
+  c->infd = -1;
+#else
+  (void)c;
 #endif
 }
 

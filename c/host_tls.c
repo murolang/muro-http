@@ -172,20 +172,38 @@ static ssize_t tls_read(void *conn, uint8_t *dst, size_t cap) {
 
 static ssize_t tls_write(void *conn, const uint8_t *src, size_t n) {
   TlsConn *c = conn;
-  size_t put = 0;
-  int rc;
+  size_t done = 0;
   if (c->fatal) {
     errno = EPIPE;
     return -1;
   }
   if (n == 0) return 0;
+  /* Once, before the first call. A later failure is reported by
+     tls_fail. Clearing between a success and that failure would drop
+     the error the failure needs. */
   ERR_clear_error();
-  rc = SSL_write_ex(c->ssl, src, n, &put);
-  if (rc == 1) {
-    c->write_wants_read = 0;
-    return (ssize_t)put;
+  while (done < n) {
+    size_t put = 0;
+    int rc = SSL_write_ex(c->ssl, src + done, n - done, &put);
+    if (rc == 1) {
+      c->write_wants_read = 0;
+      if (put == 0) break;
+      done += put;
+      continue;
+    }
+    if (done > 0) {
+      /* The accepted prefix must not be written again. The caller
+         consumes it. WANT_* or a hard error applies to the rest. */
+      (void)tls_fail(c, rc, 1);
+      return (ssize_t)done;
+    }
+    return tls_fail(c, rc, 1);
   }
-  return tls_fail(c, rc, 1);
+  if (done == 0) {
+    errno = EAGAIN;
+    return -1;
+  }
+  return (ssize_t)done;
 }
 
 /* Bytes already taken off the socket that the next read returns.
@@ -295,6 +313,16 @@ static int tls_attach(MuroHttpConfig *cfg, SSL_CTX_alpn_select_cb_func alpn) {
      5-octet header read and a body read per record. tls_pending
      reports what stays buffered. */
   SSL_CTX_set_read_ahead(ctx, 1);
+  /* TLS 1.3: AES-128-GCM first. AES-256-GCM and ChaCha20 stay
+     available. Server preference is already set above. TLS 1.2
+     keeps the OpenSSL default cipher list. */
+  if (SSL_CTX_set_ciphersuites(
+          ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256") !=
+      1) {
+    log_ssl("ciphersuites", NULL);
+    SSL_CTX_free(ctx);
+    return -1;
+  }
   if (SSL_CTX_use_certificate_chain_file(ctx, cfg->tls_cert) != 1) {
     log_ssl("cannot load certificate", cfg->tls_cert);
     SSL_CTX_free(ctx);

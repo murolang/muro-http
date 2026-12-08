@@ -223,12 +223,45 @@ static void stat_from_blob(struct stat *st, const StaticBlob *b) {
 #endif
 }
 
+static void cache_watch_cb(void *user) {
+  (void)user;
+  if (cache) static_cache_poll(cache);
+}
+
+/* The inotify fd is armed on the worker poll. A repeat in the same
+   serve does not call epoll and does not read the fd. The first arm
+   drains events already queued, then find may trust a covered entry.
+   Trust still restats at most once per second, so a change the watch
+   does not report is seen within that second when the file's device,
+   inode, mtime or size changes. If the poll cannot
+   watch the fd, every request still drains it and find revalidates.
+   If no inotify fd exists, every lookup revalidates. A replace that lands while one connection is being
+   read is applied on the next return to the poll, before later
+   sockets are served. */
 static void cache_touch(void) {
-  if (cache) {
-    static_cache_poll(cache);
+  int fd;
+  int rc;
+  if (!cache) {
+    if (static_cache_open(&cache, dirfd_root, (size_t)1 << 20, (size_t)32 << 20) < 0) cache = NULL;
+  }
+  if (!cache) return;
+  fd = static_cache_inotify_fd(cache);
+  if (fd < 0) {
+    static_cache_set_trust_watch(cache, 0);
+    static_cache_set_revalidate_ms(cache, 1000);
     return;
   }
-  if (static_cache_open(&cache, dirfd_root, (size_t)1 << 20, (size_t)32 << 20) < 0) cache = NULL;
+  rc = muro_http_watch_fd(fd, cache_watch_cb, NULL);
+  if (rc >= 0) {
+    if (rc > 0) {
+      static_cache_poll(cache);
+      static_cache_set_trust_watch(cache, 1);
+      static_cache_set_revalidate_ms(cache, 1000);
+    }
+    return;
+  }
+  static_cache_set_trust_watch(cache, 0);
+  static_cache_poll(cache);
 }
 
 static int hdr_add(size_t *n, const char *s) {

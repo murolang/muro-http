@@ -388,14 +388,15 @@ static void test_streams_cap(int max) {
 
 static int memo_status = 200;
 static const char *memo_body = "hello\n";
+static const char *memo_headers = "content-type: text/plain\r\n";
 
 /* Answers with the request path as the body, or memo_body when the
    path is "/". */
 static int memo_handle(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   (void)user;
   resp->status = memo_status;
-  resp->headers = "content-type: text/plain\r\n";
-  resp->headers_len = strlen(resp->headers);
+  resp->headers = memo_headers;
+  resp->headers_len = strlen(memo_headers);
   if (req->path.n == 1) {
     resp->body = (const uint8_t *)memo_body;
     resp->body_len = strlen(memo_body);
@@ -555,7 +556,8 @@ static void test_response_memo(void) {
   uint8_t first[256];
   size_t first_n;
   char d0[30], d1[30];
-  static const uint8_t len8[] = {0x0f, 0x0d, 0x01, '8'};
+  /* Incremental indexing of static name 28 (content-length), value "8". */
+  static const uint8_t len8[] = {0x5c, 0x01, '8'};
   HostH2 *c = memo_conn();
   CHECK(c != NULL, "alloc");
   if (!c) return;
@@ -734,8 +736,8 @@ static void test_encoder_table_size_update(void) {
   CHECK(h && hn == warm_n && memcmp(h, warm, hn) == 0, "unchanged settings rewrote the block");
 
   /* A lower cap: one size update, then the same field octets (256
-     still holds the date and content-type entries). The memo must
-     not send the warmed block as-is. */
+     still holds date, content-type, and content-length). The memo
+     must not send the warmed block as-is. */
   CHECK(send_table_size(c, 256) == 0, "settings 256");
   CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after lower");
   h = resp_block(p, n, 7, &hn);
@@ -940,6 +942,397 @@ static int t_find(const TFld *f, int nf, const char *name, const char *value) {
   for (k = 0; k < nf; k++)
     if (strcmp(f[k].n, name) == 0 && (!value || strcmp(f[k].v, value) == 0)) return 1;
   return 0;
+}
+
+/* Two responses with the repeated static fields. An independent
+   decoder (this file's RFC 7541 table, not the encoder) must recover
+   the same fields from both blocks. The second block indexes the
+   repeated values, and leaves set-cookie and authorization literal. */
+static void test_response_index_roundtrip(void) {
+  static const char *extra =
+      "content-type: text/css\r\n"
+      "content-encoding: br\r\n"
+      "vary: accept-encoding\r\n"
+      "cache-control: public\r\n"
+      "etag: \"abc\"\r\n"
+      "last-modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n"
+      "server: muro\r\n"
+      "accept-ranges: bytes\r\n"
+      "x-content-type-options: nosniff\r\n"
+      "set-cookie: a=b\r\n"
+      "authorization: secret\r\n";
+  static const char *names[] = {
+      ":status", "content-type", "content-encoding", "vary", "cache-control", "etag",
+      "last-modified", "server", "accept-ranges", "x-content-type-options", "set-cookie",
+      "authorization", "content-length", "date"};
+  static const char *vals[] = {
+      "200", "text/css", "br", "accept-encoding", "public", "\"abc\"",
+      "Mon, 01 Jan 2024 00:00:00 GMT", "muro", "bytes", "nosniff", "a=b", "secret", "6", NULL};
+  const uint8_t *p, *h1, *h2;
+  size_t n, n1 = 0, n2 = 0;
+  TDec td;
+  TFld f1[16], f2[16];
+  int nf1 = 0, nf2 = 0, i;
+  const char *saved = memo_headers;
+  HostH2 *c;
+  memo_headers = extra;
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) {
+    memo_headers = saved;
+    return;
+  }
+  t_init(&td);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "first");
+  h1 = resp_block(p, n, 1, &n1);
+  CHECK(h1 && t_decode(&td, h1, n1, f1, 16, &nf1) == 0, "first decode");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "second");
+  h2 = resp_block(p, n, 3, &n2);
+  CHECK(h2 && t_decode(&td, h2, n2, f2, 16, &nf2) == 0, "second decode");
+  CHECK(nf1 == 14 && nf2 == 14, "field counts %d %d", nf1, nf2);
+  for (i = 0; i < 14; i++) {
+    CHECK(t_find(f1, nf1, names[i], vals[i]) && t_find(f2, nf2, names[i], vals[i]),
+          "field %s", names[i]);
+  }
+  CHECK(h2 && n2 < n1, "second block is not smaller (%zu vs %zu)", n2, n1);
+  CHECK(h2 && !contains(h2, n2, "text/css") && !contains(h2, n2, "nosniff") &&
+            !contains(h2, n2, "accept-encoding") && contains(h2, n2, "a=b") &&
+            contains(h2, n2, "secret"),
+        "second block indexing");
+  host_h2_free(c);
+  memo_headers = saved;
+}
+
+/* A new field in the middle of a block shifts indexes the decoder
+   has already applied. Later fields must name the entries from
+   before that insert. */
+static void test_index_shift(void) {
+  const char *saved = memo_headers;
+  const uint8_t *p, *h;
+  size_t n, hn = 0;
+  TDec td;
+  TFld f[16];
+  int nf = 0, nlen = 0, i;
+  HostH2 *c;
+  memo_headers = "content-type: text/plain\r\n";
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) {
+    memo_headers = saved;
+    return;
+  }
+  t_init(&td);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm");
+  h = resp_block(p, n, 1, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "warm decode");
+  memo_headers = "content-type: text/plain\r\netag: \"abc\"\r\n";
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "shifted");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "shifted decode");
+  for (i = 0; i < nf; i++)
+    if (strcmp(f[i].n, "content-length") == 0) nlen++;
+  CHECK(nlen == 1 && t_find(f, nf, "content-length", "6") && t_find(f, nf, "etag", "\"abc\"") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "date", NULL),
+        "shifted fields len=%d nf=%d", nlen, nf);
+  host_h2_free(c);
+  memo_headers = saved;
+}
+
+/* Distinct indexed values past the 4096-byte encoder cap. The
+   independent decoder must accept every block, stay within the cap,
+   drop the oldest value, and still hold the newest. */
+static void test_encoder_evict_under_cap(void) {
+  enum { N = 70, VLEN = 40 };
+  char line[128];
+  char val[VLEN + 1];
+  char first[VLEN + 1], last[VLEN + 1];
+  const char *saved = memo_headers;
+  const uint8_t *p, *h;
+  size_t n, hn;
+  HostH2 *c;
+  TDec td;
+  int i, k, saw_first = 0, saw_last = 0;
+  memset(first, 0, sizeof first);
+  memset(last, 0, sizeof last);
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  t_init(&td);
+  for (i = 0; i < N; i++) {
+    TFld f[16];
+    int nf = 0, rc;
+    char num[8];
+    int nl;
+    memset(val, 'x', VLEN);
+    val[VLEN] = 0;
+    nl = snprintf(num, sizeof num, "%02d", i);
+    CHECK(nl == 2, "value tag");
+    memcpy(val, num, 2);
+    if (i == 0) memcpy(first, val, sizeof val);
+    if (i == N - 1) memcpy(last, val, sizeof val);
+    snprintf(line, sizeof line, "cache-control: %s\r\ncontent-type: text/plain\r\n", val);
+    memo_headers = line;
+    hn = 0;
+    CHECK(send_block(c, (uint32_t)(2 * i + 1), GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0,
+          "response %d", i);
+    h = resp_block(p, n, (uint32_t)(2 * i + 1), &hn);
+    rc = h ? t_decode(&td, h, hn, f, 16, &nf) : -1;
+    CHECK(rc == 0 && t_find(f, nf, "cache-control", val), "decode %d rc %d", i, rc);
+    CHECK(td.size <= td.cap && td.cap <= 4096, "table %zu over cap %zu", td.size, td.cap);
+  }
+  for (k = 0; k < td.ne; k++) {
+    if (strcmp(td.e[k].n, "cache-control") != 0) continue;
+    if (strcmp(td.e[k].v, first) == 0) saw_first = 1;
+    if (strcmp(td.e[k].v, last) == 0) saw_last = 1;
+  }
+  CHECK(!saw_first, "oldest cache-control still indexed");
+  CHECK(saw_last, "newest cache-control was evicted");
+  CHECK(td.ne > 1 && td.size + 85 > 4096, "table not filled (size %zu entries %d)", td.size, td.ne);
+  host_h2_free(c);
+  memo_headers = saved;
+}
+
+/* After the date rolls, the next response of a cached shape must still
+   decode. The date insert shifts dynamic indexes; the memo is patched
+   rather than rebuilt. */
+static void test_date_roll_memo(void) {
+  const uint8_t *p, *h;
+  size_t n, hn = 0;
+  char d0[30], d1[30];
+  TDec td;
+  TFld f[16];
+  int nf = 0;
+  HostH2 *c;
+  memo_headers = "content-type: text/plain\r\n";
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  t_init(&td);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm");
+  h = resp_block(p, n, 1, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "warm decode");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "store decode");
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "rolled");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, "date", d1) &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6"),
+        "rolled decode");
+  host_date_fill(d0);
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "patched");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(memcmp(d0, d1, 29) == 0, "date rolled again");
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, "date", d1) &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, ":status", "200"),
+        "patched decode");
+  CHECK(host_h2_test_rs_hits() == 1, "patched response was not a memo hit (%u)",
+        host_h2_test_rs_hits());
+  host_h2_free(c);
+}
+
+/* SETTINGS_HEADER_TABLE_SIZE 0, and a drop to 64 then a raise to
+   4096, both evict. The next blocks must decode as the new table,
+   including the block after the size update has been sent. */
+static void test_table_size_memo_decodes(void) {
+  static const uint8_t zero[] = {0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
+  uint8_t b[64];
+  const uint8_t *p, *h;
+  size_t n, hn = 0, len;
+  TDec td;
+  TFld f[16];
+  int nf = 0;
+  HostH2 *c;
+  memo_status = 200;
+  memo_body = "hello\n";
+  memo_headers = "content-type: text/plain\r\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store");
+  host_h2_consume(c, n);
+  len = put_frame(b, sizeof b, 4, 0, 0, zero, sizeof zero);
+  CHECK(host_h2_input(c, b, len) == 0, "settings 0");
+  t_init(&td);
+  t_setting(&td, 0);
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after empty");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6"),
+        "empty table decode");
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after the update was sent");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "date", NULL),
+        "second block after the table was emptied");
+  host_h2_free(c);
+
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm again");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store again");
+  CHECK(send_table_size(c, 64) == 0, "settings 64");
+  CHECK(send_table_size(c, 4096) == 0, "settings 4096");
+  t_init(&td);
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after lower-then-raise");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6"),
+        "lower-then-raise decode");
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after the size updates");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(h && (h[0] & 0xe0) != 0x20 && t_decode(&td, h, hn, f, 16, &nf) == 0 &&
+            t_find(f, nf, ":status", "200") && t_find(f, nf, "content-type", "text/plain"),
+        "block after the size updates");
+  host_h2_free(c);
+}
+
+/* A planted Huffman literal cannot be rewritten when the date is
+   inserted. That failure drops every memo. The next blocks are
+   encoded again and decode; the planted octets are not sent. */
+static void test_huffman_memo_dropped(void) {
+  static const uint8_t poison[] = {0x00, 0x81, 0x1f, 0x81, 0x1f, 0xbe};
+  const char *mark = "\x81\x1f\x81\x1f";
+  const uint8_t *p, *h;
+  size_t n, hn = 0;
+  char d0[30], d1[30];
+  TDec td;
+  TFld f[16];
+  int nf = 0;
+  HostH2 *c;
+  memo_headers = "content-type: text/plain\r\n";
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  t_init(&td);
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm 200");
+  h = resp_block(p, n, 1, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "warm 200 decode");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store 200");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "store 200 decode");
+  memo_status = 404;
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store 404");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "404"),
+        "store 404 decode");
+  CHECK(host_h2_test_replace_rs(c, 404, "6", memo_headers, strlen(memo_headers), poison,
+                                sizeof poison) == 0,
+        "plant Huffman memo");
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  memo_status = 200;
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "date insert");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "date", d1),
+        "date insert decode");
+  host_date_fill(d0);
+  CHECK(memcmp(d0, d1, 29) == 0, "date rolled again");
+  memo_status = 404;
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 9, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after drop");
+  h = resp_block(p, n, 9, &hn);
+  CHECK(host_h2_test_rs_hits() == 0, "Huffman memo was reused (%u)", host_h2_test_rs_hits());
+  CHECK(h && !contains(h, hn, mark), "planted Huffman bytes were sent");
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "404") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6") &&
+            t_find(f, nf, "date", d1),
+        "dropped memo re-encoded");
+  memo_status = 200;
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 11, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "sibling after drop");
+  h = resp_block(p, n, 11, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "date", d1),
+        "sibling after a Huffman drop");
+  host_h2_free(c);
+  memo_status = 200;
+  memo_body = "hello\n";
+  memo_headers = "content-type: text/plain\r\n";
+}
+
+/* The planted literal sits on the shape whose date rolls. That
+   response must not copy it. The memo is dropped, the roll is
+   encoded fresh and stored, and the next response is a hit. */
+static void test_huffman_memo_date_roll(void) {
+  static const uint8_t poison[] = {0x00, 0x81, 0x1f, 0x81, 0x1f, 0xbe};
+  const char *mark = "\x81\x1f\x81\x1f";
+  const uint8_t *p, *h;
+  size_t n, hn = 0;
+  char d0[30], d1[30];
+  TDec td;
+  TFld f[16];
+  int nf = 0;
+  HostH2 *c;
+  memo_headers = "content-type: text/plain\r\n";
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  t_init(&td);
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm");
+  h = resp_block(p, n, 1, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "warm decode");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "store decode");
+  CHECK(host_h2_test_replace_rs(c, 200, "6", memo_headers, strlen(memo_headers), poison,
+                                sizeof poison) == 0,
+        "plant Huffman memo");
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "rolled");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(host_h2_test_rs_hits() == 0, "Huffman memo was reused on the roll (%u)",
+        host_h2_test_rs_hits());
+  CHECK(h && !contains(h, hn, mark), "planted Huffman bytes were sent");
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6") &&
+            t_find(f, nf, "date", d1),
+        "rolled decode");
+  host_date_fill(d0);
+  CHECK(memcmp(d0, d1, 29) == 0, "date rolled again");
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after the drop");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(h && !contains(h, hn, mark), "planted Huffman bytes were sent after the drop");
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6") &&
+            t_find(f, nf, "date", d1),
+        "re-memoized response");
+  CHECK(host_h2_test_rs_hits() == 1, "fresh encode did not re-memoize (%u)",
+        host_h2_test_rs_hits());
+  host_h2_free(c);
+  memo_status = 200;
+  memo_body = "hello\n";
+  memo_headers = "content-type: text/plain\r\n";
 }
 
 /* Decodes every HEADERS block in p, in the order written, on td.
@@ -1831,6 +2224,13 @@ int main(void) {
   test_response_memo();
   test_response_memo_table_size();
   test_encoder_table_size_update();
+  test_response_index_roundtrip();
+  test_index_shift();
+  test_encoder_evict_under_cap();
+  test_date_roll_memo();
+  test_table_size_memo_decodes();
+  test_huffman_memo_dropped();
+  test_huffman_memo_date_roll();
   test_header_order();
   test_header_order_size_update();
   test_header_order_reset();

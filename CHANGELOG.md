@@ -1,6 +1,53 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 - 2026-12-07
+
+No breaking changes. Everything below is additive or internal, so a
+caller needs no change.
+
+- HTTP/2 response header fields are indexed in the HPACK dynamic
+  table. This is visible on the wire: a client now receives repeated
+  `content-type`, `content-encoding`, `vary`, `cache-control`,
+  `etag`, `last-modified`, `server`, `accept-ranges`,
+  `x-content-type-options`, `content-length` and `date` fields as
+  dynamic table references, typically one octet each (an index above
+  127 takes more), after the first response on a connection. Before,
+  `content-type` and `date` were already indexed this way, and the
+  other fields listed here were literals. `set-cookie`,
+  `cookie` and `authorization` stay literals that are never
+  indexed. A conforming decoder needs no change. On the static
+  HTTP/2 profile h2load reports header space savings of 96.16%,
+  where the previous encoding gave about 40.7%.
+- The HTTP/2 host keeps one response header block per header shape
+  (status, content length text and extra fields), 64 shapes per
+  connection, and stores the block without `date`. A response whose
+  shape is stored copies the block and appends the date as one
+  indexed octet. When a new date is the only new dynamic table entry
+  and nothing is evicted, the stored blocks have their dynamic
+  indexes moved up by one, so the other shapes stay valid. Otherwise
+  the stored blocks are dropped. A changed
+  `SETTINGS_HEADER_TABLE_SIZE`, a pending dynamic table size update
+  or a stored block that cannot be rewritten (a Huffman-coded string
+  literal) also drops them, and a stored block is never reused after
+  that. On the static profile 91.6% of encodes hit a stored block.
+- `tls_write` calls `SSL_write_ex` until the span is accepted or a
+  call fails, and returns the accepted prefix when a later call
+  fails, so a partial TLS record no longer ends a write early.
+- The HTTP/2 host advances a cursor over its output buffer after a
+  partial write and over its input buffer after parsing, instead of
+  moving the remaining bytes with `memmove` each time. A buffer is
+  compacted only when the next append would pass its allocation.
+  The pump does not start another frame while earlier output is
+  still unwritten.
+- New public function `muro_http_watch_fd(fd, fn, user)` in
+  `muro_http.h` adds one extra file descriptor to a worker's poll.
+  `fn` runs when the fd is readable, and also when a full event
+  batch could have hidden it, before sockets in that batch are
+  served. The host does not close the fd. It returns 1 when the call
+  armed the fd, 0 when this serve already watches that fd and
+  callback, and -1 outside `muro_http_serve` or when the poll
+  rejects the fd. The static cache uses it to drain its inotify
+  fd from the event loop instead of reading it on every request.
 
 - `c/muro-arena` stays up when it is PID 1 of a container. Each
   listener group recorded its parent's death with
@@ -10,6 +57,10 @@
   once and the container stopped with status 1 and no output. The
   supervisor now saves its own PID before it forks, and a listener
   exits only when `getppid()` differs from that saved PID.
+- TLS 1.3 prefers `TLS_AES_128_GCM_SHA256`, then
+  `TLS_AES_256_GCM_SHA384`, then `TLS_CHACHA20_POLY1305_SHA256`.
+  The server suite order is used. TLS 1.2 keeps the OpenSSL default
+  cipher list.
 
 - Static files keep a process-local cache of each file up to 1 MiB
   and of its `.br` and `.gz` siblings, bounded to 32 MiB in that
@@ -17,7 +68,27 @@
   A lookup revalidates the resolved identity (device, inode, mtime,
   size), so a symlink retarget or a hard-link replace is a miss.
   A hit is up to three `fstatat` calls; a sibling is skipped when the
-  request did not accept that encoding. An inotify queue overflow
+  request did not accept that encoding. When the directory watch
+  covers the entry (regular files, one link, not symlinks) the
+  server trusts the watch and skips those calls until one second
+  has passed since the last check. At the end of that interval the
+  entry is checked again by comparing the device, inode, mtime (to
+  the nanosecond the filesystem keeps) and size of the file and of
+  each encoding in use. A change that alters one of those fields,
+  such as a replace made through a filesystem that sends no inotify
+  event, is therefore served fresh within one second. A rewrite that
+  keeps all four fields is not caught by the interval: the same size
+  with an mtime set back to its old value, or a rewrite inside one
+  mtime tick on a filesystem with coarse timestamps. A local
+  watched file still drops from the cache on its inotify event. An
+  interval of 0 trusts the watch until it is drained and does not
+  check on a timer. The inotify fd is
+  drained when the worker poll reports it readable, and when an
+  event batch is full, before sockets in that batch are served.
+  A symlink, a link
+  count above 1, and an entry whose watch could not be armed still
+  use `fstatat` on every lookup. When no inotify fd can be opened,
+  every lookup uses `fstatat`. An inotify queue overflow
   drops every entry and every watch, then re-arms the root watch.
   A nameless directory event is ignored and does not read the event
   name.

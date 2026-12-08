@@ -226,6 +226,58 @@ static Server *live_sv;
 static int io_depth;
 static int io_skip[8];
 
+/* Extra fd the application asked this worker to poll. The static
+   cache registers its inotify fd on the first request, which is
+   after fork, so each worker has its own. This is not a connection
+   and is not closed here. */
+static int watch_extra_fd = -1;
+static void (*watch_extra_fn)(void *);
+static void *watch_extra_user;
+
+/* 1 when this call armed the fd, 0 when this serve already watches
+   the same fd and callback, -1 outside a serve or if the poll
+   rejects the fd. A repeat in the same serve does not call epoll. */
+int muro_http_watch_fd(int fd, void (*fn)(void *), void *user) {
+  Server *sv = live_sv;
+  if (!sv || !sv->pq || fd < 0 || !fn) return -1;
+  if (watch_extra_fd == fd && watch_extra_fn == fn && watch_extra_user == user) return 0;
+  /* Arm the new fd first. If the poll rejects it, the old fd stays
+     watched and watch_extra_* is unchanged. */
+  if (host_poll_watch(sv->pq, fd, 1, 0) < 0) return -1;
+  if (watch_extra_fd >= 0 && watch_extra_fd != fd)
+    (void)host_poll_watch(sv->pq, watch_extra_fd, 0, 0);
+  watch_extra_fd = fd;
+  watch_extra_fn = fn;
+  watch_extra_user = user;
+  return 1;
+}
+
+/* Drain the extra fd before sockets in this batch. The wait returns
+   at most 32 events, so a full batch can hide the fd. A level
+   triggered watch would then keep missing a queued event. A full
+   batch drains too. */
+static void take_extra_watch(const HostEv *evs, int n) {
+  int i;
+  if (watch_extra_fd < 0 || !watch_extra_fn || n <= 0) return;
+  if (n >= 32) {
+    watch_extra_fn(watch_extra_user);
+    return;
+  }
+  for (i = 0; i < n; i++) {
+    if (!evs[i].timer && evs[i].fd == watch_extra_fd) {
+      watch_extra_fn(watch_extra_user);
+      return;
+    }
+  }
+}
+
+static void clear_extra_watch(Server *sv) {
+  if (watch_extra_fd >= 0 && sv && sv->pq) (void)host_poll_watch(sv->pq, watch_extra_fd, 0, 0);
+  watch_extra_fd = -1;
+  watch_extra_fn = NULL;
+  watch_extra_user = NULL;
+}
+
 static int slice_in(const MuroHttpRequest *req, const uint8_t *p) {
   size_t i;
   if (!req || !req->buf || !p) return 0;
@@ -2779,6 +2831,7 @@ int host_io_once(int watch_fd) {
     return -1;
   }
   note_drain(sv);
+  take_extra_watch(evs, n);
   for (i = 0; i < n; i++) {
     Slot *s;
     if (body && evs[i].fd == watch_fd &&
@@ -2851,6 +2904,9 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   stop_wake = -1;
   io_depth = 0;
   live_sv = NULL;
+  watch_extra_fd = -1;
+  watch_extra_fn = NULL;
+  watch_extra_user = NULL;
   memset(&sv, 0, sizeof sv);
   sv.listen_fd = -1;
   sv.wake_r = -1;
@@ -2983,6 +3039,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
     }
     if (sv.fatal) break;
     if (stop_flag) begin_drain(&sv);
+    take_extra_watch(evs, n);
     for (i = 0; i < n; i++) {
       Slot *s;
       if (sv.fatal) break;
@@ -3023,6 +3080,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   if (sv.fatal) rc = -1;
   live_sv = NULL;
 out:
+  clear_extra_watch(&sv);
   host_gzip_shutdown();
   {
     int wr = (int)stop_wake;

@@ -262,4 +262,12 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg);
    non-zero status stops the pool. */
 int muro_http_serve(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *user);
 
+/* Watch fd on this worker's poll. fn runs when the fd is readable,
+   and also when a full event batch could have hidden it, before
+   sockets in that batch are served. The host does not close fd.
+   1 if this call armed it, 0 if this serve already watches the same
+   fd and callback, -1 outside muro_http_serve or if the poll rejects
+   the fd. A repeat in the same serve does not call epoll. */
+int muro_http_watch_fd(int fd, void (*fn)(void *), void *user);
+
 #endif

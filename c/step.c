@@ -48,8 +48,8 @@ enum {
   /* Header block cap of this handwritten reference step only. It is
      fixed at 16384 unless c/step.c is edited, and it is independent of
      headerLimit and bodyLimit in priv/muro/http/limits.muro. The
-     default production step, c/step_book.c, uses headerLimit. which 6
-     is 414. which 7 is 431. which 2 is 501. which 0 is 400. */
+     default production step, c/step_book.c, uses headerLimit.
+     Its which codes: 6 is 414, 7 is 431, 2 is 501, 0 is 400. */
   HDR_CAP = 16384
 };
 

@@ -631,6 +631,11 @@ def idle_progress_and_backpressure(binary):
                         break
                 except socket.timeout:
                     pass
+                except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                    # The server closed with unread octets, which is a
+                    # RST on some platforms. That is a close.
+                    closed = True
+                    break
                 time.sleep(0.05)
             s.close()
             expect(closed, "max_request trickle was not closed")

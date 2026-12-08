@@ -431,6 +431,141 @@ static void test_watch_cap(int dfd) {
 }
 #endif
 
+#if defined(__linux__)
+static void test_trust_plain(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(write_at(dfd, "cov.txt", "old", 3) == 0, "write cov");
+  CHECK(write_at(dfd, "cov.txt.br", "B", 1) == 0, "write cov br");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(store_pair(c, dfd, "cov.txt", &hit) == 1, "store cov");
+  static_cache_release(hit.hold);
+  static_cache_set_trust_watch(c, 1);
+  CHECK(write_at(dfd, "cov.txt", "newer", 5) == 0, "rewrite cov");
+  CHECK(static_cache_find(c, "cov.txt", &hit) == 1, "trusted hit before poll");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "old", 3) == 0, "trusted bytes stay");
+  static_cache_release(hit.hold);
+  CHECK(write_at(dfd, "cov.txt.br", "BB", 2) == 0, "rewrite cov br");
+  CHECK(static_cache_find(c, "cov.txt", &hit) == 1, "trusted sibling before poll");
+  CHECK(hit.br.n == 1 && hit.br.p[0] == 'B', "trusted sibling bytes");
+  static_cache_release(hit.hold);
+  static_cache_poll(c);
+  CHECK(static_cache_find(c, "cov.txt", &hit) == 0, "poll drops the covered entry");
+  static_cache_close(c);
+  unlinkat(dfd, "cov.txt", 0);
+  unlinkat(dfd, "cov.txt.br", 0);
+}
+
+static void test_trust_symlink(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(write_at(dfd, "ts1.txt", "AAA", 3) == 0, "ts1");
+  CHECK(write_at(dfd, "ts2.txt", "BBB", 3) == 0, "ts2");
+  CHECK(symlinkat("ts1.txt", dfd, "tslink.txt") == 0, "tslink");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(store_pair(c, dfd, "tslink.txt", &hit) == 1, "store tslink");
+  static_cache_release(hit.hold);
+  static_cache_set_trust_watch(c, 1);
+  CHECK(unlinkat(dfd, "tslink.txt", 0) == 0, "unlink tslink");
+  CHECK(symlinkat("ts2.txt", dfd, "tslink.txt") == 0, "retarget tslink");
+  CHECK(static_cache_find(c, "tslink.txt", &hit) == 0, "symlink still stats");
+  static_cache_close(c);
+  unlinkat(dfd, "tslink.txt", 0);
+  unlinkat(dfd, "ts1.txt", 0);
+  unlinkat(dfd, "ts2.txt", 0);
+}
+
+/* Covered, trust on, watch fd never drained. Inside the interval the
+   stale bytes stay. Once the interval has passed, find drops the
+   entry and a new store serves the replaced file. */
+static void test_trust_revalidate_bound(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  int i;
+  int missed = 0;
+  CHECK(write_at(dfd, "bnd.txt", "old", 3) == 0, "write bnd");
+  CHECK(write_at(dfd, "bnd.txt.br", "B", 1) == 0, "write bnd br");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  static_cache_set_trust_watch(c, 1);
+  static_cache_set_revalidate_ms(c, 60000);
+  CHECK(store_pair(c, dfd, "bnd.txt", &hit) == 1, "store bnd");
+  static_cache_release(hit.hold);
+  CHECK(write_at(dfd, "bnd.txt", "newer", 5) == 0, "rewrite bnd");
+  CHECK(static_cache_find(c, "bnd.txt", &hit) == 1, "inside the interval");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "old", 3) == 0, "interval keeps covered bytes");
+  static_cache_release(hit.hold);
+  static_cache_set_revalidate_ms(c, 20);
+  for (i = 0; i < 10 && !missed; i++) {
+    struct timespec req;
+    req.tv_sec = 0;
+    req.tv_nsec = 30L * 1000L * 1000L;
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) {
+    }
+    if (static_cache_find(c, "bnd.txt", &hit) == 0) missed = 1;
+    else {
+      CHECK(hit.id.n == 3, "still old before the interval");
+      static_cache_release(hit.hold);
+    }
+  }
+  CHECK(missed, "replace visible once the interval passes, watch not drained");
+  CHECK(store_pair(c, dfd, "bnd.txt", &hit) == 1, "store fresh");
+  CHECK(hit.id.n == 5 && memcmp(hit.id.p, "newer", 5) == 0, "fresh bytes");
+  static_cache_release(hit.hold);
+  static_cache_close(c);
+  unlinkat(dfd, "bnd.txt", 0);
+  unlinkat(dfd, "bnd.txt.br", 0);
+}
+
+static void test_trust_hardlink(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(mkdirat(dfd, "away3", 0755) == 0 || errno == EEXIST, "mkdir away3");
+  CHECK(write_at(dfd, "th.txt", "AAA", 3) == 0, "th");
+  CHECK(linkat(dfd, "th.txt", dfd, "away3/th2.txt", 0) == 0, "second link");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  CHECK(store_pair(c, dfd, "th.txt", &hit) == 1, "store th");
+  static_cache_release(hit.hold);
+  static_cache_set_trust_watch(c, 1);
+  CHECK(write_at(dfd, "away3/th2.txt", "BBBB", 4) == 0, "rewrite via link");
+  CHECK(static_cache_find(c, "th.txt", &hit) == 0, "nlink above 1 still stats");
+  static_cache_close(c);
+  unlinkat(dfd, "th.txt", 0);
+  unlinkat(dfd, "away3/th2.txt", 0);
+  unlinkat(dfd, "away3", AT_REMOVEDIR);
+}
+#endif
+
+static void test_revalidate_interval(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(write_at(dfd, "rv.txt", "old", 3) == 0, "write rv");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  static_cache_test_disable_inotify(c);
+  static_cache_set_revalidate_ms(c, 60000);
+  CHECK(store_pair(c, dfd, "rv.txt", &hit) == 1, "store rv");
+  static_cache_release(hit.hold);
+  CHECK(write_at(dfd, "rv.txt", "newer", 5) == 0, "rewrite rv");
+  CHECK(static_cache_find(c, "rv.txt", &hit) == 0, "no watch ignores the interval");
+  static_cache_set_revalidate_ms(c, 0);
+  CHECK(static_cache_find(c, "rv.txt", &hit) == 0, "interval 0 stats");
+  static_cache_close(c);
+  unlinkat(dfd, "rv.txt", 0);
+}
+
+static void test_no_watch_stats_immediately(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  CHECK(write_at(dfd, "nw.txt", "old", 3) == 0, "write nw");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  static_cache_test_disable_inotify(c);
+  CHECK(store_pair(c, dfd, "nw.txt", &hit) == 1, "store nw");
+  static_cache_release(hit.hold);
+  CHECK(write_at(dfd, "nw.txt", "newer", 5) == 0, "rewrite nw");
+  CHECK(static_cache_find(c, "nw.txt", &hit) == 0, "default interval stats");
+  static_cache_close(c);
+  unlinkat(dfd, "nw.txt", 0);
+}
+
 static void rm_tree(int dfd) {
   unlinkat(dfd, "a.txt", 0);
   unlinkat(dfd, "a.txt.br", 0);
@@ -476,9 +611,15 @@ int main(void) {
   test_find_enc_skips_sibling(dfd);
   test_forced_stat_check(dfd);
   test_nameless_attrib(dfd);
+  test_revalidate_interval(dfd);
+  test_no_watch_stats_immediately(dfd);
 #if defined(__linux__)
   test_watch_cap(dfd);
   test_overflow_dir_replace(dfd);
+  test_trust_plain(dfd);
+  test_trust_revalidate_bound(dfd);
+  test_trust_symlink(dfd);
+  test_trust_hardlink(dfd);
 #endif
   rm_tree(dfd);
   close(dfd);

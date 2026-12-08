@@ -59,6 +59,10 @@ void host_h2_test_fail_resp(int n);
 int host_h2_test_fail_resp_left(void);
 void host_h2_test_reset_hits(void);
 unsigned host_h2_test_rs_hits(void);
+/* Replace the stored block of one response shape. 0 if a live memo
+   matched, -1 if none did. The generation is left alone. */
+int host_h2_test_replace_rs(HostH2 *c, int status, const char *len, const char *extra,
+                            size_t extra_len, const uint8_t *blk, size_t n);
 #endif
 
 #endif
