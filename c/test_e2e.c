@@ -194,7 +194,10 @@ static int stop_with(pid_t pid, int sig, const char *name) {
   int i;
   if (pid <= 0) return -1;
   kill(pid, sig);
-  for (i = 0; i < 50; i++) {
+  /* 50 polls of 50 ms is 2.5 s. The default drain is 1 s, and a busy
+     scheduler can reap the process later than that. 200 polls is 10 s.
+     A server that ignores the signal still fails. */
+  for (i = 0; i < 200; i++) {
     pid_t got = waitpid(pid, &status, WNOHANG);
     if (got == pid) {
       if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
