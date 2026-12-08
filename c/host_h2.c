@@ -1924,7 +1924,8 @@ static int encode_response(HostH2 *c, H2Stream *s) {
       fs[nf].vp = (const uint8_t *)date;
       fs[nf].vl = 29;
       /* Indexed: the value changes once a second, so every later
-         response in that second sends one octet for it. */
+         response in that second sends one indexed reference for it,
+         typically one octet. */
       fs[nf].add = 1;
       nf++;
     } else {

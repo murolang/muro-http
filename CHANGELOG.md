@@ -10,8 +10,10 @@ caller needs no change.
   `content-type`, `content-encoding`, `vary`, `cache-control`,
   `etag`, `last-modified`, `server`, `accept-ranges`,
   `x-content-type-options`, `content-length` and `date` fields as
-  one-octet dynamic table references after the first response on a
-  connection, where before each was a literal. `set-cookie`,
+  dynamic table references, typically one octet each (an index above
+  127 takes more), after the first response on a connection. Before,
+  `content-type` and `date` were already indexed this way, and the
+  other fields listed here were literals. `set-cookie`,
   `cookie` and `authorization` stay literals that are never
   indexed. A conforming decoder needs no change. On the static
   HTTP/2 profile h2load reports header space savings of 96.16%,

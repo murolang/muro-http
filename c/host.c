@@ -241,9 +241,11 @@ int muro_http_watch_fd(int fd, void (*fn)(void *), void *user) {
   Server *sv = live_sv;
   if (!sv || !sv->pq || fd < 0 || !fn) return -1;
   if (watch_extra_fd == fd && watch_extra_fn == fn && watch_extra_user == user) return 0;
+  /* Arm the new fd first. If the poll rejects it, the old fd stays
+     watched and watch_extra_* is unchanged. */
+  if (host_poll_watch(sv->pq, fd, 1, 0) < 0) return -1;
   if (watch_extra_fd >= 0 && watch_extra_fd != fd)
     (void)host_poll_watch(sv->pq, watch_extra_fd, 0, 0);
-  if (host_poll_watch(sv->pq, fd, 1, 0) < 0) return -1;
   watch_extra_fd = fd;
   watch_extra_fn = fn;
   watch_extra_user = user;
