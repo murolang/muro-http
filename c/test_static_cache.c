@@ -475,6 +475,47 @@ static void test_trust_symlink(int dfd) {
   unlinkat(dfd, "ts2.txt", 0);
 }
 
+/* Covered, trust on, watch fd never drained. Inside the interval the
+   stale bytes stay. Once the interval has passed, find drops the
+   entry and a new store serves the replaced file. */
+static void test_trust_revalidate_bound(int dfd) {
+  StaticCache *c = NULL;
+  StaticHit hit;
+  int i;
+  int missed = 0;
+  CHECK(write_at(dfd, "bnd.txt", "old", 3) == 0, "write bnd");
+  CHECK(write_at(dfd, "bnd.txt.br", "B", 1) == 0, "write bnd br");
+  CHECK(static_cache_open(&c, dfd, 1024, 4096) == 0, "open");
+  static_cache_set_trust_watch(c, 1);
+  static_cache_set_revalidate_ms(c, 60000);
+  CHECK(store_pair(c, dfd, "bnd.txt", &hit) == 1, "store bnd");
+  static_cache_release(hit.hold);
+  CHECK(write_at(dfd, "bnd.txt", "newer", 5) == 0, "rewrite bnd");
+  CHECK(static_cache_find(c, "bnd.txt", &hit) == 1, "inside the interval");
+  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "old", 3) == 0, "interval keeps covered bytes");
+  static_cache_release(hit.hold);
+  static_cache_set_revalidate_ms(c, 20);
+  for (i = 0; i < 10 && !missed; i++) {
+    struct timespec req;
+    req.tv_sec = 0;
+    req.tv_nsec = 30L * 1000L * 1000L;
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) {
+    }
+    if (static_cache_find(c, "bnd.txt", &hit) == 0) missed = 1;
+    else {
+      CHECK(hit.id.n == 3, "still old before the interval");
+      static_cache_release(hit.hold);
+    }
+  }
+  CHECK(missed, "replace visible once the interval passes, watch not drained");
+  CHECK(store_pair(c, dfd, "bnd.txt", &hit) == 1, "store fresh");
+  CHECK(hit.id.n == 5 && memcmp(hit.id.p, "newer", 5) == 0, "fresh bytes");
+  static_cache_release(hit.hold);
+  static_cache_close(c);
+  unlinkat(dfd, "bnd.txt", 0);
+  unlinkat(dfd, "bnd.txt.br", 0);
+}
+
 static void test_trust_hardlink(int dfd) {
   StaticCache *c = NULL;
   StaticHit hit;
@@ -578,6 +619,7 @@ int main(void) {
   test_watch_cap(dfd);
   test_overflow_dir_replace(dfd);
   test_trust_plain(dfd);
+  test_trust_revalidate_bound(dfd);
   test_trust_symlink(dfd);
   test_trust_hardlink(dfd);
 #endif

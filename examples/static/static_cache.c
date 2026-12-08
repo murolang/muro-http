@@ -35,8 +35,9 @@ struct Entry {
      Set at store time. entry_fresh may skip fstatat only when the
      cache has been told to trust the watch. */
   int covered;
-  /* Last identity check, monotonic milliseconds. Used when this
-     cache has no inotify fd and a revalidation interval is set. */
+  /* Last identity check, monotonic milliseconds. A positive
+     revalidation interval uses this for a covered watch and for a
+     cache with no inotify fd. */
   uint64_t checked_ms;
   Entry *hash_next;
   Entry *lru_next;
@@ -470,23 +471,45 @@ static int entry_stat_ok(StaticCache *c, Entry *e, int want_br, int want_gz) {
   return 1;
 }
 
-static int entry_fresh(StaticCache *c, Entry *e, int want_br, int want_gz) {
+/* 1 when now is still inside the last check's interval. *now_out is
+   set whenever the interval is positive. */
+static int interval_covers(StaticCache *c, Entry *e, uint64_t *now_out) {
   uint64_t now;
+  if (c->revalidate_ms <= 0) return 0;
+  now = mono_ms();
+  if (now_out) *now_out = now;
+  return e->checked_ms && now >= e->checked_ms &&
+         now - e->checked_ms < (uint64_t)c->revalidate_ms;
+}
+
+static void stamp_check(Entry *e, uint64_t now) { e->checked_ms = now ? now : 1; }
+
+static int revalidate_now(StaticCache *c, Entry *e, int want_br, int want_gz, uint64_t now) {
+  if (!now) now = mono_ms();
+  if (!entry_stat_ok(c, e, want_br, want_gz)) return 0;
+  stamp_check(e, now);
+  return 1;
+}
+
+static int entry_fresh(StaticCache *c, Entry *e, int want_br, int want_gz) {
+  uint64_t now = 0;
   if (!c->stat_check) return 1;
   /* The serve path drains the watch before find. A covered entry has
-     no symlink and no extra link, so a replace shows up as an inotify
-     event. Overflow drops the entry instead of leaving it covered. */
-  if (c->trust_watch && e->covered && c->infd >= 0) return 1;
+     no symlink and no extra link, so a local replace shows up as an
+     inotify event. Overflow drops the entry instead of leaving it
+     covered. Interval 0 trusts that watch until the fd is drained.
+     A positive interval also stats, at most once per interval, so a
+     filesystem that delivers no event cannot stay stale forever. */
+  if (c->trust_watch && e->covered && c->infd >= 0) {
+    if (c->revalidate_ms <= 0) return 1;
+    if (interval_covers(c, e, &now)) return 1;
+    return revalidate_now(c, e, want_br, want_gz, now);
+  }
   /* No watch can be armed. Stat at most once per interval so a slow
      path lookup is not paid on every request. */
   if (c->infd < 0 && c->revalidate_ms > 0) {
-    now = mono_ms();
-    if (e->checked_ms && now >= e->checked_ms &&
-        now - e->checked_ms < (uint64_t)c->revalidate_ms)
-      return 1;
-    if (!entry_stat_ok(c, e, want_br, want_gz)) return 0;
-    e->checked_ms = now ? now : 1;
-    return 1;
+    if (interval_covers(c, e, &now)) return 1;
+    return revalidate_now(c, e, want_br, want_gz, now);
   }
   return entry_stat_ok(c, e, want_br, want_gz);
 }
@@ -670,10 +693,9 @@ int static_cache_store(StaticCache *c, const char *rel, int fd, const struct sta
       sibling_plain(c->dirfd, rel, ".gz", fd_gz))
     e->covered = 1;
 #endif
-  if (c->infd < 0) {
-    e->checked_ms = mono_ms();
-    if (!e->checked_ms) e->checked_ms = 1;
-  }
+  /* Store just read the file. The interval, when set, starts here
+     for a covered watch and for a cache with no inotify fd. */
+  stamp_check(e, mono_ms());
   if (bytes > c->max_bytes) {
     free((void *)e->id.p);
     free((void *)e->br.p);

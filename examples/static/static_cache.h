@@ -9,13 +9,17 @@
    retarget or a hard-link replace is a miss.
    static_cache_set_trust_watch skips that fstatat for an entry whose
    directory watch is armed and whose identity and present siblings
-   are regular files with one link and are not symlinks. Trust off,
-   no inotify fd, a symlink, and a link count above 1 still
-   revalidate on every lookup. Overflow drops every entry, so the
-   next store decides coverage again. When no inotify fd can be
-   opened, static_cache_set_revalidate_ms bounds the lookup to once
-   per entry per interval in this process. The default interval is
-   0, which stats on every lookup. Linux also drops an
+   are regular files with one link and are not symlinks, until
+   static_cache_set_revalidate_ms says the check is due again.
+   Interval 0, the default, skips the check for as long as the watch
+   fd stays open. A positive interval revalidates a trusted entry at
+   most once per interval, which bounds staleness when the filesystem
+   delivers no inotify event. Trust off, no inotify fd, a symlink,
+   and a link count above 1 still revalidate on every lookup.
+   Overflow drops every entry, so the next store decides coverage
+   again. When no inotify fd can be opened, the same interval bounds
+   the lookup to once per entry per interval in this process, and 0
+   stats on every lookup. Linux also drops an
    entry when a directory watch sees the file, a sibling, or the
    directory itself change, and frees a watch that the kernel has
    dropped so a later store can add it again. A file larger than
@@ -59,14 +63,17 @@ void static_cache_poll(StaticCache *c);
    except in static_cache_close. */
 int static_cache_inotify_fd(const StaticCache *c);
 
-/* When on, find skips fstatat for a covered entry. Covered is fixed
-   at store time. Default is off, so a caller that never drains the
-   watch still revalidates. */
+/* When on, find skips fstatat for a covered entry until the
+   revalidation interval elapses. Covered is fixed at store time.
+   Default is off, so a caller that never drains the watch still
+   revalidates. Interval 0 skips the stat while the watch fd is open. */
 void static_cache_set_trust_watch(StaticCache *c, int on);
 
-/* When ms is positive and this cache has no inotify fd, find stats
-   an entry at most once per ms. 0, the default, stats every lookup.
-   A covered watch does not use this interval. */
+/* When ms is positive, find stats an entry at most once per ms.
+   A covered entry with trust on uses that as the staleness bound
+   while the watch fd is open. 0, the default, skips that stat and
+   trusts the watch alone. When this cache has no inotify fd, a
+   positive ms is the same bound and 0 stats every lookup. */
 void static_cache_set_revalidate_ms(StaticCache *c, int ms);
 
 /* 1 and a held hit, or 0. The caller releases a held hit.

@@ -15,7 +15,11 @@
   A hit is up to three `fstatat` calls; a sibling is skipped when the
   request did not accept that encoding. When the directory watch
   covers the entry (regular files, one link, not symlinks) the
-  server trusts the watch and skips those calls. The inotify fd is
+  server trusts the watch and skips those calls until one second
+  has passed since the last check. That interval is the worst-case
+  staleness on every filesystem, including one that never delivers
+  an inotify event. An interval of 0 trusts the watch until it is
+  drained and does not apply this bound. The inotify fd is
   drained when the worker poll reports it readable, and when an
   event batch is full, before sockets in that batch are served.
   A symlink, a link

@@ -559,7 +559,11 @@ is a miss. That is up to three `fstatat` calls; a sibling is skipped
 when the request did not accept that encoding. On Linux, when the
 directory watch is armed and the identity and each present sibling
 are regular files with one link and are not symlinks, the server
-trusts the watch and skips those calls. The inotify fd is drained
+trusts the watch and skips those calls until one second has passed
+since the last check. That interval is the worst-case staleness on
+every filesystem, including one that never delivers an inotify
+event. An interval of 0 trusts the watch until it is drained and
+does not apply this bound. The inotify fd is drained
 when the worker poll reports it readable, and also when an event
 batch is full, before sockets in that batch are served. A symlink, a link count
 above 1, a watch that could not be armed, and an inotify overflow
@@ -581,8 +585,9 @@ opens the file and streams it with `pread`. `pull_end` releases
 the cache entry or closes the fd, including when the client goes
 away mid-body. Replacing or deleting a file is visible on the next
 request, including on a keep-alive connection, when a directory
-watch covers it or when every lookup revalidates. Without a watch,
-it is visible within one second. Replacing a
+watch reports the change. A covered entry whose watch does not
+report the change, and an entry with no watch, are visible within
+one second. Replacing a
 directory (`mv sub sub.old; mv sub.new sub`) is visible the same
 way. A `pread` that
 returns no bytes while some of the announced length is still

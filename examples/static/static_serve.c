@@ -231,11 +231,13 @@ static void cache_watch_cb(void *user) {
 /* The inotify fd is armed on the worker poll. A repeat in the same
    serve does not call epoll and does not read the fd. The first arm
    drains events already queued, then find may trust a covered entry.
-   If the poll cannot watch the fd, every request still drains it and
-   find revalidates. If no inotify fd exists, each entry is
-   revalidated at most once per second. A replace that lands while
-   one connection is being read is applied on the next return to the
-   poll, before later sockets are served. */
+   Trust still restats at most once per second, so a change the watch
+   does not report is visible within that second. If the poll cannot
+   watch the fd, every request still drains it and find revalidates.
+   If no inotify fd exists, each entry is revalidated at most once
+   per second. A replace that lands while one connection is being
+   read is applied on the next return to the poll, before later
+   sockets are served. */
 static void cache_touch(void) {
   int fd;
   int rc;
@@ -254,6 +256,7 @@ static void cache_touch(void) {
     if (rc > 0) {
       static_cache_poll(cache);
       static_cache_set_trust_watch(cache, 1);
+      static_cache_set_revalidate_ms(cache, 1000);
     }
     return;
   }
