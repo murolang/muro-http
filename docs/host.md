@@ -147,10 +147,10 @@ and `MURO_HTTP_MAX_BODY` set it. Once the headers are
 done and a `Content-Length` is known, `host_in_policy` returns 413
 when that length is over the max. The host copies `httpTooLarge`
 and closes. It does not read the body to the end first. That holds
-for a length of at most 16384 and for a longer one, including
-`4294967295`. `c/test_http11` sends a prefix of that body and still
-gets 413. A length of at
-most 16384 that is within the max stays buffered: the image waits
+for a length of at most `bodyLimit` (16384 by default) and for a
+longer one, including `4294967295`. `c/test_http11` sends a prefix
+of that body and still gets 413. A length of at most `bodyLimit`
+that is within the max stays buffered: the image waits
 until those bytes have arrived. A chunk whose size is already in
 the buffer at that point, and whose decoded length would pass the
 max, is 413 before the handler. A later chunk, read only after the
@@ -289,7 +289,7 @@ not reset it, so a handler may still hold slices. A buffered
 response has to fit the 69632-byte write buffer. A larger body is a
 pull. A decoded chunked payload near 64 KiB can fail that copy and
 the host closes. That limit is the 69632-byte write buffer. It is
-not the stream threshold. Streaming starts above 16384. The receive
+not the stream threshold. Streaming starts above `bodyLimit` (16384 by default, set in `priv/muro/http/limits.muro`). The receive
 buffer is 65536. The stream example uses a pull for a body that
 size.
 
@@ -814,10 +814,12 @@ are in [examples.md](examples.md).
 - A JWT claim name longer than 32 bytes is rejected. Header and
   payload JSON are decoded into a 4096-byte buffer.
 - The receive buffer is 65536 bytes and the write buffer is 69632.
-  A header block past 16384 is 414 when the request line itself
-  passes that cap, and 431 otherwise. A body past 16384 is streamed,
+  A header block past `headerLimit` (16384 by default, set in
+  `priv/muro/http/limits.muro`) is 414 when the request line itself
+  passes that cap, and 431 otherwise. A body past `bodyLimit`
+  (16384 by default) is streamed,
   up to the max body (default 8 MiB). A known `Content-Length` over
-  that max is 413 at the headers, including one of at most 16384.
+  that max is 413 at the headers, including one of at most `bodyLimit`.
   The host does not read that body to the end first. A
   buffered response that does not fit the write buffer closes. A
   feed or a read that does not fit closes the socket. Create and like

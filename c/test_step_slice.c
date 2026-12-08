@@ -1188,7 +1188,8 @@ static int cap_span(int which, const char *name) {
     end = http_step_headerEnd(sl);
     cap = http_step_capCode(sl);
     /* Both scripted caps close the header block, so headersDone is
-       true and headerEnd is past 16384. capCode splits a window with
+       true and headerEnd is past headerLimit (16384 by default).
+       capCode splits a window with
        no LF: a SP is 414, tchar with no SP is 501, any other byte is
        400. A request line that fit is 431. */
     if (!done || end <= 16384 || cap != code) {
@@ -1241,7 +1242,8 @@ static int cap_span(int which, const char *name) {
   return 0;
 }
 
-/* Precedence inside one 16384-byte window, matching limit_which:
+/* Precedence inside one window of headerLimit bytes (16384 by
+   default, set in priv/muro/http/limits.muro), matching limit_which:
    LF anywhere is 431, else SP is 414, else a non-tchar is 400,
    else 501. These windows are 16385 bytes and do not close the
    header block, so the owed status is capCode with zero framing. */
@@ -2476,7 +2478,8 @@ static int sweep(void) {
                                 MURO_STEP_WRITE_FAILED, MURO_STEP_NOW};
   /* Empty, a partial line, a GET, a malformed request, Connection:
      close, two pipelined GETs, a streamed body (Content-Length past
-     16384, so at max 10 the shape is the owed 413), chunked headers,
+     bodyLimit, 16384 by default, so at max 10 the shape is the owed
+     413), chunked headers,
      one finished chunk, a bad size, a size past max, and Expect:
      100-continue with the body still short. Depth 3 is 5^3 * 12.
      Then 256 sequences, depth 4, xorshift32 seed 0xC0FFEE.
@@ -3388,7 +3391,8 @@ static int stuck_note(void) {
   return 0;
 }
 
-/* streamTake is 1 only for a Content-Length past 16384. A normal GET
+/* streamTake is 1 only for a Content-Length past bodyLimit (16384 by
+   default). A normal GET
    captures nothing. The peer-close streamed body does, on both the
    host and the adapter, before the handler binds. */
 static int capture_stream(void) {

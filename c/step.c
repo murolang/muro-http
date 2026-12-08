@@ -10,11 +10,13 @@
    default step against it.
 
    The image is conn.step. The moves are proto_admit. Origin 1 is
-   httpMalformed. A header block the book rejects for passing 16384
-   bytes is 414 when the request line has a SP and no LF in that
+   httpMalformed. A header block the book rejects for passing
+   headerLimit (16384 by default, set in priv/muro/http/limits.muro)
+   is 414 when the request line has a SP and no LF in that
    window, 501 when the window is a tchar method with no SP, 400
    when that method is not tchar, and 431 when the request line
-   fits. Origin 2 is httpNotImplemented. A committed handler
+   fits. This reference compares against its own HDR_CAP, which is
+   reference-only. Origin 2 is httpNotImplemented. A committed handler
    that fails before a status byte leaves is httpInternal. 100, 413,
    and 417 come from host_in_policy, and 501 from method code 1.
    host_in_policy does not answer an unknown transfer coding. */
@@ -43,8 +45,11 @@ enum {
   /* close_conn, phase closed, or -1. Later facts must not run. */
   PEND_SHUT = 3,
   PUMP_FUSE = 100000,
-  /* Same cap as gt16384 in the request book. which 6 is 414.
-     which 7 is 431. which 2 is 501. which 0 is 400. */
+  /* Header block cap of this handwritten reference step only. It is
+     fixed at 16384 unless c/step.c is edited, and it is independent of
+     headerLimit and bodyLimit in priv/muro/http/limits.muro. The
+     default production step, c/step_book.c, uses headerLimit.
+     Its which codes: 6 is 414, 7 is 431, 2 is 501, 0 is 400. */
   HDR_CAP = 16384
 };
 
@@ -77,9 +82,11 @@ static int tchar_byte(unsigned char b) {
   }
 }
 
-/* 6, 2, 7, or 0. The book already calls a block past HDR_CAP
-   malformed. No LF in the cap: a SP is 414 (the target), no SP and
-   all tchar is 501 (the method), and any other byte is 400.
+/* 6, 2, 7, or 0. The book already calls a block past headerLimit
+   (16384 by default) malformed. This reference uses its own
+   reference-only HDR_CAP, fixed at 16384. No LF in the cap: a SP is
+   414 (the target), no SP and all tchar is 501 (the method), and any
+   other byte is 400.
    A finished block that ends past the cap, or an unfinished block
    past the cap whose request line fit, is 431. A short malformed
    request stays 0 so the caller still sends 400. Bytes after a

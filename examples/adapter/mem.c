@@ -8,7 +8,7 @@
    The checks pin short writes, a hard write error, 100 Continue
    (including a short write then a hard error), MURO_STEP_NOW and
    wake_at, status_now for 413, 417, and 501, 414 and 431 for a
-   header block past 16384, pipelining, empty_before 0, a
+   header block past headerLimit (16384 by default), pipelining, empty_before 0, a
    one-byte window on a large body, and that a closed 413, 417,
    or 501 does not answer a later fact.
 
@@ -709,7 +709,8 @@ static int check_blob(void) {
   return 0;
 }
 
-/* Request line past the 16384 header cap is 414. A short request
+/* Request line past the header cap (headerLimit, 16384 by default)
+   is 414. A short request
    line with a header block past that cap is 431. Both close. */
 static int check_caps(void) {
   Box b;

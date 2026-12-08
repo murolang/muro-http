@@ -1,3 +1,3 @@
 %{
-  "muro": {:hex, :muro, "0.22.72", "4a9cefbeb99cef39a74d709fec5072e52417eb4f41b9772dd7ace024995b8e92", [:mix], [{:elixir_make, "~> 0.10", [hex: :elixir_make, repo: "hexpm", optional: true]}, {:makeup, "~> 1.2", [hex: :makeup, repo: "hexpm", optional: true]}, {:nx, "~> 0.9", [hex: :nx, repo: "hexpm", optional: true]}], "hexpm", "68f64961fc3bbf6bfeef606d7cda6eae0ddb2bbdccf0bbe83268a0de67e5b712"},
+  "muro": {:hex, :muro, "0.26.11", "7f133a181f985921393d771e0c1ea3a85a7132e5e2e19bea08de314f5726bd9d", [:mix], [{:elixir_make, "~> 0.10", [hex: :elixir_make, repo: "hexpm", optional: true]}, {:makeup, "~> 1.2", [hex: :makeup, repo: "hexpm", optional: true]}, {:nx, "~> 0.9", [hex: :nx, repo: "hexpm", optional: true]}], "hexpm", "6a764af0cb57326dcbdad9877df57684b03404b21acfbb28dd7a79564a26844a"},
 }

@@ -225,9 +225,9 @@ is `poll(2)` on that socket alone. A read error closes
 the fd. It is not `evError`.
 That event holds in the read phase. A full receive buffer that the
 image did not consume is a host limit. Closing it is not a status.
-A body declared longer than 16384 is streamed, so it does not sit
+A body declared longer than `bodyLimit` (16384 by default) is streamed, so it does not sit
 in that buffer until the 65536-byte buffer fills. A header block
-longer than 16384 is malformed in the book. An unfinished header
+longer than `headerLimit` (16384 by default) is malformed in the book. An unfinished header
 that fills a smaller test cap still closes with no status. A chunk
 size discovered after the 200 has been written closes the
 connection. That close is not a 413. The chunked response has no
@@ -494,7 +494,7 @@ name is the equation name. `stream-take-hi` and
 `stream-take-edge` are header-only buffers. `stream-cl` and
 `cap-cl` are C checks in `c/test_classify`, not book equations.
 They name the classify status of those buffers, not a body of
-that size. A body past 16384 bytes is `c/test_http11` and
+that size. A body past the default `bodyLimit` of 16384 bytes is `c/test_http11` and
 `c/test_hello`. The hello echo waits until `muro_http_body_read`
 is entered before it sends the rest of the body.
 
