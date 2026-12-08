@@ -1042,6 +1042,107 @@ static void test_index_shift(void) {
   memo_headers = saved;
 }
 
+/* Distinct indexed values past the 4096-byte encoder cap. The
+   independent decoder must accept every block, stay within the cap,
+   drop the oldest value, and still hold the newest. */
+static void test_encoder_evict_under_cap(void) {
+  enum { N = 70, VLEN = 40 };
+  char line[128];
+  char val[VLEN + 1];
+  char first[VLEN + 1], last[VLEN + 1];
+  const char *saved = memo_headers;
+  const uint8_t *p, *h;
+  size_t n, hn;
+  HostH2 *c;
+  TDec td;
+  int i, k, saw_first = 0, saw_last = 0;
+  memset(first, 0, sizeof first);
+  memset(last, 0, sizeof last);
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  t_init(&td);
+  for (i = 0; i < N; i++) {
+    TFld f[16];
+    int nf = 0, rc;
+    char num[8];
+    int nl;
+    memset(val, 'x', VLEN);
+    val[VLEN] = 0;
+    nl = snprintf(num, sizeof num, "%02d", i);
+    CHECK(nl == 2, "value tag");
+    memcpy(val, num, 2);
+    if (i == 0) memcpy(first, val, sizeof val);
+    if (i == N - 1) memcpy(last, val, sizeof val);
+    snprintf(line, sizeof line, "cache-control: %s\r\ncontent-type: text/plain\r\n", val);
+    memo_headers = line;
+    hn = 0;
+    CHECK(send_block(c, (uint32_t)(2 * i + 1), GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0,
+          "response %d", i);
+    h = resp_block(p, n, (uint32_t)(2 * i + 1), &hn);
+    rc = h ? t_decode(&td, h, hn, f, 16, &nf) : -1;
+    CHECK(rc == 0 && t_find(f, nf, "cache-control", val), "decode %d rc %d", i, rc);
+    CHECK(td.size <= td.cap && td.cap <= 4096, "table %zu over cap %zu", td.size, td.cap);
+  }
+  for (k = 0; k < td.ne; k++) {
+    if (strcmp(td.e[k].n, "cache-control") != 0) continue;
+    if (strcmp(td.e[k].v, first) == 0) saw_first = 1;
+    if (strcmp(td.e[k].v, last) == 0) saw_last = 1;
+  }
+  CHECK(!saw_first, "oldest cache-control still indexed");
+  CHECK(saw_last, "newest cache-control was evicted");
+  CHECK(td.ne > 1 && td.size + 85 > 4096, "table not filled (size %zu entries %d)", td.size, td.ne);
+  host_h2_free(c);
+  memo_headers = saved;
+}
+
+/* After the date rolls, the next response of a cached shape must still
+   decode. The date insert shifts dynamic indexes; the memo is patched
+   rather than rebuilt. */
+static void test_date_roll_memo(void) {
+  const uint8_t *p, *h;
+  size_t n, hn = 0;
+  char d0[30], d1[30];
+  TDec td;
+  TFld f[16];
+  int nf = 0;
+  HostH2 *c;
+  memo_headers = "content-type: text/plain\r\n";
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  t_init(&td);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm");
+  h = resp_block(p, n, 1, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "warm decode");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "store decode");
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "rolled");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, "date", d1) &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6"),
+        "rolled decode");
+  host_date_fill(d0);
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "patched");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(memcmp(d0, d1, 29) == 0, "date rolled again");
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, "date", d1) &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, ":status", "200"),
+        "patched decode");
+  CHECK(host_h2_test_rs_hits() == 1, "patched response was not a memo hit (%u)",
+        host_h2_test_rs_hits());
+  host_h2_free(c);
+}
+
 /* Decodes every HEADERS block in p, in the order written, on td.
    Returns how many decoded to a 200 text/plain response with a date.
    *bad is the first failure code, 0 if none, and *order the stream ids
@@ -1933,6 +2034,8 @@ int main(void) {
   test_encoder_table_size_update();
   test_response_index_roundtrip();
   test_index_shift();
+  test_encoder_evict_under_cap();
+  test_date_roll_memo();
   test_header_order();
   test_header_order_size_update();
   test_header_order_reset();

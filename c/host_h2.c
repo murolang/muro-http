@@ -33,11 +33,28 @@ enum {
   H2_IX_DEAD = 0xffff,
   /* A stream buffer larger than this is freed with the stream rather
      than kept for the next stream on the slot. */
-  H2_KEEP_MAX = 16384
+  H2_KEEP_MAX = 16384,
+  /* Response memos. One slot holds one shape, so a rotation of files
+     does not overwrite the only block. Power of two for the mask. */
+  H2_RS_SLOTS = 64
 };
 
 _Static_assert(H2_MAX_SLOTS % 64 == 0 && H2_MIN_SLOTS <= H2_MAX_SLOTS, "slot bitmap words");
 _Static_assert(H2_IX >= 2 * H2_MAX_SLOTS && (H2_IX & (H2_IX - 1)) == 0, "id index size");
+_Static_assert(H2_RS_SLOTS >= 2 && (H2_RS_SLOTS & (H2_RS_SLOTS - 1)) == 0, "response memo slots");
+
+/* One memoized response header block. Date and encoder generation are
+   part of the match. A block that inserted into the table is not kept. */
+typedef struct H2Rs {
+  int ok;
+  uint64_t gen;
+  int status;
+  char len[32];
+  char *extra;
+  size_t extra_len, extra_cap;
+  uint8_t *blk;
+  size_t blk_len, blk_cap;
+} H2Rs;
 
 typedef struct H2Ent {
   uint8_t *name;
@@ -211,17 +228,18 @@ struct HostH2 {
   H2Span rq_span[H2_FIELDS];
   int rq_n;
   uint64_t rq_has_len, rq_length;
-  /* Response block memo. The last response header block that did not
-     insert into the encoder table, with its inputs. */
-  int rs_ok;
-  uint64_t rs_gen;
-  int rs_status;
-  char rs_len[32];
-  char rs_date[30];
-  char *rs_extra;
-  size_t rs_extra_len, rs_extra_cap;
-  uint8_t *rs_blk;
-  size_t rs_blk_len, rs_blk_cap;
+  /* Response block memos. The block stored here is every field except
+     date. Date is appended on send: one indexed octet while the second
+     holds, or one insert when it rolls. A single date insert shifts
+     dynamic indexes by one, and the stored blocks are patched instead
+     of dropped. Each shape (status, content-length text, handler
+     header lines) keeps its own block. */
+  H2Rs rs[H2_RS_SLOTS];
+  int rs_clock;
+  char date_cur[30];
+  uint8_t date_rep[8];
+  size_t date_rep_len;
+  uint64_t date_gen;
 };
 
 static muro__slice S(const uint8_t *p, size_t n) {
@@ -840,12 +858,22 @@ static uint64_t enc_find(const H2Dyn *d, const uint8_t *n, size_t nl, const uint
   return 0;
 }
 
+/* k is steps from the newest entry. dropped is how many oldest
+   entries earlier inserts in this block remove. Evicting the oldest
+   does not renumber a survivor. */
+static int dyn_alive(const H2Dyn *d, uint64_t k, uint64_t dropped) {
+  if (!d->count || k >= d->count) return 0;
+  return dropped <= d->count - 1 - k;
+}
+
 /* 0 encoded, 1 encoded and the caller inserts (n, v) after the whole
    block is accepted, -1 if the buffer cannot hold the field. A
    dynamic-table insert waits until h2sem_blockEnd accepts the block,
-   so a rejected block does not move the encoder table. */
+   so a rejected block does not move the encoder table. dropped is
+   how many oldest entries the earlier inserts of this block evict.
+   A match those inserts remove is sent again instead of indexed. */
 static int enc_field(HostH2 *c, uint8_t *dst, size_t cap, size_t *u, const uint8_t *n, size_t nl,
-                     const uint8_t *v, size_t vl, int add, int shift) {
+                     const uint8_t *v, size_t vl, int add, int shift, uint64_t dropped) {
   muro__slice ns = S(n, nl);
   muro__slice vs = S(v, vl);
   uint64_t full = hpack_staticFull(ns, vs);
@@ -854,7 +882,8 @@ static int enc_field(HostH2 *c, uint8_t *dst, size_t cap, size_t *u, const uint8
   /* Inserts earlier in this block are not in the table yet. The
      decoder has already applied them, so a real index moves up. */
   dyn = enc_find(&c->enc, n, nl, v, vl);
-  if (dyn) return enc_rep(dst, cap, u, 0, dyn + (uint64_t)shift);
+  if (dyn && dyn_alive(&c->enc, dyn - 62, dropped))
+    return enc_rep(dst, cap, u, 0, dyn + (uint64_t)shift);
   name_ix = hpack_staticNameIx(ns);
   if (add) {
     if (enc_rep(dst, cap, u, 1, name_ix) < 0) return -1;
@@ -1473,36 +1502,231 @@ static int pending_ix(const struct H2OutField *fs, const int *will, int upto, co
   return 0;
 }
 
-/* The response block is a function of the status, the content-length
-   text, the date, the handler's header lines, and the encoder table.
-   A response with the same inputs on the same table reuses the
-   memo's octets; a block that inserted into the table is not kept. */
-static int rs_hit(const HostH2 *c, int status, const char *len_txt, const char *date,
-                  const char *extra, size_t extra_len) {
-  if (!extra) extra_len = 0;
-  return c->rs_ok && c->rs_gen == c->enc.gen && c->rs_status == status &&
-         strcmp(c->rs_len, len_txt) == 0 && memcmp(c->rs_date, date, 29) == 0 &&
-         c->rs_extra_len == extra_len && (extra_len == 0 || memcmp(c->rs_extra, extra, extra_len) == 0);
+/* How many entries that were already in the table the inserts before
+   upto will evict. The queue is oldest-first and gains each new
+   insert, matching dyn_add: an entry larger than the cap empties the
+   table and is not added. */
+static uint64_t pending_dropped(const H2Dyn *d, const struct H2OutField *fs, const int *will, int upto) {
+  uint64_t sizes[192];
+  uint64_t head = 0, n = 0, used, orig, dropped = 0;
+  int i;
+  if (!d->slots || !d->count) return 0;
+  if (d->count > 128) return d->count;
+  for (n = 0; n < d->count; n++) {
+    uint64_t k = d->count - 1 - n;
+    sizes[n] = d->ent[hpack_ringSlot(d->top, k, d->slots)].size;
+  }
+  used = d->used;
+  orig = d->count;
+  for (i = 0; i < upto; i++) {
+    uint64_t e;
+    if (!will[i]) continue;
+    e = hpack_entryOctets(fs[i].nl, fs[i].vl);
+    if (!hpack_entryFits(e, d->cap)) {
+      while (n > 0 && (hpack_mustEvict(used, e, d->cap) || n >= d->slots)) {
+        used = hpack_evictOne(used, sizes[head]);
+        head++;
+        n--;
+        if (dropped < orig) dropped++;
+      }
+      continue;
+    }
+    while (n > 0 && hpack_mustEvict(used, e, d->cap)) {
+      used = hpack_evictOne(used, sizes[head]);
+      head++;
+      n--;
+      if (dropped < orig) dropped++;
+    }
+    while (n >= d->slots && n > 0) {
+      used = hpack_evictOne(used, sizes[head]);
+      head++;
+      n--;
+      if (dropped < orig) dropped++;
+    }
+    if (n >= d->slots || !hpack_entryFits(e, d->cap)) continue;
+    if (head + n >= 192) return orig;
+    sizes[head + n] = e;
+    n++;
+    used += e;
+  }
+  return dropped;
 }
 
-static void rs_store(HostH2 *c, int status, const char *len_txt, const char *date, const char *extra,
-                     size_t extra_len, const uint8_t *blk, size_t n, const int *insert, int nf) {
-  int k;
-  size_t ln = strlen(len_txt);
-  c->rs_ok = 0;
-  for (k = 0; k < nf; k++)
-    if (insert[k]) return;
+/* HPACK integer. bits is the prefix width. */
+static int read_prefix_int(const uint8_t *b, size_t n, size_t *i, int bits, uint64_t *v) {
+  uint64_t mask = ((uint64_t)1 << bits) - 1;
+  uint64_t m = 1;
+  if (*i >= n) return -1;
+  *v = b[(*i)++] & mask;
+  if (*v < mask) return 0;
+  while (*i < n && m < ((uint64_t)1 << 40)) {
+    uint8_t x = b[(*i)++];
+    *v += (uint64_t)(x & 0x7f) * m;
+    if ((x & 0x80) == 0) return 0;
+    m <<= 7;
+  }
+  return -1;
+}
+
+static int copy_hpack_str(const uint8_t *b, size_t n, size_t *i, uint8_t *out, size_t cap, size_t *o) {
+  size_t start = *i;
+  uint64_t len;
+  if (*i >= n || (b[*i] & 0x80)) return -1;
+  if (read_prefix_int(b, n, i, 7, &len) < 0 || *i + (size_t)len > n) return -1;
+  *i += (size_t)len;
+  if (*o + (*i - start) > cap) return -1;
+  memcpy(out + *o, b + start, *i - start);
+  *o += *i - start;
+  return 0;
+}
+
+/* Rewrite a stored block for one new dynamic entry inserted at the
+   front, with nothing evicted. Static indexes stay. A stored block
+   has no inserts and no size update. */
+static int bump_dyn_indexes(const uint8_t *b, size_t n, uint8_t *out, size_t cap, size_t *out_n) {
+  size_t i = 0;
+  *out_n = 0;
+  while (i < n) {
+    uint8_t m = b[i];
+    uint64_t ix, tag;
+    int name_lit;
+    if (m & 0x80) {
+      if (read_prefix_int(b, n, &i, 7, &ix) < 0) return -1;
+      if (ix >= 62) ix++;
+      if (enc_int(out, cap, out_n, ix, 7, 0x80) < 0) return -1;
+      continue;
+    }
+    if ((m & 0xe0) == 0x20 || (m & 0xc0) == 0x40) return -1;
+    tag = ((m & 0xf0) == 0x10) ? 0x10 : 0x00;
+    if (read_prefix_int(b, n, &i, 4, &ix) < 0) return -1;
+    name_lit = ix == 0;
+    if (ix >= 62) ix++;
+    if (enc_int(out, cap, out_n, ix, 4, tag) < 0) return -1;
+    if (name_lit && copy_hpack_str(b, n, &i, out, cap, out_n) < 0) return -1;
+    if (copy_hpack_str(b, n, &i, out, cap, out_n) < 0) return -1;
+  }
+  return 0;
+}
+
+/* The stored block is every field except date. Slots are probed from
+   a hash of the shape, so a hit compares one block. Date is not part
+   of the key: it is appended from date_rep while date_gen matches. */
+static unsigned rs_hash(int status, const char *len, const char *extra, size_t extra_len) {
+  unsigned h = 2166136261u;
+  const unsigned char *p = (const unsigned char *)len;
+  size_t i;
+  h ^= (unsigned)status;
+  h *= 16777619u;
+  while (*p) {
+    h ^= *p++;
+    h *= 16777619u;
+  }
+  h ^= (unsigned)extra_len;
+  h *= 16777619u;
+  p = (const unsigned char *)extra;
+  for (i = 0; i < extra_len; i++) {
+    h ^= p[i];
+    h *= 16777619u;
+  }
+  return h & (H2_RS_SLOTS - 1);
+}
+
+static int rs_shape(const H2Rs *s, int status, const char *len, const char *extra, size_t extra_len) {
+  return s->ok && s->status == status && strcmp(s->len, len) == 0 && s->extra_len == extra_len &&
+         (extra_len == 0 || memcmp(s->extra, extra, extra_len) == 0);
+}
+
+static H2Rs *rs_hit(const HostH2 *c, int status, const char *len_txt, const char *extra,
+                    size_t extra_len) {
+  unsigned h;
+  int i;
   if (!extra) extra_len = 0;
-  if (ln >= sizeof c->rs_len) return;
-  c->rs_extra_len = 0;
-  c->rs_blk_len = 0;
-  if (grow((uint8_t **)&c->rs_extra, &c->rs_extra_len, &c->rs_extra_cap, extra, extra_len) < 0) return;
-  if (grow(&c->rs_blk, &c->rs_blk_len, &c->rs_blk_cap, blk, n) < 0) return;
-  memcpy(c->rs_len, len_txt, ln + 1);
-  memcpy(c->rs_date, date, 29);
-  c->rs_status = status;
-  c->rs_gen = c->enc.gen;
-  c->rs_ok = 1;
+  h = rs_hash(status, len_txt, extra, extra_len);
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    const H2Rs *s = &c->rs[(h + (unsigned)i) & (H2_RS_SLOTS - 1)];
+    if (s->ok && s->gen == c->enc.gen && rs_shape(s, status, len_txt, extra, extra_len))
+      return (H2Rs *)s;
+  }
+  return NULL;
+}
+
+static void rs_invalidate(HostH2 *c) {
+  int i;
+  for (i = 0; i < H2_RS_SLOTS; i++) c->rs[i].ok = 0;
+  c->date_rep_len = 0;
+  c->date_gen = 0;
+}
+
+/* 0: every stored block now matches enc.gen. -1: left the memos unusable. */
+static int patch_memos(HostH2 *c) {
+  int i;
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    H2Rs *s = &c->rs[i];
+    uint8_t tmp[512];
+    size_t n = 0;
+    if (!s->ok) continue;
+    if (s->blk_len > sizeof tmp || bump_dyn_indexes(s->blk, s->blk_len, tmp, sizeof tmp, &n) < 0)
+      return -1;
+    s->blk_len = 0;
+    if (grow(&s->blk, &s->blk_len, &s->blk_cap, tmp, n) < 0) return -1;
+  }
+  for (i = 0; i < H2_RS_SLOTS; i++)
+    if (c->rs[i].ok) c->rs[i].gen = c->enc.gen;
+  return 0;
+}
+
+static void remember_date_rep(HostH2 *c, const char *date, const uint8_t *rep, size_t n) {
+  if (n == 0 || n > sizeof c->date_rep) return;
+  memcpy(c->date_rep, rep, n);
+  c->date_rep_len = n;
+  memcpy(c->date_cur, date, 29);
+  c->date_gen = c->enc.gen;
+}
+
+static void remember_new_date(HostH2 *c, const char *date) {
+  c->date_rep[0] = (uint8_t)(0x80 | 62);
+  c->date_rep_len = 1;
+  memcpy(c->date_cur, date, 29);
+  c->date_gen = c->enc.gen;
+}
+
+static void rs_store(HostH2 *c, int status, const char *len_txt, const char *extra, size_t extra_len,
+                     const uint8_t *blk, size_t n) {
+  int i, reuse = -1, empty = -1, ix;
+  size_t ln = strlen(len_txt);
+  unsigned h;
+  H2Rs *s;
+  if (!extra) extra_len = 0;
+  if (ln >= 32) return;
+  h = rs_hash(status, len_txt, extra, extra_len);
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    ix = (int)((h + (unsigned)i) & (H2_RS_SLOTS - 1));
+    s = &c->rs[ix];
+    if (!s->ok) {
+      if (empty < 0) empty = ix;
+      continue;
+    }
+    if (rs_shape(s, status, len_txt, extra, extra_len)) {
+      reuse = ix;
+      break;
+    }
+  }
+  if (reuse >= 0) ix = reuse;
+  else if (empty >= 0) ix = empty;
+  else {
+    ix = c->rs_clock;
+    c->rs_clock = (c->rs_clock + 1) & (H2_RS_SLOTS - 1);
+  }
+  s = &c->rs[ix];
+  s->ok = 0;
+  s->extra_len = 0;
+  s->blk_len = 0;
+  if (grow((uint8_t **)&s->extra, &s->extra_len, &s->extra_cap, extra, extra_len) < 0) return;
+  if (grow(&s->blk, &s->blk_len, &s->blk_cap, blk, n) < 0) return;
+  memcpy(s->len, len_txt, ln + 1);
+  s->status = status;
+  s->gen = c->enc.gen;
+  s->ok = 1;
 }
 
 /* Encodes the queued response into resp_block, in the same call that
@@ -1529,8 +1753,15 @@ static int encode_response(HostH2 *c, H2Stream *s) {
   size_t i = 0;
   int failed = 0;
   int k;
+  int date_k = -1;
+  int date_ins = 0;
+  int nondate = 0;
+  int fast = 0;
+  int adds = 0;
   size_t block_n = 0;
   size_t prefix = 0;
+  size_t date_at = 0;
+  uint64_t count_before = 0;
   snprintf(status_txt, sizeof status_txt, "%03d", status);
   host_date_fill(date);
   if (send_len) {
@@ -1540,13 +1771,33 @@ static int encode_response(HostH2 *c, H2Stream *s) {
   /* A pending size update is not part of the memo: the memo is the
      field encoding on the current table. enc.gen already changed
      when the cap changed, so this is a miss when an update is due. */
-  if (!c->enc_sync && rs_hit(c, status, send_len ? len_txt : "", date, extra, extra_len)) {
+  memset(insert, 0, sizeof insert);
+  {
+    H2Rs *hit = NULL;
+    if (!c->enc_sync)
+      hit = rs_hit(c, status, send_len ? len_txt : "", extra, extra_len);
+    if (hit && c->date_rep_len && c->date_gen == c->enc.gen && memcmp(c->date_cur, date, 29) == 0 &&
+        hit->blk_len + c->date_rep_len <= sizeof final) {
 #ifdef MURO_H2_TEST_HOOKS
-    h2_rs_hits++;
+      h2_rs_hits++;
 #endif
-    memcpy(final, c->rs_blk, c->rs_blk_len);
-    fu = c->rs_blk_len;
-  } else {
+      memcpy(final, hit->blk, hit->blk_len);
+      memcpy(final + hit->blk_len, c->date_rep, c->date_rep_len);
+      fu = hit->blk_len + c->date_rep_len;
+      fast = 1;
+    } else if (hit && hit->blk_len <= sizeof final) {
+      /* The stored fields still match the table. Only the date
+         changed, so append it and keep the other shapes. */
+      int er;
+      size_t base = hit->blk_len;
+      memcpy(final, hit->blk, hit->blk_len);
+      fu = base;
+      er = enc_field(c, final, sizeof final, &fu, (const uint8_t *)"date", 4, (const uint8_t *)date, 29,
+                     1, 0, 0);
+      if (er < 0) failed = 1;
+      else if (er == 1) date_ins = 1;
+      else remember_date_rep(c, date, final + base, fu - base);
+    } else {
     fs[nf].np = (const uint8_t *)":status";
     fs[nf].nl = 7;
     fs[nf].vp = (const uint8_t *)status_txt;
@@ -1598,6 +1849,7 @@ static int encode_response(HostH2 *c, H2Stream *s) {
       nf++;
     }
     if (nf < 48) {
+      date_k = nf;
       fs[nf].np = (const uint8_t *)"date";
       fs[nf].nl = 4;
       fs[nf].vp = (const uint8_t *)date;
@@ -1625,7 +1877,9 @@ static int encode_response(HostH2 *c, H2Stream *s) {
       int shift = 0;
       for (k = 0; k < nf; k++) {
         int er;
-        int pix = pending_ix(fs, insert, k, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl);
+        int pix;
+        if (k == date_k) date_at = fu;
+        pix = pending_ix(fs, insert, k, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl);
         if (pix) {
           if (enc_rep(final, sizeof final, &fu, 0, (uint64_t)pix) < 0) {
             failed = 1;
@@ -1635,7 +1889,7 @@ static int encode_response(HostH2 *c, H2Stream *s) {
           continue;
         }
         er = enc_field(c, final, sizeof final, &fu, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl,
-                       fs[k].add, shift);
+                       fs[k].add, shift, pending_dropped(&c->enc, fs, insert, k));
         if (er < 0) {
           failed = 1;
           break;
@@ -1644,15 +1898,24 @@ static int encode_response(HostH2 *c, H2Stream *s) {
         if (er == 1) shift++;
       }
     }
-    if (!failed) rs_store(c, status, send_len ? len_txt : "", date, extra, extra_len, final + prefix,
-                          fu - prefix, insert, nf);
+    }
+  }
+  if (!fast && !failed && date_k >= 0) {
+    for (k = 0; k < nf; k++) {
+      if (k == date_k) date_ins = insert[k];
+      else if (insert[k]) nondate = 1;
+    }
+    if (!nondate && date_at >= prefix)
+      rs_store(c, status, send_len ? len_txt : "", extra, extra_len, final + prefix, date_at - prefix);
+    if (!date_ins && !nondate && fu > date_at && fu - date_at <= sizeof c->date_rep)
+      remember_date_rep(c, date, final + date_at, fu - date_at);
   }
   if (failed) {
     fu = 0;
     nf = 0;
     if (enc_write_updates(c, final, sizeof final, &fu) < 0 ||
         enc_field(c, final, sizeof final, &fu, (const uint8_t *)":status", 7, (const uint8_t *)"500", 3,
-                  0, 0) < 0) {
+                  0, 0, 0) < 0) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
     }
@@ -1665,13 +1928,28 @@ static int encode_response(HostH2 *c, H2Stream *s) {
     return -1;
   }
   enc_ack_updates(c);
+  count_before = c->enc.count;
   if (!failed) {
     for (k = 0; k < nf; k++) {
       if (insert[k] && dyn_add(&c->enc, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl) < 0) {
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
         return -1;
       }
+      if (insert[k]) adds++;
     }
+    if (date_ins && date_k < 0 &&
+        dyn_add(&c->enc, (const uint8_t *)"date", 4, (const uint8_t *)date, 29) < 0) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return -1;
+    }
+    if (date_ins && date_k < 0) adds++;
+  }
+  /* A lone date insert is the new front entry. Other shapes stay
+     usable once their dynamic indexes move up by one. An eviction
+     would drop an entry those shapes still name, so drop the memos. */
+  if (!failed && date_ins && !nondate && c->enc.count == count_before + (uint64_t)adds) {
+    if (patch_memos(c) == 0) remember_new_date(c, date);
+    else rs_invalidate(c);
   }
   s->resp_block_len = block_n;
   s->resp_block_off = 0;
@@ -2525,8 +2803,10 @@ void host_h2_free(HostH2 *c) {
   free(c->xb);
   free(c->rq_blk);
   free(c->rq_str);
-  free(c->rs_extra);
-  free(c->rs_blk);
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    free(c->rs[i].extra);
+    free(c->rs[i].blk);
+  }
   free(c);
 }
 
