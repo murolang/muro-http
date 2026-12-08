@@ -306,3 +306,60 @@ The three runs, in order. Peak RSS is `VmRSS` of the server process plus its wor
 | h1 | 37,516.00 | 4.147 | 717,784 | 46,407.00 | 3.837 | 585,960 |
 
 The first 512-connection run fills the worker caches while the requests are in flight, and its p99 is 2,483 ms. The next two runs on that same server are the warm cache. A separate 3 second count of read syscalls (`/proc/<pid>/io` `syscr`, after a 2 second warmup, 64 connections) was 793,206 before and 213,207 after. The server does not advertise a larger frame size or receive window. The peer max frame in these runs is 16 KiB.
+
+## Three-way TLS 1.3 HTTP/2, rotated order (7 December 2026)
+
+muro-http, h2o, and nginx on one machine in one sitting, with the
+server order rotated each round. The muro-http build is `main` at
+`9413c4ba`, after the static-file and HTTP/2 throughput work above.
+
+### Method
+
+Linux x86_64, Intel Core i7-7820HQ, 4 cores / 8 hardware threads,
+governor `powersave`. OpenSSL 3.6.4. Servers: `c/muro-hello-tls`
+(`-O2`, `--workers 4`), h2o 2.3.0-DEV (`num-threads: 4`, CMake
+Release), and nginx 1.30.7 (`worker_processes 4`, `-O2`). Every
+server answers `GET /` with the same 6-byte `hello\n` over
+TLS 1.3 and HTTP/2 on loopback. The load is `h2load`
+(`nghttp2/1.71.0`) with `-c 64 -t 4 -D 10` and `-m 100`, `-m 10`,
+or `-m 1`. Each run has a discarded 3-second warmup. Each server
+runs 5 rounds per stream count, the order of the three servers
+rotates each round, and a cell is the median of the 5 runs. Every
+run had 0 failed, errored, timeout, or non-2xx requests.
+
+Two core layouts were measured back to back:
+
+- Disjoint physical cores: server on logical CPUs 0, 1, 4, 5 and
+  load on 2, 3, 6, 7, so the server and the load generator do not
+  share a core.
+- Shared hyperthreads: server on 0-3 and load on 4-7, the siblings
+  of the same four cores.
+
+### Disjoint physical cores
+
+| streams | muro-http | h2o | nginx | muro-http / h2o | muro-http / nginx |
+|---|---:|---:|---:|---:|---:|
+| `-m 100` | 1,390,860 | 1,142,920 | 248,546 | 1.22× | 5.60× |
+| `-m 10` | 761,657 | 723,909 | 223,429 | 1.05× | 3.41× |
+| `-m 1` | 138,580 | 136,938 | 130,520 | 1.01× | 1.06× |
+
+At `-m 100` the per-round muro-http / h2o ratio ranged from 1.17
+to 1.25. p50 / p99 of the median run at `-m 100`: muro-http
+2.26 / 5.92 ms, h2o 3.78 / 13.16 ms, nginx 25.47 / 32.17 ms.
+
+### Shared hyperthreads
+
+| streams | muro-http | h2o | nginx | muro-http / h2o | muro-http / nginx |
+|---|---:|---:|---:|---:|---:|
+| `-m 100` | 1,395,440 | 1,155,490 | 284,880 | 1.21× | 4.90× |
+| `-m 10` | 718,145 | 652,362 | 232,466 | 1.10× | 3.09× |
+| `-m 1` | 132,829 | 130,809 | 125,011 | 1.02× | 1.06× |
+
+At `-m 100` the per-round muro-http / h2o ratio ranged from 1.06
+to 1.31, and the muro-http runs spread 23% (1,258,940 to
+1,584,380), so this layout is noisier than the disjoint one.
+
+The laptop throttles under sustained load: package temperature
+was 72-94 C and the mean CPU frequency 2,887-3,694 MHz across
+the sitting. Treat the ratios as this machine's result, not a
+general one.
