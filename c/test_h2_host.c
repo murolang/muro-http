@@ -1272,6 +1272,69 @@ static void test_huffman_memo_dropped(void) {
   memo_headers = "content-type: text/plain\r\n";
 }
 
+/* The planted literal sits on the shape whose date rolls. That
+   response must not copy it. The memo is dropped, the roll is
+   encoded fresh and stored, and the next response is a hit. */
+static void test_huffman_memo_date_roll(void) {
+  static const uint8_t poison[] = {0x00, 0x81, 0x1f, 0x81, 0x1f, 0xbe};
+  const char *mark = "\x81\x1f\x81\x1f";
+  const uint8_t *p, *h;
+  size_t n, hn = 0;
+  char d0[30], d1[30];
+  TDec td;
+  TFld f[16];
+  int nf = 0;
+  HostH2 *c;
+  memo_headers = "content-type: text/plain\r\n";
+  memo_status = 200;
+  memo_body = "hello\n";
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  t_init(&td);
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm");
+  h = resp_block(p, n, 1, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "warm decode");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "store");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0, "store decode");
+  CHECK(host_h2_test_replace_rs(c, 200, "6", memo_headers, strlen(memo_headers), poison,
+                                sizeof poison) == 0,
+        "plant Huffman memo");
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "rolled");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(host_h2_test_rs_hits() == 0, "Huffman memo was reused on the roll (%u)",
+        host_h2_test_rs_hits());
+  CHECK(h && !contains(h, hn, mark), "planted Huffman bytes were sent");
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6") &&
+            t_find(f, nf, "date", d1),
+        "rolled decode");
+  host_date_fill(d0);
+  CHECK(memcmp(d0, d1, 29) == 0, "date rolled again");
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after the drop");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(h && !contains(h, hn, mark), "planted Huffman bytes were sent after the drop");
+  CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+            t_find(f, nf, "content-type", "text/plain") && t_find(f, nf, "content-length", "6") &&
+            t_find(f, nf, "date", d1),
+        "re-memoized response");
+  CHECK(host_h2_test_rs_hits() == 1, "fresh encode did not re-memoize (%u)",
+        host_h2_test_rs_hits());
+  host_h2_free(c);
+  memo_status = 200;
+  memo_body = "hello\n";
+  memo_headers = "content-type: text/plain\r\n";
+}
+
 /* Decodes every HEADERS block in p, in the order written, on td.
    Returns how many decoded to a 200 text/plain response with a date.
    *bad is the first failure code, 0 if none, and *order the stream ids
@@ -2167,6 +2230,7 @@ int main(void) {
   test_date_roll_memo();
   test_table_size_memo_decodes();
   test_huffman_memo_dropped();
+  test_huffman_memo_date_roll();
   test_header_order();
   test_header_order_size_update();
   test_header_order_reset();

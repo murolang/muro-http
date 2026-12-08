@@ -44,9 +44,12 @@ _Static_assert(H2_IX >= 2 * H2_MAX_SLOTS && (H2_IX & (H2_IX - 1)) == 0, "id inde
 _Static_assert(H2_RS_SLOTS >= 2 && (H2_RS_SLOTS & (H2_RS_SLOTS - 1)) == 0, "response memo slots");
 
 /* One memoized response header block. Date and encoder generation are
-   part of the match. A block that inserted into the table is not kept. */
+   part of the match. A block that inserted into the table is not kept.
+   raw is 1 when bump_dyn_indexes accepts blk. The no-roll hit trusts
+   it and does not scan. */
 typedef struct H2Rs {
   int ok;
+  int raw;
   uint64_t gen;
   int status;
   char len[32];
@@ -1612,6 +1615,17 @@ static int bump_dyn_indexes(const uint8_t *b, size_t n, uint8_t *out, size_t cap
   return 0;
 }
 
+/* 1 when patch_memos can rewrite blk for one new dynamic entry.
+   A Huffman string, an insert, a size update, or a block that does
+   not fit the patch scratch cannot. The scratch is the same 512
+   bytes patch_memos uses. */
+static int memo_rewritable(const uint8_t *b, size_t n) {
+  uint8_t tmp[512];
+  size_t out_n = 0;
+  if (n > sizeof tmp || (n && !b)) return 0;
+  return bump_dyn_indexes(b ? b : (const uint8_t *)"", n, tmp, sizeof tmp, &out_n) == 0;
+}
+
 /* The stored block is every field except date. Slots are probed from
    a hash of the shape, so a hit compares one block. Date is not part
    of the key: it is appended from date_rep while date_gen matches. */
@@ -1673,8 +1687,10 @@ int host_h2_test_replace_rs(HostH2 *c, int status, const char *len, const char *
       continue;
     if (extra_len && memcmp(s->extra, extra, extra_len) != 0) continue;
     s->ok = 0;
+    s->raw = 0;
     s->blk_len = 0;
     if (n && grow(&s->blk, &s->blk_len, &s->blk_cap, blk, n) < 0) return -1;
+    s->raw = memo_rewritable(s->blk, s->blk_len);
     s->ok = 1;
     return 0;
   }
@@ -1702,8 +1718,11 @@ static int patch_memos(HostH2 *c) {
       return -1;
     }
   }
-  for (i = 0; i < H2_RS_SLOTS; i++)
-    if (c->rs[i].ok) c->rs[i].gen = c->enc.gen;
+  for (i = 0; i < H2_RS_SLOTS; i++) {
+    if (!c->rs[i].ok) continue;
+    c->rs[i].gen = c->enc.gen;
+    c->rs[i].raw = 1;
+  }
   return 0;
 }
 
@@ -1730,6 +1749,9 @@ static void rs_store(HostH2 *c, int status, const char *len_txt, const char *ext
   H2Rs *s;
   if (!extra) extra_len = 0;
   if (ln >= 32) return;
+  /* Checked once, on a small block. The no-roll hit copies blk and
+     does not scan, so a Huffman literal must never be stored. */
+  if (!memo_rewritable(blk, n)) return;
   h = rs_hash(status, len_txt, extra, extra_len);
   for (i = 0; i < H2_RS_SLOTS; i++) {
     ix = (int)((h + (unsigned)i) & (H2_RS_SLOTS - 1));
@@ -1751,6 +1773,7 @@ static void rs_store(HostH2 *c, int status, const char *len_txt, const char *ext
   }
   s = &c->rs[ix];
   s->ok = 0;
+  s->raw = 0;
   s->extra_len = 0;
   s->blk_len = 0;
   if (grow((uint8_t **)&s->extra, &s->extra_len, &s->extra_cap, extra, extra_len) < 0) return;
@@ -1758,6 +1781,7 @@ static void rs_store(HostH2 *c, int status, const char *len_txt, const char *ext
   memcpy(s->len, len_txt, ln + 1);
   s->status = status;
   s->gen = c->enc.gen;
+  s->raw = 1;
   s->ok = 1;
 }
 
@@ -1806,10 +1830,18 @@ static int encode_response(HostH2 *c, H2Stream *s) {
   memset(insert, 0, sizeof insert);
   {
     H2Rs *hit = NULL;
+    int fresh = 1;
     if (!c->enc_sync)
       hit = rs_hit(c, status, send_len ? len_txt : "", extra, extra_len);
-    if (hit && c->date_rep_len && c->date_gen == c->enc.gen && memcmp(c->date_cur, date, 29) == 0 &&
-        hit->blk_len + c->date_rep_len <= sizeof final) {
+    /* Choice: rs_store keeps a block only when memo_rewritable
+       accepts it, and sets raw. The no-roll hit below trusts raw
+       and does not scan. A block planted after the store can still
+       hold a Huffman literal, so the date-roll path dry-runs
+       bump_dyn_indexes before the copy. That path runs about once
+       a second. A block it cannot patch is never copied: every memo
+       is dropped and this response is encoded fresh. */
+    if (hit && hit->raw && c->date_rep_len && c->date_gen == c->enc.gen &&
+        memcmp(c->date_cur, date, 29) == 0 && hit->blk_len + c->date_rep_len <= sizeof final) {
 #ifdef MURO_H2_TEST_HOOKS
       h2_rs_hits++;
 #endif
@@ -1817,7 +1849,8 @@ static int encode_response(HostH2 *c, H2Stream *s) {
       memcpy(final + hit->blk_len, c->date_rep, c->date_rep_len);
       fu = hit->blk_len + c->date_rep_len;
       fast = 1;
-    } else if (hit && hit->blk_len <= sizeof final) {
+      fresh = 0;
+    } else if (hit && hit->blk_len <= sizeof final && memo_rewritable(hit->blk, hit->blk_len)) {
       /* The stored fields still match the table. Only the date
          changed, so append it and keep the other shapes. */
       int er;
@@ -1829,7 +1862,11 @@ static int encode_response(HostH2 *c, H2Stream *s) {
       if (er < 0) failed = 1;
       else if (er == 1) date_ins = 1;
       else remember_date_rep(c, date, final + base, fu - base);
-    } else {
+      fresh = 0;
+    } else if (hit && hit->blk_len <= sizeof final) {
+      rs_invalidate(c);
+    }
+    if (fresh) {
     fs[nf].np = (const uint8_t *)":status";
     fs[nf].nl = 7;
     fs[nf].vp = (const uint8_t *)status_txt;
