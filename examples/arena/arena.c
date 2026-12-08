@@ -78,6 +78,9 @@ static int g_ports[4];
 static const int g_gzip[4] = {1, 0, 1, 1};
 static const int g_tls[4] = {0, 1, 0, 2};
 static int g_child_index;
+#if defined(__linux__)
+static pid_t parent_pid;
+#endif
 static int g_wake[2] = {-1, -1};
 static sigset_t g_oldmask;
 static volatile sig_atomic_t g_sig;
@@ -872,6 +875,13 @@ int main(int argc, char **argv) {
   fflush(stdout);
   fflush(stderr);
   memset(kids, 0, sizeof kids);
+#if defined(__linux__)
+  /* The supervisor's own PID. A listener compares its parent against
+     this, not against 1: when the arena binary is PID 1 of a
+     container, its listeners have a parent whose PID is 1, and a
+     getppid() == 1 test would take that for a dead parent. */
+  parent_pid = getpid();
+#endif
   for (i = 0; i < 4; i++) {
     pid_t pid;
     g_child_index = i;
@@ -894,7 +904,7 @@ int main(int argc, char **argv) {
       setpgid(0, 0);
 #if defined(__linux__)
       prctl(PR_SET_PDEATHSIG, SIGTERM);
-      if (getppid() == 1) _exit(1);
+      if (getppid() != parent_pid) _exit(1);
 #endif
       sigprocmask(SIG_SETMASK, &g_oldmask, NULL);
       code = run_listener(cfg, g_child_index);

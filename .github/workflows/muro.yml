@@ -148,6 +148,10 @@ jobs:
       # gzip when the package is installed. make c-gzip-zlib is the
       # zlib-only run.
       - name: Build and run the C drivers and muro-httpd
+        env:
+          # The PID 1 regression test in c/test_arena.py fails instead of
+          # skipping when it cannot create a PID namespace.
+          ARENA_REQUIRE_PID1: "1"
         run: make c-check
 
       - name: HTTP/1.1 conformance on epoll
