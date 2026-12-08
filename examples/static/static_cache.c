@@ -36,8 +36,7 @@ struct Entry {
      cache has been told to trust the watch. */
   int covered;
   /* Last identity check, monotonic milliseconds. A positive
-     revalidation interval uses this for a covered watch and for a
-     cache with no inotify fd. */
+     revalidation interval uses this for a covered watch. */
   uint64_t checked_ms;
   Entry *hash_next;
   Entry *lru_next;
@@ -505,12 +504,9 @@ static int entry_fresh(StaticCache *c, Entry *e, int want_br, int want_gz) {
     if (interval_covers(c, e, &now)) return 1;
     return revalidate_now(c, e, want_br, want_gz, now);
   }
-  /* No watch can be armed. Stat at most once per interval so a slow
-     path lookup is not paid on every request. */
-  if (c->infd < 0 && c->revalidate_ms > 0) {
-    if (interval_covers(c, e, &now)) return 1;
-    return revalidate_now(c, e, want_br, want_gz, now);
-  }
+  /* Without a watch nothing reports a replace, so every lookup stats.
+     That keeps a replaced file visible on the next request on
+     platforms with no inotify. */
   return entry_stat_ok(c, e, want_br, want_gz);
 }
 
@@ -694,7 +690,7 @@ int static_cache_store(StaticCache *c, const char *rel, int fd, const struct sta
     e->covered = 1;
 #endif
   /* Store just read the file. The interval, when set, starts here
-     for a covered watch and for a cache with no inotify fd. */
+     for a covered watch. */
   stamp_check(e, mono_ms());
   if (bytes > c->max_bytes) {
     free((void *)e->id.p);

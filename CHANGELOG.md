@@ -33,7 +33,7 @@
   A symlink, a link
   count above 1, and an entry whose watch could not be armed still
   use `fstatat` on every lookup. When no inotify fd can be opened,
-  each worker revalidates an entry at most once per second. An inotify queue overflow
+  every lookup uses `fstatat`. An inotify queue overflow
   drops every entry and every watch, then re-arms the root watch.
   A nameless directory event is ignored and does not read the event
   name.

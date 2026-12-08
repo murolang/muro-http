@@ -570,8 +570,8 @@ above 1, a watch that could not be armed, and an inotify overflow
 still use `fstatat`. Overflow drops every entry, and the next store
 decides coverage again. A second hard link created after the entry
 was stored is outside that decision. When the process cannot open
-an inotify fd, each worker revalidates an entry at most once per
-second, so a replace is visible within that second.
+an inotify fd, every lookup uses `fstatat`, so a replace is visible
+on the next request.
 Linux also watches each directory on the request path and drops an
 entry when the file, a sibling, or the directory itself changes,
 including a sibling that appears. When the kernel drops a watch
@@ -586,8 +586,8 @@ the cache entry or closes the fd, including when the client goes
 away mid-body. Replacing or deleting a file is visible on the next
 request, including on a keep-alive connection, when a directory
 watch reports the change. A covered entry whose watch does not
-report the change, and an entry with no watch, are visible within
-one second. Replacing a
+report the change is visible within one second. Where there is no
+watch (no inotify), every request checks the file. Replacing a
 directory (`mv sub sub.old; mv sub.new sub`) is visible the same
 way. A `pread` that
 returns no bytes while some of the announced length is still

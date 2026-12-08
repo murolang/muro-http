@@ -545,9 +545,7 @@ static void test_revalidate_interval(int dfd) {
   CHECK(store_pair(c, dfd, "rv.txt", &hit) == 1, "store rv");
   static_cache_release(hit.hold);
   CHECK(write_at(dfd, "rv.txt", "newer", 5) == 0, "rewrite rv");
-  CHECK(static_cache_find(c, "rv.txt", &hit) == 1, "inside the interval");
-  CHECK(hit.id.n == 3 && memcmp(hit.id.p, "old", 3) == 0, "interval keeps bytes");
-  static_cache_release(hit.hold);
+  CHECK(static_cache_find(c, "rv.txt", &hit) == 0, "no watch ignores the interval");
   static_cache_set_revalidate_ms(c, 0);
   CHECK(static_cache_find(c, "rv.txt", &hit) == 0, "interval 0 stats");
   static_cache_close(c);
