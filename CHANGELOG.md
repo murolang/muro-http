@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `c/muro-arena` stays up when it is PID 1 of a container. Each
+  listener group recorded its parent's death with
+  `prctl(PR_SET_PDEATHSIG, SIGTERM)` and then exited when
+  `getppid() == 1`. With the arena binary as the container's
+  entrypoint, the supervisor is PID 1, so every listener exited at
+  once and the container stopped with status 1 and no output. The
+  supervisor now saves its own PID before it forks, and a listener
+  exits only when `getppid()` differs from that saved PID.
 - TLS 1.3 prefers `TLS_AES_128_GCM_SHA256`, then
   `TLS_AES_256_GCM_SHA384`, then `TLS_CHACHA20_POLY1305_SHA256`.
   The server suite order is used. TLS 1.2 keeps the OpenSSL default
