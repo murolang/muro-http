@@ -3,8 +3,9 @@
 This section used to live in the root README.
 
 `--backend c` emits the core books `request.muro` (classify, the
-views, `findHeader`), `router.muro` (`rr_`, method and path match,
-405 `Allow`, `OPTIONS *`), `pipe.muro` (`pp_`, middleware step),
+views, `findHeader`), `router.muro` (`rr_`: the match, the method
+bitmask, the 405 Allow aggregation, the `OPTIONS *` predicate and
+its 204 response, and which route wins), `pipe.muro` (`pp_`, middleware step),
 `query.muro` (`qy_`, query and form pairs), `json.muro` (`js_ok`),
 `conn.muro`, `session.muro`, `admit.muro`, and
 `render.muro` (`httpRender`, `httpHead`, `httpChunked`, `httpDelim`,
@@ -27,7 +28,9 @@ shared or HTTP/2-only policy. `c/h2c.c` calls that and does not
 decide on its own.
 
 Hand-written core: `c/muro_http.h`, `c/router.c` (the route table,
-the middleware pointers, and the request accessors), `c/step.h`, `c/step_book.c`,
+the handler and middleware pointers, the hot per-route predicates
+`staticEq`, `oneParam`, and `starHit`, and the Allow line written
+into storage on the response), `c/step.h`, `c/step_book.c`,
 `c/step.c` (the reference step), `c/host.c`, `c/host_h2.c`, `c/host_poll.c`, `c/host_render.c`,
 `c/host_date.c`, `c/host_stream.c`, `c/proto.c`, `c/admit_glue.c`,
 `c/shim.c`. `c/host_tls.c` is the OpenSSL transport, linked only

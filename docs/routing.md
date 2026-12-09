@@ -27,19 +27,30 @@ match itself does not. Patterns and methods are case-sensitive.
 per pattern. A final `*` is a catch-all: `/static/*` matches
 `/static`, `/static/`, and `/static/a`, and does not match
 `/staticX`. The capture's name is `"*"`. The bytes are a span into
-the request path. They are not copied and they are not
-percent-decoded. A pattern that does not start with `/`, a star
-that is not last, or a `:` / `*` pattern with an empty segment is
-rejected at registration.
+the request path. They are not copied. `/static` captures the empty
+suffix, `/static/` captures `/`, and `/static/a` captures `/a`.
+A catch-all registered as `/*` matches every path that starts with
+`/`, including `/` itself. The capture is the whole path and
+includes the leading slash: `/` captures `/` (one byte), `/a`
+captures `/a`, and `//` captures `//`.
+
+The match does not percent-decode. `%2F` is the three bytes `%`,
+`2`, and `F`, not a slash, so `/a%2Fb` matches a static pattern of
+those bytes and does not match `/a/b` or `/a/:id`. Empty segments
+are not collapsed. The path `//` does not match `/` or `/:id`. A
+static pattern `//` matches that path exactly, and a static
+`/a//b` matches that path exactly and not `/a/b`. A pattern that
+does not start with `/`, a star that is not last, or a `:` / `*`
+pattern with an empty segment is rejected at registration.
 
 The first route whose path and method match runs. When the path
-matches and the method does not, the status is 405. The first
-path-matching route supplies that response. `deny_status` 0 builds
-`Allow` from the methods registered for the path (`HEAD` included
-when it was registered). A non-zero `deny_status` sends the header
-block and body the caller passed, and does not add `Allow`. No
-path match is 404, from `muro_http_router_not_found` or the default
-`404 Not Found`.
+matches and the method does not, the status is 405. `deny_status`
+0 builds `Allow` as the OR of the method masks of every route
+whose path matches (`HEAD` included when it was registered). The
+first path-matching route supplies a custom deny. A non-zero
+`deny_status` sends the header block and body the caller passed,
+and does not add `Allow`. No path match is 404, from
+`muro_http_router_not_found` or the default `404 Not Found`.
 
 `MURO_HTTP_ANY_METHOD` matches every method, including one the book
 does not name. It does not by itself add an Allow token.
@@ -94,6 +105,19 @@ not match. A streamed body with an empty buffered body returns -3:
 copy it first. `muro_http_json_ok` is well-formedness of one JSON
 value (depth 32, no raw controls, no lone surrogates). It does not
 build a tree. Bytes at or above 0x80 are not checked as UTF-8.
+32 nested arrays are accepted and 33 are rejected.
+
+The query accessor scans the query slice. That slice is part of
+the request target, inside the header block, so a query is at
+most `headerLimit` (16384, `priv/muro/http/limits.muro`). The form
+accessor scans the buffered body only. A body above `bodyLimit`
+(16384) is streamed, the accessor returns -3, and the caller
+copies it first. The host does not read a body past `max_body`
+(default 8388608). `muro_http_json_ok` scans the slice it is
+given and does not apply a length cap of its own. A request body
+the host delivers is still capped by `max_body`. Each of these
+accessors walks its whole slice on every call, so N lookups cost
+N scans.
 
 ## OPTIONS *
 

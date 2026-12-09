@@ -5,10 +5,15 @@
 **Breaking:** `OPTIONS *` is now answered by the host, before the
 application handler, with 204 and `Allow: GET, HEAD, POST, PUT,
 DELETE, OPTIONS, PATCH`, and the connection stays open. Previously
-the request reached the application handler, which answered 405 and
-closed the connection. A caller that wants a different `OPTIONS *`
-response sets `MuroHttpConfig.options_star` to its own handler. The
-new `MuroHttpConfig` and `MuroHttpRequest` fields are appended.
+the request reached the application handler, and the response
+depended on the application. The arena example rejected a target
+that does not start with `/`, so the status was 400 and the host
+closed the connection. The hello example answered 405 with body
+`method\n`, and the host closed. The stream example answered 200
+with `Allow` of the seven methods and kept the connection. A caller
+that wants that handler path sets `MuroHttpConfig.options_star` to
+its own handler. The new `MuroHttpConfig` and `MuroHttpRequest`
+fields are appended.
 
 - A router (`priv/muro/http/router.muro`, `c/router.c`) matches
   method and path: static segments, `:name` parameters, and a final

@@ -166,7 +166,9 @@ gets `no_application_protocol`. A plain HTTP request or other junk
 on the TLS port fails
 the handshake and is closed. A listener with no TLS handshake
 serves HTTP/2 when the connection starts with the prior-knowledge
-preface, and HTTP/1.1 otherwise. `Upgrade: h2c` is not used.
+preface, and HTTP/1.1 otherwise. `--h2-prior-only` (or
+`MURO_HTTP_H2_PRIOR_ONLY=1`) makes that listener HTTP/2 prior
+knowledge only. `Upgrade: h2c` is not used.
 Without the TLS flags a `-tls` binary
 is plain HTTP. A plain binary given the TLS flags exits 1. The
 handshake, reads, and writes are non-blocking inside the same

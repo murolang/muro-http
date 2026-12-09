@@ -21,11 +21,13 @@ cap is 67108864 bytes.
 `MURO_HTTP_MAX_BODY`, `MURO_HTTP_DRAIN_MS`, `MURO_HTTP_WORKERS`,
 `MURO_HTTP_H2_MAX_STREAMS`, `MURO_HTTP_WAIT`, `MURO_HTTP_GZIP`,
 `MURO_HTTP_GZIP_MIN_BYTES`, `MURO_HTTP_GZIP_LEVEL`,
-`MURO_HTTP_WS_PATH`, and `MURO_HTTP_WS_MAX_MESSAGE`.
+`MURO_HTTP_WS_PATH`, `MURO_HTTP_WS_MAX_MESSAGE`, and
+`MURO_HTTP_H2_PRIOR_ONLY`.
 `muro_http_config_arg` consumes `--bind`, `--port`, `--idle-ms`,
 `--max-connections`, `--max-body`, `--drain-ms`, `--workers`,
 `--h2-max-streams`, `--wait`, `--gzip`, `--gzip-min-bytes`,
-`--gzip-level`, `--ws-path`, `--ws-max-message`, and `--help`. A
+`--gzip-level`, `--ws-path`, `--ws-max-message`, `--h2-prior-only`,
+and `--help`. A
 bind host longer than 15 characters, or one `inet_pton` rejects,
 makes `muro_http_serve` return -2. A connection cap outside
 1..65536, a worker count outside 1..64, more than one worker on
