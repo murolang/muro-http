@@ -592,8 +592,10 @@ handshake.
 `OPTIONS *` is answered before the application handler: 204, with
 `Allow` listing `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`,
 and `PATCH`, and the connection stays open. Set `options_star` on
-the config to replace that response. The decision is `starCode`,
-`starStatus`, and `starAllow` in the router book.
+the config to replace that response. The decision is in the router
+book: `starAsk`, the predicate that is true only for the method
+`OPTIONS` and the target exactly `*`, and `starCode`, `starStatus`,
+and `starAllow`.
 
 A plain-TCP listener can name one WebSocket path with `ws_path`,
 `--ws-path`, or `MURO_HTTP_WS_PATH`. The default is off, and a server

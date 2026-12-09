@@ -2,7 +2,8 @@
 
 ## 0.3.0 - 2026-12-09
 
-**Breaking:** `OPTIONS *` is now answered by the host, before the
+**Breaking:** `OPTIONS *` is now decided by the router book, and the
+host sends that response before the
 application handler, with 204 and `Allow: GET, HEAD, POST, PUT,
 DELETE, OPTIONS, PATCH`, and the connection stays open. Previously
 the request reached the application handler, and the response
