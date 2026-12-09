@@ -1,0 +1,340 @@
+-- Query and form pairs.
+--
+-- find returns the first pair whose key, after '+' and %HH decoding,
+-- equals the key slice. A later pair with the same key sets dup and
+-- does not replace the value. off and len are a raw span of that
+-- value, before decoding. enc is 1 when the value contains '+' or
+-- '%'. bad is 1 when that value's '%' is not two hex digits.
+-- A bad escape in a different pair does not fail the lookup. A bad
+-- escape in a key makes that pair miss. '+' is a space. The host
+-- copies decoded bytes into caller storage only when enc is 1.
+-- formType accepts application/x-www-form-urlencoded, any ASCII case,
+-- then only optional whitespace, or whitespace, a semicolon, and
+-- anything after that semicolon. A longer token does not match.
+
+unboxed data Found : Type where
+  fd : Π (+ ok : U64) → Π (+ off : U64) → Π (+ len : U64) → Π (+ dup : U64) → Π (+ enc : U64) → Π (+ bad : U64) → Found
+
+unboxed data Qst : Type where
+  qst : Π (+ ph : U64) → Π (+ start : U64) → Π (+ keyOff : U64) → Π (+ keyLen : U64) → Π (+ have : U64) → Π (+ off : U64) → Π (+ len : U64) → Π (+ dup : U64) → Π (+ enc : U64) → Π (+ bad : U64) → Qst
+
+unboxed data Kst : Type where
+  kst : Π (+ pos : U64) → Π (+ fail : U64) → Π (+ bad : U64) → Π (+ esc : U64) → Π (+ nib : U64) → Kst
+
+unboxed data Vst : Type where
+  vst : Π (+ esc : U64) → Π (+ bad : U64) → Π (+ enc : U64) → Π (+ nib : U64) → Vst
+
+-- The Elixir emitter needs a word width on both sides of ori.
+-- Match fields do not carry one, so the or goes through a typed run.
+def qyBor : run internal Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → ori a b
+
+def qOk : run Π (+ f : Found) → U64 :=
+  λ (+ f : Found) →
+    match f motive (λ _ → U64)
+      | fd ok _off _len _dup _enc _bad => ok
+
+def qOff : run Π (+ f : Found) → U64 :=
+  λ (+ f : Found) →
+    match f motive (λ _ → U64)
+      | fd _ok off _len _dup _enc _bad => off
+
+def qLen : run Π (+ f : Found) → U64 :=
+  λ (+ f : Found) →
+    match f motive (λ _ → U64)
+      | fd _ok _off len _dup _enc _bad => len
+
+def qDup : run Π (+ f : Found) → U64 :=
+  λ (+ f : Found) →
+    match f motive (λ _ → U64)
+      | fd _ok _off _len dup _enc _bad => dup
+
+def qEnc : run Π (+ f : Found) → U64 :=
+  λ (+ f : Found) →
+    match f motive (λ _ → U64)
+      | fd _ok _off _len _dup enc _bad => enc
+
+def qBad : run Π (+ f : Found) → U64 :=
+  λ (+ f : Found) →
+    match f motive (λ _ → U64)
+      | fd _ok _off _len _dup _enc bad => bad
+
+def hexNib : run Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (lti b (toU8 48)) motive (λ _ → U64)
+      | wtrue => toU64 255
+      | wfalse =>
+          (match (lti (toU8 57) b) motive (λ _ → U64)
+            | wtrue =>
+                (match (lti b (toU8 65)) motive (λ _ → U64)
+                  | wtrue => toU64 255
+                  | wfalse =>
+                      (match (lti (toU8 70) b) motive (λ _ → U64)
+                        | wtrue =>
+                            (match (lti b (toU8 97)) motive (λ _ → U64)
+                              | wtrue => toU64 255
+                              | wfalse =>
+                                  (match (lti (toU8 102) b) motive (λ _ → U64)
+                                    | wtrue => toU64 255
+                                    | wfalse => asU64 (subi b (toU8 87))))
+                        | wfalse => asU64 (subi b (toU8 55))))
+            | wfalse => asU64 (subi b (toU8 48)))
+
+def pctByte : run Π (+ hi : U8) → Π (+ lo : U8) → U64 :=
+  λ (+ hi : U8) → λ (+ lo : U8) →
+    match (eqi (hexNib hi) (toU64 255)) motive (λ _ → U64)
+      | wtrue => toU64 256
+      | wfalse =>
+          (match (eqi (hexNib lo) (toU64 255)) motive (λ _ → U64)
+            | wtrue => toU64 256
+            | wfalse => addi (muli (hexNib hi) (toU64 16)) (hexNib lo))
+
+def expand : run Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (eqi b (toU8 43)) motive (λ _ → U64)
+      | wtrue => toU64 32
+      | wfalse => asU64 b
+
+def qyByte : run internal Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U8)
+      | wsome b => b
+      | wnone => toU8 0
+
+def qyIdx : run internal Π (+ s : Slice) → Π (+ r : Slice) → U64 :=
+  λ (+ s : Slice) → λ (+ r : Slice) →
+    subi (sliceLen s) (addi (sliceLen r) (toU64 1))
+
+def qyPos : run internal Π (+ pos : U64) → Π (+ fail : U64) → Π (+ key : Slice) → Π (+ b : U64) → Π (+ which : U64) → U64 :=
+  λ (+ pos : U64) → λ (+ fail : U64) → λ (+ key : Slice) → λ (+ b : U64) → λ (+ which : U64) →
+    match (eqi fail (toU64 1)) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi which (toU64 0)) motive (λ _ → U64)
+            | wtrue => pos
+            | wfalse => fail)
+      | wfalse =>
+          (match (lti pos (sliceLen key)) motive (λ _ → U64)
+            | wtrue =>
+                (match (eqi b (asU64 (qyByte key pos))) motive (λ _ → U64)
+                  | wtrue =>
+                      (match (eqi which (toU64 0)) motive (λ _ → U64)
+                        | wtrue => addi pos (toU64 1)
+                        | wfalse => toU64 0)
+                  | wfalse =>
+                      (match (eqi which (toU64 0)) motive (λ _ → U64)
+                        | wtrue => pos
+                        | wfalse => toU64 1))
+            | wfalse =>
+                (match (eqi which (toU64 0)) motive (λ _ → U64)
+                  | wtrue => pos
+                  | wfalse => toU64 1))
+
+def qyK : run internal Π (+ key : Slice) → Π (+ b : U8) → Π (+ st : Kst) → Kst :=
+  λ (+ key : Slice) → λ (+ b : U8) → λ (+ st : Kst) →
+    match st motive (λ _ → Kst)
+      | kst pos fail bad esc nib =>
+          (match (eqi (qyBor fail bad) (toU64 0)) motive (λ _ → Kst)
+            | wtrue =>
+                (match (eqi esc (toU64 0)) motive (λ _ → Kst)
+                  | wtrue =>
+                      (match (eqi b (toU8 37)) motive (λ _ → Kst)
+                        | wtrue => kst pos fail bad (toU64 1) nib
+                        | wfalse =>
+                            (match (eqi b (toU8 43)) motive (λ _ → Kst)
+                              | wtrue => kst (qyPos pos fail key (toU64 32) (toU64 0)) (qyPos pos fail key (toU64 32) (toU64 1)) bad esc nib
+                              | wfalse => kst (qyPos pos fail key (asU64 b) (toU64 0)) (qyPos pos fail key (asU64 b) (toU64 1)) bad esc nib))
+                  | wfalse =>
+                      (match (eqi esc (toU64 1)) motive (λ _ → Kst)
+                        | wtrue =>
+                            (match (eqi (hexNib b) (toU64 255)) motive (λ _ → Kst)
+                              | wtrue => kst pos fail (toU64 1) esc nib
+                              | wfalse => kst pos fail bad (toU64 2) (hexNib b))
+                        | wfalse =>
+                            (match (eqi (hexNib b) (toU64 255)) motive (λ _ → Kst)
+                              | wtrue => kst pos fail (toU64 1) esc nib
+                              | wfalse => kst (qyPos pos fail key (addi (muli nib (toU64 16)) (hexNib b)) (toU64 0)) (qyPos pos fail key (addi (muli nib (toU64 16)) (hexNib b)) (toU64 1)) bad (toU64 0) (toU64 0))))
+            | wfalse => st)
+
+def qyKeyEq : run internal Π (+ raw : Slice) → Π (+ key : Slice) → U64 :=
+  λ (+ raw : Slice) → λ (+ key : Slice) →
+    match (sliceFold Kst (kst (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)) (λ (b : U8) → λ (_r : Slice) → λ (st : Kst) → qyK key b st) raw) motive (λ _ → U64)
+      | kst pos fail bad esc _nib =>
+          (match (eqi (qyBor (qyBor fail bad) esc) (toU64 0)) motive (λ _ → U64)
+            | wtrue =>
+                (match (eqi pos (sliceLen key)) motive (λ _ → U64)
+                  | wtrue => toU64 1
+                  | wfalse => toU64 0)
+            | wfalse => toU64 0)
+
+def qyV : run internal Π (+ b : U8) → Π (+ st : Vst) → Vst :=
+  λ (+ b : U8) → λ (+ st : Vst) →
+    match st motive (λ _ → Vst)
+      | vst esc bad enc nib =>
+          (match (eqi bad (toU64 1)) motive (λ _ → Vst)
+            | wtrue => st
+            | wfalse =>
+                (match (eqi esc (toU64 0)) motive (λ _ → Vst)
+                  | wtrue =>
+                      (match (eqi b (toU8 37)) motive (λ _ → Vst)
+                        | wtrue => vst (toU64 1) bad (toU64 1) nib
+                        | wfalse =>
+                            (match (eqi b (toU8 43)) motive (λ _ → Vst)
+                              | wtrue => vst esc bad (toU64 1) nib
+                              | wfalse => st))
+                  | wfalse =>
+                      (match (eqi esc (toU64 1)) motive (λ _ → Vst)
+                        | wtrue =>
+                            (match (eqi (hexNib b) (toU64 255)) motive (λ _ → Vst)
+                              | wtrue => vst esc (toU64 1) enc nib
+                              | wfalse => vst (toU64 2) bad enc (hexNib b))
+                        | wfalse =>
+                            (match (eqi (hexNib b) (toU64 255)) motive (λ _ → Vst)
+                              | wtrue => vst esc (toU64 1) enc nib
+                              | wfalse => vst (toU64 0) bad enc (toU64 0)))))
+
+def qyVal : run internal Π (+ s : Slice) → Vst :=
+  λ (+ s : Slice) →
+    sliceFold Vst (vst (toU64 0) (toU64 0) (toU64 0) (toU64 0))
+      (λ (b : U8) → λ (_r : Slice) → λ (st : Vst) → qyV b st)
+      s
+
+def qyTake : run internal Π (+ st : Qst) → Π (+ query : Slice) → Π (+ key : Slice) → Π (+ keyOff : U64) → Π (+ keyLen : U64) → Π (+ valOff : U64) → Π (+ valLen : U64) → Qst :=
+  λ (+ st : Qst) → λ (+ query : Slice) → λ (+ key : Slice) → λ (+ keyOff : U64) → λ (+ keyLen : U64) → λ (+ valOff : U64) → λ (+ valLen : U64) →
+    match st motive (λ _ → Qst)
+      | qst ph start _keyOff _keyLen have off len dup enc bad =>
+          (match (eqi (qyKeyEq (slice query keyOff keyLen) key) (toU64 1)) motive (λ _ → Qst)
+            | wtrue =>
+                (match (eqi have (toU64 0)) motive (λ _ → Qst)
+                  | wtrue =>
+                      (match (qyVal (slice query valOff valLen)) motive (λ _ → Qst)
+                        | vst esc vbad venc _nib =>
+                            (match (eqi esc (toU64 0)) motive (λ _ → Qst)
+                              | wtrue => qst ph start (toU64 0) (toU64 0) (toU64 1) valOff valLen dup venc vbad
+                              | wfalse => qst ph start (toU64 0) (toU64 0) (toU64 1) valOff valLen dup venc (toU64 1)))
+                  | wfalse => qst ph start (toU64 0) (toU64 0) have off len (toU64 1) enc bad)
+            | wfalse => st)
+
+def qyBlank : run internal Qst :=
+  qst (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def qyStep : run internal Π (+ query : Slice) → Π (+ key : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ st : Qst) → Qst :=
+  λ (+ query : Slice) → λ (+ key : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ st : Qst) →
+    match st motive (λ _ → Qst)
+      | qst ph start keyOff keyLen have off len dup enc bad =>
+          (match (eqi b (toU8 38)) motive (λ _ → Qst)
+            | wtrue =>
+                (match (eqi ph (toU64 0)) motive (λ _ → Qst)
+                  | wtrue => qyTake (qst (toU64 0) (addi (qyIdx query r) (toU64 1)) (toU64 0) (toU64 0) have off len dup enc bad) query key start (subi (qyIdx query r) start) (qyIdx query r) (toU64 0)
+                  | wfalse => qyTake (qst (toU64 0) (addi (qyIdx query r) (toU64 1)) (toU64 0) (toU64 0) have off len dup enc bad) query key keyOff keyLen start (subi (qyIdx query r) start))
+            | wfalse =>
+                (match (eqi (andi (match (eqi b (toU8 61)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0) (match (eqi ph (toU64 0)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0)) (toU64 1)) motive (λ _ → Qst)
+                  | wtrue => qst (toU64 1) (addi (qyIdx query r) (toU64 1)) start (subi (qyIdx query r) start) have off len dup enc bad
+                  | wfalse => st))
+
+def qyEnd : run internal Π (+ st : Qst) → Π (+ query : Slice) → Π (+ key : Slice) → Qst :=
+  λ (+ st : Qst) → λ (+ query : Slice) → λ (+ key : Slice) →
+    match st motive (λ _ → Qst)
+      | qst ph start keyOff keyLen have off len dup enc bad =>
+          (match (eqi ph (toU64 1)) motive (λ _ → Qst)
+            | wtrue => qyTake st query key keyOff keyLen start (subi (sliceLen query) start)
+            | wfalse =>
+                (match (lti start (sliceLen query)) motive (λ _ → Qst)
+                  | wtrue => qyTake st query key start (subi (sliceLen query) start) (sliceLen query) (toU64 0)
+                  | wfalse => st))
+
+def qyOf : run internal Π (+ st : Qst) → Found :=
+  λ (+ st : Qst) →
+    match st motive (λ _ → Found)
+      | qst _ph _start _keyOff _keyLen have off len dup enc bad =>
+          fd have off len dup enc bad
+
+def find : run Π (+ query : Slice) → Π (+ key : Slice) → Found :=
+  λ (+ query : Slice) → λ (+ key : Slice) →
+    qyOf (qyEnd (sliceFold Qst qyBlank (λ (b : U8) → λ (r : Slice) → λ (st : Qst) → qyStep query key b r st) query) query key)
+
+def qyLower : run internal Π (+ b : U8) → U8 :=
+  λ (+ b : U8) →
+    match (lti b (toU8 65)) motive (λ _ → U8)
+      | wtrue => b
+      | wfalse =>
+          (match (lti (toU8 90) b) motive (λ _ → U8)
+            | wtrue => b
+            | wfalse => addi b (toU8 32))
+
+def formLit : run internal Slice := b"application/x-www-form-urlencoded"
+
+def qyMedia : run internal Π (+ s : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ acc : U64) →
+    match (eqi acc (toU64 1)) motive (λ _ → U64)
+      | wtrue => acc
+      | wfalse =>
+          (match (eqi (qyLower (qyByte s (subi (sliceLen formLit) (addi (sliceLen r) (toU64 1))))) b) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+
+def qyTail : run internal Π (+ b : U8) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ acc : U64) →
+    match (eqi acc (toU64 0)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (eqi acc (toU64 2)) motive (λ _ → U64)
+            | wtrue => toU64 2
+            | wfalse =>
+                (match (eqi b (toU8 32)) motive (λ _ → U64)
+                  | wtrue => toU64 1
+                  | wfalse =>
+                      (match (eqi b (toU8 9)) motive (λ _ → U64)
+                        | wtrue => toU64 1
+                        | wfalse =>
+                            (match (eqi b (toU8 59)) motive (λ _ → U64)
+                              | wtrue => toU64 2
+                              | wfalse => toU64 0))))
+
+def formType : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (lti (sliceLen s) (sliceLen formLit)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (eqi (sliceFold U64 (toU64 0) (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → qyMedia s b r acc) formLit) (toU64 0)) motive (λ _ → U64)
+            | wtrue =>
+                (match (eqi (sliceFold U64 (toU64 1) (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → qyTail b acc) (slice s (sliceLen formLit) (subi (sliceLen s) (sliceLen formLit)))) (toU64 0)) motive (λ _ → U64)
+                  | wtrue => toU64 0
+                  | wfalse => toU64 1)
+            | wfalse => toU64 0)
+
+def q-a : evidence {qOk (find b"a=1&b=2" b"a") ≡ toU64 1 : U64} := refl
+def q-a-off : evidence {qOff (find b"a=1&b=2" b"a") ≡ toU64 2 : U64} := refl
+def q-a-len : evidence {qLen (find b"a=1&b=2" b"a") ≡ toU64 1 : U64} := refl
+def q-a-dup : evidence {qDup (find b"a=1&b=2" b"a") ≡ toU64 0 : U64} := refl
+def q-a-enc : evidence {qEnc (find b"a=1&b=2" b"a") ≡ toU64 0 : U64} := refl
+def q-a-bad : evidence {qBad (find b"a=1&b=2" b"a") ≡ toU64 0 : U64} := refl
+def q-b-off : evidence {qOff (find b"a=1&b=2" b"b") ≡ toU64 6 : U64} := refl
+def q-miss : evidence {qOk (find b"a=1&b=2" b"c") ≡ toU64 0 : U64} := refl
+def q-dup : evidence {qDup (find b"a=1&a=2" b"a") ≡ toU64 1 : U64} := refl
+def q-dup-off : evidence {qOff (find b"a=1&a=2" b"a") ≡ toU64 2 : U64} := refl
+def q-pct-enc : evidence {qEnc (find b"a=%31" b"a") ≡ toU64 1 : U64} := refl
+def q-pct-bad : evidence {qBad (find b"a=%31" b"a") ≡ toU64 0 : U64} := refl
+def q-pct-off : evidence {qOff (find b"a=%31" b"a") ≡ toU64 2 : U64} := refl
+def q-pct-len : evidence {qLen (find b"a=%31" b"a") ≡ toU64 3 : U64} := refl
+def q-cut : evidence {qBad (find b"a=%" b"a") ≡ toU64 1 : U64} := refl
+def q-zz : evidence {qBad (find b"a=%zz" b"a") ≡ toU64 1 : U64} := refl
+def q-key : evidence {qOk (find b"%61=x" b"a") ≡ toU64 1 : U64} := refl
+def q-key-off : evidence {qOff (find b"%61=x" b"a") ≡ toU64 4 : U64} := refl
+def q-key-len : evidence {qLen (find b"%61=x" b"a") ≡ toU64 1 : U64} := refl
+def q-plus : evidence {qEnc (find b"a=b+c" b"a") ≡ toU64 1 : U64} := refl
+def q-plus-len : evidence {qLen (find b"a=b+c" b"a") ≡ toU64 3 : U64} := refl
+def q-other-bad : evidence {qBad (find b"b=%&a=1" b"a") ≡ toU64 0 : U64} := refl
+def q-other-off : evidence {qOff (find b"b=%&a=1" b"a") ≡ toU64 6 : U64} := refl
+def q-plus-key : evidence {qOk (find b"a+b=1" b"a b") ≡ toU64 1 : U64} := refl
+def pct-31 : evidence {pctByte (toU8 51) (toU8 49) ≡ toU64 49 : U64} := refl
+def pct-zz : evidence {pctByte (toU8 122) (toU8 122) ≡ toU64 256 : U64} := refl
+def exp-plus : evidence {expand (toU8 43) ≡ toU64 32 : U64} := refl
+def exp-A : evidence {expand (toU8 65) ≡ toU64 65 : U64} := refl
+def form-exact : evidence {formType b"application/x-www-form-urlencoded" ≡ toU64 1 : U64} := refl
+def form-case : evidence {formType b"Application/X-WWW-Form-Urlencoded" ≡ toU64 1 : U64} := refl
+def form-param : evidence {formType b"application/x-www-form-urlencoded; charset=UTF-8" ≡ toU64 1 : U64} := refl
+def form-ows : evidence {formType b"application/x-www-form-urlencoded ;charset=UTF-8" ≡ toU64 1 : U64} := refl
+def form-json : evidence {formType b"application/json" ≡ toU64 0 : U64} := refl
+def form-longer : evidence {formType b"application/x-www-form-urlencoded-extra" ≡ toU64 0 : U64} := refl
+def form-junk : evidence {formType b"application/x-www-form-urlencoded    junk" ≡ toU64 0 : U64} := refl
+def form-empty : evidence {formType b"" ≡ toU64 0 : U64} := refl

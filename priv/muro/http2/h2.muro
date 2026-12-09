@@ -92,6 +92,23 @@ data Preface : Type where
   prefacePartial : Preface
   prefaceBad : Preface
 
+-- What a cleartext listener is willing to speak before the preface
+-- is complete. polShared is HTTP/1.1 with h2c prior knowledge.
+-- polH2Only is HTTP/2 prior knowledge and nothing else.
+data ListenPol : Type where
+  polShared : ListenPol
+  polH2Only : ListenPol
+
+-- What the host does with the bytes it already has.
+-- openWait: read more. openHttp1: hand the bytes to HTTP/1.1.
+-- openHttp2: the preface matched. openH2Err: HTTP/2 connection
+-- error, GOAWAY PROTOCOL_ERROR, then close.
+data OpenAct : Type where
+  openWait : OpenAct
+  openHttp1 : OpenAct
+  openHttp2 : OpenAct
+  openH2Err : OpenAct
+
 -- RFC 9113 §5.1 stream states.
 data StreamState : Type where
   ssIdle : StreamState
@@ -221,6 +238,36 @@ def checkPreface : run Π (+ s : Slice) → Preface :=
           (match (sliceEq (slice s (toU64 0) prefaceLen) prefaceBytes) motive (λ _ → Preface)
             | wtrue => prefaceOk
             | wfalse => prefaceBad)
+
+-- Cleartext opening. checkPreface classifies the bytes. This chooses
+-- the listener's next step. A matching preface is HTTP/2 even if the
+-- peer has already closed. A strict prefix with the peer still open
+-- and the idle timer still running waits. A bad preface, a prefix
+-- the peer closed, or a prefix that sits until idle, is HTTP/1.1 on
+-- a shared listener (that is how an HTTP/1.1 client is recognized)
+-- and an HTTP/2 connection error on a prior-knowledge-only listener.
+-- RFC 9113 section 3.4: an invalid preface is a connection error of
+-- type PROTOCOL_ERROR. The same section allows omitting GOAWAY when
+-- the peer might not be HTTP/2. On an h2-only listener the host
+-- still sends it: the idle path still has a socket, and a prefix
+-- that ended without becoming the preface is not a valid connection
+-- preface. peerEnd and idle have the same answer. peerEnd is the
+-- one the host should set when both are true.
+def clearOpen : run Π (+ pre : Preface) → Π (+ peerEnd : U64) → Π (+ idle : U64) → Π (+ pol : ListenPol) → OpenAct :=
+  λ (+ pre : Preface) → λ (+ peerEnd : U64) → λ (+ idle : U64) → λ (+ pol : ListenPol) →
+    match pre motive (λ _ → OpenAct)
+      | prefaceOk => openHttp2
+      | prefacePartial =>
+          (match (eqi (ori peerEnd idle) (toU64 0)) motive (λ _ → OpenAct)
+            | wtrue => openWait
+            | wfalse =>
+                (match pol motive (λ _ → OpenAct)
+                  | polShared => openHttp1
+                  | polH2Only => openH2Err))
+      | prefaceBad =>
+          (match pol motive (λ _ → OpenAct)
+            | polShared => openHttp1
+            | polH2Only => openH2Err)
 
 -- Frame header (§4.1).
 
@@ -1986,3 +2033,17 @@ def class-stream-closed : evidence {faultClass (fault ssHalfClosedRemote evRecvD
 def code-stream-closed : evidence {faultCode (fault ssHalfClosedRemote evRecvData) ≡ streamClosed : ErrCode} := refl
 def class-conn-closed : evidence {faultClass (fault ssClosed evRecvHeaders) ≡ clsConn : Class} := refl
 def code-conn-protocol : evidence {faultCode (fault ssIdle evRecvData) ≡ protocolError : ErrCode} := refl
+
+-- Cleartext preface policy. Shared keeps today's map. h2-only turns
+-- a bad preface, an ended prefix, or an idle prefix into a connection
+-- error. A finished preface is HTTP/2 on either listener.
+def clear-shared-bad : evidence {clearOpen prefaceBad (toU64 0) (toU64 0) polShared ≡ openHttp1 : OpenAct} := refl
+def clear-only-bad : evidence {clearOpen prefaceBad (toU64 0) (toU64 0) polH2Only ≡ openH2Err : OpenAct} := refl
+def clear-shared-wait : evidence {clearOpen prefacePartial (toU64 0) (toU64 0) polShared ≡ openWait : OpenAct} := refl
+def clear-only-wait : evidence {clearOpen prefacePartial (toU64 0) (toU64 0) polH2Only ≡ openWait : OpenAct} := refl
+def clear-shared-eof : evidence {clearOpen prefacePartial (toU64 1) (toU64 0) polShared ≡ openHttp1 : OpenAct} := refl
+def clear-only-eof : evidence {clearOpen prefacePartial (toU64 1) (toU64 0) polH2Only ≡ openH2Err : OpenAct} := refl
+def clear-shared-idle : evidence {clearOpen prefacePartial (toU64 0) (toU64 1) polShared ≡ openHttp1 : OpenAct} := refl
+def clear-only-idle : evidence {clearOpen prefacePartial (toU64 0) (toU64 1) polH2Only ≡ openH2Err : OpenAct} := refl
+def clear-ok : evidence {clearOpen prefaceOk (toU64 0) (toU64 0) polShared ≡ openHttp2 : OpenAct} := refl
+def clear-ok-eof : evidence {clearOpen prefaceOk (toU64 1) (toU64 1) polH2Only ≡ openHttp2 : OpenAct} := refl

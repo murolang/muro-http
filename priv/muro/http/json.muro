@@ -1,0 +1,587 @@
+-- One JSON value, well-formed or not. This is not a document model.
+--
+-- ok is 1 for one value and optional surrounding whitespace.
+-- Objects and arrays nest at most 32 deep. A trailing comma is
+-- rejected. \u rejects U+D800 through U+DFFF, so a surrogate pair is
+-- rejected too. Bytes at or above 0x80 inside a string are not
+-- checked as UTF-8. A raw control byte below 0x20 is rejected.
+-- The host does not build a tree. It asks only whether the slice
+-- is one value.
+
+unboxed data JSt : Type where
+  jst : Π (+ ph : U64) → Π (+ bad : U64) → Π (+ depth : U64) → Π (+ nest : U64) → Π (+ aux : U64) → Π (+ hex : U64) → Π (+ gap : U64) → Π (+ key : U64) → JSt
+
+def jsMk : run internal Π (+ ph : U64) → Π (+ bad : U64) → Π (+ depth : U64) → Π (+ nest : U64) → Π (+ aux : U64) → Π (+ hex : U64) → Π (+ gap : U64) → Π (+ key : U64) → JSt :=
+  λ (+ ph : U64) → λ (+ bad : U64) → λ (+ depth : U64) → λ (+ nest : U64) → λ (+ aux : U64) → λ (+ hex : U64) → λ (+ gap : U64) → λ (+ key : U64) →
+    jst ph bad depth nest aux hex gap key
+
+def jsBlank : run internal JSt :=
+  jsMk (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def jsBad : run internal Π (+ st : JSt) → JSt :=
+  λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst ph _bad depth nest aux hex gap key => jsMk ph (toU64 1) depth nest aux hex gap key
+
+def jsWs : run internal Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (eqi b (toU8 32)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (eqi b (toU8 9)) motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse =>
+                (match (eqi b (toU8 10)) motive (λ _ → U64)
+                  | wtrue => toU64 1
+                  | wfalse =>
+                      (match (eqi b (toU8 13)) motive (λ _ → U64)
+                        | wtrue => toU64 1
+                        | wfalse => toU64 0)))
+
+def jsHex : run internal Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (lti b (toU8 48)) motive (λ _ → U64)
+      | wtrue => toU64 255
+      | wfalse =>
+          (match (lti (toU8 57) b) motive (λ _ → U64)
+            | wtrue =>
+                (match (lti b (toU8 65)) motive (λ _ → U64)
+                  | wtrue => toU64 255
+                  | wfalse =>
+                      (match (lti (toU8 70) b) motive (λ _ → U64)
+                        | wtrue =>
+                            (match (lti b (toU8 97)) motive (λ _ → U64)
+                              | wtrue => toU64 255
+                              | wfalse =>
+                                  (match (lti (toU8 102) b) motive (λ _ → U64)
+                                    | wtrue => toU64 255
+                                    | wfalse => asU64 (subi b (toU8 87))))
+                        | wfalse => asU64 (subi b (toU8 55))))
+            | wfalse => asU64 (subi b (toU8 48)))
+
+def jsDig : run internal Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (lti b (toU8 48)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (lti (toU8 57) b) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+
+def jsNz : run internal Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (lti b (toU8 49)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (lti (toU8 57) b) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+
+def jsExp : run internal Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (eqi b (toU8 101)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (eqi b (toU8 69)) motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse => toU64 0)
+
+def jsTerm : run internal Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (eqi (jsWs b) (toU64 1)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (eqi b (toU8 44)) motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse =>
+                (match (eqi b (toU8 125)) motive (λ _ → U64)
+                  | wtrue => toU64 1
+                  | wfalse =>
+                      (match (eqi b (toU8 93)) motive (λ _ → U64)
+                        | wtrue => toU64 1
+                        | wfalse => toU64 0)))
+
+def jsDbl : run internal Π (+ i : U64) → Π (acc : U64) → Π (r : Slice) → U64 :=
+  λ (+ i : U64) → λ (acc : U64) → λ (r : Slice) →
+    match (lti (subi (toU64 32) (addi (sliceLen r) (toU64 1))) i) motive (λ _ → U64)
+      | wtrue => muli acc (toU64 2)
+      | wfalse => acc
+
+def jsMask : run internal Π (+ i : U64) → U64 :=
+  λ (+ i : U64) →
+    sliceFold U64 (toU64 1)
+      (λ (_b : U8) → λ (r : Slice) → λ (acc : U64) → jsDbl i acc r)
+      b"................................"
+
+def jsWith : run internal Π (+ nest : U64) → Π (+ i : U64) → U64 :=
+  λ (+ nest : U64) → λ (+ i : U64) → ori nest (jsMask i)
+
+def jsDrop : run internal Π (+ nest : U64) → Π (+ i : U64) → U64 :=
+  λ (+ nest : U64) → λ (+ i : U64) → andi nest (noti (jsMask i))
+
+def jsHas : run internal Π (+ nest : U64) → Π (+ i : U64) → U64 :=
+  λ (+ nest : U64) → λ (+ i : U64) →
+    match (eqi (andi nest (jsMask i)) (toU64 0)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse => toU64 1
+
+def jsSur : run internal Π (+ h : U64) → U64 :=
+  λ (+ h : U64) →
+    match (lti h (toU64 55296)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (lti (toU64 57343) h) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+
+def jsEnd : run internal Π (+ st : JSt) → JSt :=
+  λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst _ph bad depth nest _aux _hex _gap _key =>
+          (match (eqi depth (toU64 0)) motive (λ _ → JSt)
+            | wtrue => jsMk (toU64 7) bad depth nest (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+            | wfalse => jsMk (toU64 1) bad depth nest (toU64 0) (toU64 0) (toU64 0) (toU64 0))
+
+def jsOpen : run internal Π (+ arr : U64) → Π (+ st : JSt) → JSt :=
+  λ (+ arr : U64) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst _ph bad depth nest _aux _hex _gap _key =>
+          (match (lti (toU64 32) (addi depth (toU64 1))) motive (λ _ → JSt)
+            | wtrue => jsBad st
+            | wfalse =>
+                (match (eqi arr (toU64 1)) motive (λ _ → JSt)
+                  | wtrue => jsMk (toU64 0) bad (addi depth (toU64 1)) (jsWith nest depth) (toU64 0) (toU64 0) (toU64 1) (toU64 0)
+                  | wfalse => jsMk (toU64 8) bad (addi depth (toU64 1)) (jsDrop nest depth) (toU64 0) (toU64 0) (toU64 1) (toU64 0)))
+
+def jsClose : run internal Π (+ wantArr : U64) → Π (+ st : JSt) → JSt :=
+  λ (+ wantArr : U64) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst _ph bad depth nest _aux _hex gap _key =>
+          (match (eqi depth (toU64 0)) motive (λ _ → JSt)
+            | wtrue => jsBad st
+            | wfalse =>
+                (match (eqi gap (toU64 2)) motive (λ _ → JSt)
+                  | wtrue => jsBad st
+                  | wfalse =>
+                      (match (eqi (jsHas nest (subi depth (toU64 1))) wantArr) motive (λ _ → JSt)
+                        | wtrue =>
+                            (match (eqi (subi depth (toU64 1)) (toU64 0)) motive (λ _ → JSt)
+                              | wtrue => jsMk (toU64 7) bad (toU64 0) nest (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                              | wfalse => jsMk (toU64 1) bad (subi depth (toU64 1)) nest (toU64 0) (toU64 0) (toU64 0) (toU64 0))
+                        | wfalse => jsBad st)))
+
+def jsAfter : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst ph bad depth nest aux hex gap key =>
+          (match (eqi (jsWs b) (toU64 1)) motive (λ _ → JSt)
+            | wtrue => st
+            | wfalse =>
+                (match (eqi b (toU8 44)) motive (λ _ → JSt)
+                  | wtrue =>
+                      (match (eqi (ori (match (eqi depth (toU64 0)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0) gap) (toU64 0)) motive (λ _ → JSt)
+                        | wtrue =>
+                            (match (eqi (jsHas nest (subi depth (toU64 1))) (toU64 1)) motive (λ _ → JSt)
+                              | wtrue => jsMk (toU64 0) bad depth nest aux hex (toU64 2) key
+                              | wfalse => jsMk (toU64 8) bad depth nest aux hex (toU64 2) key)
+                        | wfalse => jsBad st)
+                  | wfalse =>
+                      (match (eqi b (toU8 93)) motive (λ _ → JSt)
+                        | wtrue => jsClose (toU64 1) st
+                        | wfalse =>
+                            (match (eqi b (toU8 125)) motive (λ _ → JSt)
+                              | wtrue => jsClose (toU64 0) st
+                              | wfalse => jsBad st))))
+
+def jsNumEnd : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst _ph bad depth nest _aux _hex _gap _key =>
+          (match (eqi depth (toU64 0)) motive (λ _ → JSt)
+            | wtrue =>
+                (match (eqi (jsWs b) (toU64 1)) motive (λ _ → JSt)
+                  | wtrue => jsMk (toU64 7) bad depth nest (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                  | wfalse => jsBad st)
+            | wfalse => jsAfter b (jsMk (toU64 1) bad depth nest (toU64 0) (toU64 0) (toU64 0) (toU64 0)))
+
+def jsNum : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst ph bad depth nest aux hex gap key =>
+          (match (eqi aux (toU64 0)) motive (λ _ → JSt)
+            | wtrue =>
+                (match (eqi (jsDig b) (toU64 1)) motive (λ _ → JSt)
+                  | wtrue =>
+                      (match (eqi b (toU8 48)) motive (λ _ → JSt)
+                        | wtrue => jsMk ph bad depth nest (toU64 1) hex gap key
+                        | wfalse => jsMk ph bad depth nest (toU64 2) hex gap key)
+                  | wfalse => jsBad st)
+            | wfalse =>
+                (match (eqi aux (toU64 1)) motive (λ _ → JSt)
+                  | wtrue =>
+                      (match (eqi (jsDig b) (toU64 1)) motive (λ _ → JSt)
+                        | wtrue => jsBad st
+                        | wfalse =>
+                            (match (eqi b (toU8 46)) motive (λ _ → JSt)
+                              | wtrue => jsMk ph bad depth nest (toU64 3) hex gap key
+                              | wfalse =>
+                                  (match (eqi (jsExp b) (toU64 1)) motive (λ _ → JSt)
+                                    | wtrue => jsMk ph bad depth nest (toU64 5) hex gap key
+                                    | wfalse =>
+                                        (match (eqi (jsTerm b) (toU64 1)) motive (λ _ → JSt)
+                                          | wtrue => jsNumEnd b st
+                                          | wfalse => jsBad st))))
+                  | wfalse =>
+                      (match (eqi aux (toU64 2)) motive (λ _ → JSt)
+                        | wtrue =>
+                            (match (eqi (jsDig b) (toU64 1)) motive (λ _ → JSt)
+                              | wtrue => st
+                              | wfalse =>
+                                  (match (eqi b (toU8 46)) motive (λ _ → JSt)
+                                    | wtrue => jsMk ph bad depth nest (toU64 3) hex gap key
+                                    | wfalse =>
+                                        (match (eqi (jsExp b) (toU64 1)) motive (λ _ → JSt)
+                                          | wtrue => jsMk ph bad depth nest (toU64 5) hex gap key
+                                          | wfalse =>
+                                              (match (eqi (jsTerm b) (toU64 1)) motive (λ _ → JSt)
+                                                | wtrue => jsNumEnd b st
+                                                | wfalse => jsBad st))))
+                        | wfalse =>
+                            (match (eqi aux (toU64 3)) motive (λ _ → JSt)
+                              | wtrue =>
+                                  (match (eqi (jsDig b) (toU64 1)) motive (λ _ → JSt)
+                                    | wtrue => jsMk ph bad depth nest (toU64 4) hex gap key
+                                    | wfalse => jsBad st)
+                              | wfalse =>
+                                  (match (eqi aux (toU64 4)) motive (λ _ → JSt)
+                                    | wtrue =>
+                                        (match (eqi (jsDig b) (toU64 1)) motive (λ _ → JSt)
+                                          | wtrue => st
+                                          | wfalse =>
+                                              (match (eqi (jsExp b) (toU64 1)) motive (λ _ → JSt)
+                                                | wtrue => jsMk ph bad depth nest (toU64 5) hex gap key
+                                                | wfalse =>
+                                                    (match (eqi (jsTerm b) (toU64 1)) motive (λ _ → JSt)
+                                                      | wtrue => jsNumEnd b st
+                                                      | wfalse => jsBad st)))
+                                    | wfalse =>
+                                        (match (eqi aux (toU64 5)) motive (λ _ → JSt)
+                                          | wtrue =>
+                                              (match (eqi (ori (match (eqi b (toU8 43)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0) (match (eqi b (toU8 45)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0)) (toU64 1)) motive (λ _ → JSt)
+                                                | wtrue => jsMk ph bad depth nest (toU64 6) hex gap key
+                                                | wfalse =>
+                                                    (match (eqi (jsDig b) (toU64 1)) motive (λ _ → JSt)
+                                                      | wtrue => jsMk ph bad depth nest (toU64 7) hex gap key
+                                                      | wfalse => jsBad st))
+                                          | wfalse =>
+                                              (match (eqi aux (toU64 6)) motive (λ _ → JSt)
+                                                | wtrue =>
+                                                    (match (eqi (jsDig b) (toU64 1)) motive (λ _ → JSt)
+                                                      | wtrue => jsMk ph bad depth nest (toU64 7) hex gap key
+                                                      | wfalse => jsBad st)
+                                                | wfalse =>
+                                                    (match (eqi (jsDig b) (toU64 1)) motive (λ _ → JSt)
+                                                      | wtrue => st
+                                                      | wfalse =>
+                                                          (match (eqi (jsTerm b) (toU64 1)) motive (λ _ → JSt)
+                                                            | wtrue => jsNumEnd b st
+                                                            | wfalse => jsBad st)))))))))
+
+def jsEscOk : run internal Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (eqi b (toU8 34)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (eqi b (toU8 92)) motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse =>
+                (match (eqi b (toU8 47)) motive (λ _ → U64)
+                  | wtrue => toU64 1
+                  | wfalse =>
+                      (match (eqi b (toU8 98)) motive (λ _ → U64)
+                        | wtrue => toU64 1
+                        | wfalse =>
+                            (match (eqi b (toU8 102)) motive (λ _ → U64)
+                              | wtrue => toU64 1
+                              | wfalse =>
+                                  (match (eqi b (toU8 110)) motive (λ _ → U64)
+                                    | wtrue => toU64 1
+                                    | wfalse =>
+                                        (match (eqi b (toU8 114)) motive (λ _ → U64)
+                                          | wtrue => toU64 1
+                                          | wfalse =>
+                                              (match (eqi b (toU8 116)) motive (λ _ → U64)
+                                                | wtrue => toU64 1
+                                                | wfalse => toU64 0)))))))
+
+def jsStr : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst ph bad depth nest aux hex gap key =>
+          (match (eqi b (toU8 34)) motive (λ _ → JSt)
+            | wtrue =>
+                (match (eqi key (toU64 1)) motive (λ _ → JSt)
+                  | wtrue => jsMk (toU64 9) bad depth nest aux hex gap (toU64 0)
+                  | wfalse => jsEnd st)
+            | wfalse =>
+                (match (eqi b (toU8 92)) motive (λ _ → JSt)
+                  | wtrue => jsMk (toU64 3) bad depth nest aux hex gap key
+                  | wfalse =>
+                      (match (lti b (toU8 32)) motive (λ _ → JSt)
+                        | wtrue => jsBad st
+                        | wfalse => st)))
+
+def jsEsc : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst _ph bad depth nest _aux _hex gap key =>
+          (match (eqi (jsEscOk b) (toU64 1)) motive (λ _ → JSt)
+            | wtrue => jsMk (toU64 2) bad depth nest (toU64 0) (toU64 0) gap key
+            | wfalse =>
+                (match (eqi b (toU8 117)) motive (λ _ → JSt)
+                  | wtrue => jsMk (toU64 4) bad depth nest (toU64 4) (toU64 0) gap key
+                  | wfalse => jsBad st))
+
+def jsUni : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst _ph bad depth nest aux hex gap key =>
+          (match (eqi (jsHex b) (toU64 255)) motive (λ _ → JSt)
+            | wtrue => jsBad st
+            | wfalse =>
+                (match (eqi aux (toU64 1)) motive (λ _ → JSt)
+                  | wtrue =>
+                      (match (eqi (jsSur (addi (muli hex (toU64 16)) (jsHex b))) (toU64 1)) motive (λ _ → JSt)
+                        | wtrue => jsBad st
+                        | wfalse => jsMk (toU64 2) bad depth nest (toU64 0) (toU64 0) gap key)
+                  | wfalse => jsMk (toU64 4) bad depth nest (subi aux (toU64 1)) (addi (muli hex (toU64 16)) (jsHex b)) gap key))
+
+def jsLitAt : run internal Π (+ aux : U64) → U8 :=
+  λ (+ aux : U64) →
+    match (lti aux (toU64 10)) motive (λ _ → U8)
+      | wtrue =>
+          (match (sliceGet b"null" aux) motive (λ _ → U8)
+            | wsome b => b
+            | wnone => toU8 0)
+      | wfalse =>
+          (match (lti aux (toU64 20)) motive (λ _ → U8)
+            | wtrue =>
+                (match (sliceGet b"true" (subi aux (toU64 10))) motive (λ _ → U8)
+                  | wsome b => b
+                  | wnone => toU8 0)
+            | wfalse =>
+                (match (sliceGet b"false" (subi aux (toU64 20))) motive (λ _ → U8)
+                  | wsome b => b
+                  | wnone => toU8 0))
+
+def jsLitLen : run internal Π (+ aux : U64) → U64 :=
+  λ (+ aux : U64) →
+    match (lti aux (toU64 10)) motive (λ _ → U64)
+      | wtrue => toU64 4
+      | wfalse =>
+          (match (lti aux (toU64 20)) motive (λ _ → U64)
+            | wtrue => toU64 4
+            | wfalse => toU64 5)
+
+def jsLitBase : run internal Π (+ aux : U64) → U64 :=
+  λ (+ aux : U64) →
+    match (lti aux (toU64 10)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (lti aux (toU64 20)) motive (λ _ → U64)
+            | wtrue => toU64 10
+            | wfalse => toU64 20)
+
+def jsLit : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst ph bad depth nest aux hex gap key =>
+          (match (eqi b (jsLitAt aux)) motive (λ _ → JSt)
+            | wtrue =>
+                (match (eqi (addi (subi aux (jsLitBase aux)) (toU64 1)) (jsLitLen aux)) motive (λ _ → JSt)
+                  | wtrue => jsEnd st
+                  | wfalse => jsMk ph bad depth nest (addi aux (toU64 1)) hex gap key)
+            | wfalse => jsBad st)
+
+def jsVal : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst ph bad depth nest aux hex gap key =>
+          (match (eqi (jsWs b) (toU64 1)) motive (λ _ → JSt)
+            | wtrue => st
+            | wfalse =>
+                (match (eqi b (toU8 93)) motive (λ _ → JSt)
+                  | wtrue =>
+                      (match (eqi (andi gap (match (eqi depth (toU64 0)) motive (λ _ → U64) | wtrue => toU64 0 | wfalse => toU64 1)) (toU64 1)) motive (λ _ → JSt)
+                        | wtrue =>
+                            (match (eqi (jsHas nest (subi depth (toU64 1))) (toU64 1)) motive (λ _ → JSt)
+                              | wtrue => jsClose (toU64 1) st
+                              | wfalse => jsBad st)
+                        | wfalse => jsBad st)
+                  | wfalse =>
+                      (match (eqi b (toU8 110)) motive (λ _ → JSt)
+                        | wtrue => jsMk (toU64 6) bad depth nest (toU64 1) hex gap key
+                        | wfalse =>
+                            (match (eqi b (toU8 116)) motive (λ _ → JSt)
+                              | wtrue => jsMk (toU64 6) bad depth nest (toU64 11) hex gap key
+                              | wfalse =>
+                                  (match (eqi b (toU8 102)) motive (λ _ → JSt)
+                                    | wtrue => jsMk (toU64 6) bad depth nest (toU64 21) hex gap key
+                                    | wfalse =>
+                                        (match (eqi b (toU8 34)) motive (λ _ → JSt)
+                                          | wtrue => jsMk (toU64 2) bad depth nest aux hex gap (toU64 0)
+                                          | wfalse =>
+                                              (match (eqi b (toU8 45)) motive (λ _ → JSt)
+                                                | wtrue => jsMk (toU64 5) bad depth nest (toU64 0) hex gap key
+                                                | wfalse =>
+                                                    (match (eqi b (toU8 48)) motive (λ _ → JSt)
+                                                      | wtrue => jsMk (toU64 5) bad depth nest (toU64 1) hex gap key
+                                                      | wfalse =>
+                                                          (match (eqi (jsNz b) (toU64 1)) motive (λ _ → JSt)
+                                                            | wtrue => jsMk (toU64 5) bad depth nest (toU64 2) hex gap key
+                                                            | wfalse =>
+                                                                (match (eqi b (toU8 91)) motive (λ _ → JSt)
+                                                                  | wtrue => jsOpen (toU64 1) st
+                                                                  | wfalse =>
+                                                                      (match (eqi b (toU8 123)) motive (λ _ → JSt)
+                                                                        | wtrue => jsOpen (toU64 0) st
+                                                                        | wfalse => jsBad st)))))))))))
+
+def jsKey : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst _ph bad depth nest aux hex gap _key =>
+          (match (eqi (jsWs b) (toU64 1)) motive (λ _ → JSt)
+            | wtrue => st
+            | wfalse =>
+                (match (eqi b (toU8 34)) motive (λ _ → JSt)
+                  | wtrue => jsMk (toU64 2) bad depth nest aux hex gap (toU64 1)
+                  | wfalse =>
+                      (match (eqi b (toU8 125)) motive (λ _ → JSt)
+                        | wtrue =>
+                            (match (eqi gap (toU64 1)) motive (λ _ → JSt)
+                              | wtrue => jsClose (toU64 0) st
+                              | wfalse => jsBad st)
+                        | wfalse => jsBad st)))
+
+def jsColon : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst _ph bad depth nest aux hex gap key =>
+          (match (eqi (jsWs b) (toU64 1)) motive (λ _ → JSt)
+            | wtrue => st
+            | wfalse =>
+                (match (eqi b (toU8 58)) motive (λ _ → JSt)
+                  | wtrue => jsMk (toU64 0) bad depth nest aux hex gap key
+                  | wfalse => jsBad st))
+
+def jsDone : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match (eqi (jsWs b) (toU64 1)) motive (λ _ → JSt)
+      | wtrue => st
+      | wfalse => jsBad st
+
+def jsOn : run internal Π (+ b : U8) → Π (+ st : JSt) → JSt :=
+  λ (+ b : U8) → λ (+ st : JSt) →
+    match st motive (λ _ → JSt)
+      | jst ph bad _depth _nest _aux _hex _gap _key =>
+          (match (eqi bad (toU64 1)) motive (λ _ → JSt)
+            | wtrue => st
+            | wfalse =>
+                (match (eqi ph (toU64 0)) motive (λ _ → JSt)
+                  | wtrue => jsVal b st
+                  | wfalse =>
+                      (match (eqi ph (toU64 1)) motive (λ _ → JSt)
+                        | wtrue => jsAfter b st
+                        | wfalse =>
+                            (match (eqi ph (toU64 2)) motive (λ _ → JSt)
+                              | wtrue => jsStr b st
+                              | wfalse =>
+                                  (match (eqi ph (toU64 3)) motive (λ _ → JSt)
+                                    | wtrue => jsEsc b st
+                                    | wfalse =>
+                                        (match (eqi ph (toU64 4)) motive (λ _ → JSt)
+                                          | wtrue => jsUni b st
+                                          | wfalse =>
+                                              (match (eqi ph (toU64 5)) motive (λ _ → JSt)
+                                                | wtrue => jsNum b st
+                                                | wfalse =>
+                                                    (match (eqi ph (toU64 6)) motive (λ _ → JSt)
+                                                      | wtrue => jsLit b st
+                                                      | wfalse =>
+                                                          (match (eqi ph (toU64 7)) motive (λ _ → JSt)
+                                                            | wtrue => jsDone b st
+                                                            | wfalse =>
+                                                                (match (eqi ph (toU64 8)) motive (λ _ → JSt)
+                                                                  | wtrue => jsKey b st
+                                                                  | wfalse =>
+                                                                      (match (eqi ph (toU64 9)) motive (λ _ → JSt)
+                                                                        | wtrue => jsColon b st
+                                                                        | wfalse => jsBad st)))))))))))
+
+def jsScan : run internal Π (+ s : Slice) → JSt :=
+  λ (+ s : Slice) →
+    sliceFold JSt jsBlank
+      (λ (b : U8) → λ (_r : Slice) → λ (st : JSt) → jsOn b st)
+      s
+
+def jsNumOk : run internal Π (+ aux : U64) → U64 :=
+  λ (+ aux : U64) →
+    match (eqi aux (toU64 1)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (eqi aux (toU64 2)) motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse =>
+                (match (eqi aux (toU64 4)) motive (λ _ → U64)
+                  | wtrue => toU64 1
+                  | wfalse =>
+                      (match (eqi aux (toU64 7)) motive (λ _ → U64)
+                        | wtrue => toU64 1
+                        | wfalse => toU64 0)))
+
+def ok : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (jsScan s) motive (λ _ → U64)
+      | jst ph bad depth _nest aux _hex _gap _key =>
+          (match (eqi bad (toU64 1)) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse =>
+                (match (eqi ph (toU64 7)) motive (λ _ → U64)
+                  | wtrue => toU64 1
+                  | wfalse =>
+                      (match (eqi (andi (match (eqi ph (toU64 5)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0) (andi (match (eqi depth (toU64 0)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0) (jsNumOk aux))) (toU64 1)) motive (λ _ → U64)
+                        | wtrue => toU64 1
+                        | wfalse => toU64 0)))
+
+def j-null : evidence {ok b"null" ≡ toU64 1 : U64} := refl
+def j-true : evidence {ok b"true" ≡ toU64 1 : U64} := refl
+def j-false : evidence {ok b"false" ≡ toU64 1 : U64} := refl
+def j-zero : evidence {ok b"0" ≡ toU64 1 : U64} := refl
+def j-one : evidence {ok b"1" ≡ toU64 1 : U64} := refl
+def j-neg : evidence {ok b"-1" ≡ toU64 1 : U64} := refl
+def j-neg0 : evidence {ok b"-0" ≡ toU64 1 : U64} := refl
+def j-frac : evidence {ok b"1.5" ≡ toU64 1 : U64} := refl
+def j-exp : evidence {ok b"1e2" ≡ toU64 1 : U64} := refl
+def j-exp-sign : evidence {ok b"1e+2" ≡ toU64 1 : U64} := refl
+def j-empty-str : evidence {ok b"\"\"" ≡ toU64 1 : U64} := refl
+def j-str : evidence {ok b"\"a\"" ≡ toU64 1 : U64} := refl
+def j-esc : evidence {ok b"\"\\n\"" ≡ toU64 1 : U64} := refl
+def j-u : evidence {ok b"\"\\u0041\"" ≡ toU64 1 : U64} := refl
+def j-obj : evidence {ok b"{}" ≡ toU64 1 : U64} := refl
+def j-arr : evidence {ok b"[]" ≡ toU64 1 : U64} := refl
+def j-obj-one : evidence {ok b"{\"a\":1}" ≡ toU64 1 : U64} := refl
+def j-arr-two : evidence {ok b"[1,2]" ≡ toU64 1 : U64} := refl
+def j-empty : evidence {ok b"" ≡ toU64 0 : U64} := refl
+def j-nul : evidence {ok b"nul" ≡ toU64 0 : U64} := refl
+def j-open : evidence {ok b"{" ≡ toU64 0 : U64} := refl
+def j-trail : evidence {ok b"[1,]" ≡ toU64 0 : U64} := refl
+def j-key : evidence {ok b"{\"a\"}" ≡ toU64 0 : U64} := refl
+def j-lead : evidence {ok b"01" ≡ toU64 0 : U64} := refl
+def j-minus : evidence {ok b"-" ≡ toU64 0 : U64} := refl
+def j-sur : evidence {ok b"\"\\uD800\"" ≡ toU64 0 : U64} := refl
+def j-two : evidence {ok b"1 2" ≡ toU64 0 : U64} := refl
+def j-obj-trail : evidence {ok b"{\"a\":1,}" ≡ toU64 0 : U64} := refl
+def j-dot : evidence {ok b".1" ≡ toU64 0 : U64} := refl
+def j-dot-end : evidence {ok b"1." ≡ toU64 0 : U64} := refl
+def j-true-case : evidence {ok b"True" ≡ toU64 0 : U64} := refl
