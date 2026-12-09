@@ -4,9 +4,11 @@
 # h2spec connects with --tls. With --cleartext the binary is plain
 # HTTP and h2spec uses prior knowledge.
 #
-# On a cleartext listener a preface that does not match is HTTP/1.1,
-# so h2spec 3.5.2 (invalid connection preface, which expects GOAWAY)
-# is the one allowed failure. Every other case must pass.
+# A shared cleartext listener treats a preface that does not match as
+# HTTP/1.1, so h2spec 3.5.2 (invalid connection preface, which expects
+# GOAWAY) is the one allowed failure on that listener. A listener
+# started with --h2-prior-only must not treat 3.5.2 as allowed: an
+# invalid preface is GOAWAY PROTOCOL_ERROR. Every other case must pass.
 #
 # usage: c/h2spec.sh [--cleartext] BIN...
 # H2SPEC names the h2spec binary (default: h2spec on PATH).

@@ -2,7 +2,8 @@
    GET / is "ok\n". GET /blob pulls 1 MiB + 1 of 'x' with a known
    length. GET /live pulls three bytes with no declared length.
    POST, PUT, and PATCH /echo pull the request body back out.
-   DELETE /echo is 204. OPTIONS answers Allow. One pull is in
+   DELETE /echo is 204. OPTIONS / answers Allow. OPTIONS * is the
+   host's 204 and does not reach this handler. One pull is in
    progress at a time: this process is single-threaded. */
 
 #include "muro_http.h"

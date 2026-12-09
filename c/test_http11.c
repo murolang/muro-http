@@ -1871,9 +1871,9 @@ int main(int argc, char **argv) {
   expect_cl(port, "patch", "PATCH /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nz", 200, "z",
             0);
   expect_cl(port, "delete", "DELETE /echo HTTP/1.1\r\nHost: h\r\n\r\n", 204, "", 0);
-  expect_cl(port, "options", "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n", 200, "", 0);
+  expect_cl(port, "options", "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n", 204, "", 0);
   expect_cl(port, "options-slash", "OPTIONS / HTTP/1.1\r\nHost: h\r\n\r\n", 200, "", 0);
-  expect_cl(port, "options-empty-host", "OPTIONS * HTTP/1.1\r\nHost: \r\n\r\n", 200, "", 0);
+  expect_cl(port, "options-empty-host", "OPTIONS * HTTP/1.1\r\nHost: \r\n\r\n", 204, "", 0);
   expect_cl(port, "host-userinfo", "GET / HTTP/1.1\r\nHost: user@h\r\n\r\n", 400, "malformed", 1);
   expect_cl(port, "host-path", "GET / HTTP/1.1\r\nHost: h/x\r\n\r\n", 400, "malformed", 1);
   expect_cl(port, "host-empty", "GET / HTTP/1.1\r\nHost: \r\n\r\n", 400, "malformed", 1);
