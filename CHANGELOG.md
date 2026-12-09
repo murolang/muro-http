@@ -1,10 +1,14 @@
 # Changelog
 
-## 0.2.3 - 2026-12-09
+## 0.3.0 - 2026-12-09
 
-No breaking changes. A server that passes its own handler to
-`muro_http_serve` keeps working. The fields below are appended on
-`MuroHttpConfig` and `MuroHttpRequest`.
+**Breaking:** `OPTIONS *` is now answered by the host, before the
+application handler, with 204 and `Allow: GET, HEAD, POST, PUT,
+DELETE, OPTIONS, PATCH`, and the connection stays open. Previously
+the request reached the application handler, which answered 405 and
+closed the connection. A caller that wants a different `OPTIONS *`
+response sets `MuroHttpConfig.options_star` to its own handler. The
+new `MuroHttpConfig` and `MuroHttpRequest` fields are appended.
 
 - A router (`priv/muro/http/router.muro`, `c/router.c`) matches
   method and path: static segments, `:name` parameters, and a final
