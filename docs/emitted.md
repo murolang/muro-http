@@ -3,7 +3,10 @@
 This section used to live in the root README.
 
 `--backend c` emits the core books `request.muro` (classify, the
-views, `findHeader`), `conn.muro`, `session.muro`, `admit.muro`, and
+views, `findHeader`), `router.muro` (`rr_`, method and path match,
+405 `Allow`, `OPTIONS *`), `pipe.muro` (`pp_`, middleware step),
+`query.muro` (`qy_`, query and form pairs), `json.muro` (`js_ok`),
+`conn.muro`, `session.muro`, `admit.muro`, and
 `render.muro` (`httpRender`, `httpHead`, `httpChunked`, `httpDelim`,
 `httpChunk`, `httpLastChunk`, `httpMalformed`, `httpInternal`,
 `httpNotImplemented`, `httpTooLarge`, `httpExpect`, `httpContinue`).
@@ -18,7 +21,13 @@ emits `family.muro` as `MuroHttp.FamilyFsm`. That backend is the one
 that emits a keyed family. The C backend omits it, and `c/host.c`
 does not call the dispatcher.
 
-Hand-written core: `c/muro_http.h`, `c/step.h`, `c/step_book.c`,
+`h2.muro` also emits `clearOpen`: what a cleartext listener does
+with a preface class, a peer close, an idle timeout, and the
+shared or HTTP/2-only policy. `c/h2c.c` calls that and does not
+decide on its own.
+
+Hand-written core: `c/muro_http.h`, `c/router.c` (the route table,
+the middleware pointers, and the request accessors), `c/step.h`, `c/step_book.c`,
 `c/step.c` (the reference step), `c/host.c`, `c/host_h2.c`, `c/host_poll.c`, `c/host_render.c`,
 `c/host_date.c`, `c/host_stream.c`, `c/proto.c`, `c/admit_glue.c`,
 `c/shim.c`. `c/host_tls.c` is the OpenSSL transport, linked only

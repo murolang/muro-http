@@ -555,21 +555,43 @@ The idle deadline sends `GOAWAY` `NO_ERROR`. A peer `GOAWAY`
 refuses new streams.
 
 A connection with no TLS handshake is classified from its first
-bytes, once, before the first request. Those bytes are compared
-with the 24-octet connection preface. A strict prefix waits for
-more input and refreshes the idle deadline. The preface may arrive
-one byte at a time. When all 24 match, the connection is HTTP/2
-from byte 0, including any frames in the same read, and
-`c/host_h2.c` checks the preface again. Any differing byte is
-HTTP/1.1, and the buffered bytes are parsed unchanged. A partial
-preface that then ends, or that sits until the idle timeout, is
-not HTTP/2. An HTTP/1.1 request that carries `Upgrade: h2c`,
+bytes, once, before the first request. `h2_checkPreface` classifies
+those bytes. `h2_clearOpen` chooses the next step from that class,
+whether the peer closed, whether the idle timer fired, and the
+listener policy. The default policy is shared: HTTP/1.1, and also
+the HTTP/2 connection preface. A strict prefix waits for more input
+and refreshes the idle deadline. The preface may arrive one byte at
+a time. When all 24 match, the connection is HTTP/2 from byte 0,
+including any frames in the same read, and `c/host_h2.c` checks the
+preface again. Any differing byte is HTTP/1.1, and the buffered
+bytes are parsed unchanged. A partial preface that then ends, or
+that sits until the idle timeout, is HTTP/1.1 on a shared listener.
+
+`--h2-prior-only` or `MURO_HTTP_H2_PRIOR_ONLY=1` (`h2_prior_only`)
+is HTTP/2 prior knowledge and nothing else. An invalid preface, or
+a preface prefix ended by EOF or the idle timeout, is
+`GOAWAY` with `PROTOCOL_ERROR` (error code 1), then the connection
+closes. RFC 9113 section 3.4 allows a server to omit that GOAWAY
+when the peer might not be HTTP/2. This listener has already
+declared that it speaks only HTTP/2, so it sends the frame. A
+preface prefix with the peer still open still waits. A matching
+preface is HTTP/2 even if the peer has already closed. An idle
+connection that received no bytes is the same as a prefix ended by
+the idle timer.
+
+An HTTP/1.1 request that carries `Upgrade: h2c`,
 `Connection: Upgrade, HTTP2-Settings`, and `HTTP2-Settings` is
 ordinary HTTP/1.1. RFC 9113 deprecated that Upgrade because the
 mechanism was not widely deployed, and only prior knowledge is
-supported. There is no flag to turn prior knowledge off. A TLS
-listener is unchanged: ALPN selects `h2` or `http/1.1`, and this
-check does not run on a connection that has a handshake.
+supported. A TLS listener is unchanged: ALPN selects `h2` or
+`http/1.1`, and this check does not run on a connection that has a
+handshake.
+
+`OPTIONS *` is answered before the application handler: 204, with
+`Allow` listing `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`,
+and `PATCH`, and the connection stays open. Set `options_star` on
+the config to replace that response. The decision is `starCode`,
+`starStatus`, and `starAllow` in the router book.
 
 A plain-TCP listener can name one WebSocket path with `ws_path`,
 `--ws-path`, or `MURO_HTTP_WS_PATH`. The default is off, and a server

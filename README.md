@@ -388,6 +388,7 @@ and the wait. The backend contract is
 | Doc | What it covers |
 | --- | --- |
 | [docs/http-core.md](docs/http-core.md) | Request classifier, connection step, session stepper |
+| [docs/routing.md](docs/routing.md) | Router, middleware pipeline, query, form, and JSON request API |
 | [docs/http2.md](docs/http2.md) | HTTP/2 framing and stream-state book (RFC 9113) |
 | [docs/hpack.md](docs/hpack.md) | HPACK header compression book (RFC 7541) |
 | [docs/h2sem.md](docs/h2sem.md) | HTTP/2 flow-control windows and field-semantics book (RFC 9113) |
