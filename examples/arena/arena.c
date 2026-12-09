@@ -1,8 +1,11 @@
 /* One process for every HttpArena profile muro-http can serve.
    Four listeners, each its own muro_http_serve process group.
-   8080 and 8082 are cleartext (HTTP/1.1 and HTTP/2 prior knowledge)
-   with gzip. 8081 is TLS with ALPN http/1.1 only and gzip off.
-   8443 is TLS with ALPN h2 then http/1.1 and gzip on. */
+   8080 is cleartext HTTP/1.1 and h2c prior knowledge, with gzip.
+   8082 is cleartext HTTP/2 prior knowledge only, with gzip.
+   8081 is TLS with ALPN http/1.1 only and gzip off.
+   8443 is TLS with ALPN h2 then http/1.1 and gzip on.
+   Every route is registered on the router. No middleware is
+   registered. A request still enters muro_http_router_serve. */
 
 #include "json_arena.h"
 #include "static_serve.h"
@@ -92,7 +95,7 @@ static void usage(FILE *out) {
         "  --base-port N          ports N, N+1, N+2, N+3\n"
         "  --port-h1 N            plaintext HTTP/1.1 and h2c. default 8080\n"
         "  --port-tls N           TLS, ALPN http/1.1 only, gzip off. default 8081\n"
-        "  --port-h2c N           plaintext HTTP/1.1 and h2c. default 8082\n"
+        "  --port-h2c N           plaintext HTTP/2 prior knowledge only. default 8082\n"
         "  --port-h2 N            TLS, ALPN h2 then http/1.1. default 8443\n"
         "  --cert PEM             certificate chain. default /certs/server.crt\n"
         "  --key PEM              private key. default /certs/server.key\n"
@@ -144,19 +147,9 @@ static int reply(MuroHttpResponse *resp, int status, const char *reason, const c
   return 0;
 }
 
-static int path_is(const MuroHttpSlice *p, const char *lit) {
-  size_t n = strlen(lit);
-  return p->p && p->n == n && memcmp(p->p, lit, n) == 0;
-}
-
 static int method_is(const MuroHttpSlice *m, const char *lit) {
   size_t n = strlen(lit);
   return m->p && m->n == n && memcmp(m->p, lit, n) == 0;
-}
-
-static int static_path(const MuroHttpSlice *p) {
-  if (!p->p || p->n < 7 || memcmp(p->p, "/static", 7) != 0) return 0;
-  return p->n == 7 || p->p[7] == '/';
 }
 
 /* Whole token, signed decimal. Leading zeros are numeric. '+' and any
@@ -189,32 +182,19 @@ static int64_t parse_full(const uint8_t *s, size_t n) {
   return -(int64_t)v;
 }
 
-/* First matching one-letter key. Absent is 0. */
-static int64_t query_int(const MuroHttpSlice *q, char key) {
-  const uint8_t *p;
-  size_t n;
-  size_t i = 0;
-  int got = 0;
-  int64_t v = 0;
-  if (!q || !q->p || q->n == 0) return 0;
-  p = q->p;
-  n = q->n;
-  while (i < n) {
-    size_t start = i;
-    size_t eq;
-    size_t end;
-    while (i < n && p[i] != '&') i++;
-    end = i;
-    if (i < n && p[i] == '&') i++;
-    if (end == start) continue;
-    eq = start;
-    while (eq < end && p[eq] != '=') eq++;
-    if (eq != start + 1 || p[start] != (uint8_t)key) continue;
-    if (got) continue;
-    v = parse_full(eq + 1 < end ? p + eq + 1 : p + end, eq == end ? 0 : end - (eq + 1));
-    got = 1;
-  }
-  return v;
+/* First matching one-letter key, through the query book. Absent, a
+   bad escape, or a value that is not a whole signed decimal is 0.
+   A later duplicate does not replace the first value. */
+static int64_t query_int(const MuroHttpRequest *req, char key) {
+  char name[2];
+  uint8_t dst[256];
+  MuroHttpSlice out;
+  int rc;
+  name[0] = key;
+  name[1] = 0;
+  rc = muro_http_query_get(req, name, dst, sizeof dst, &out, NULL);
+  if (rc != 1 || !out.p) return 0;
+  return parse_full(out.p, out.n);
 }
 
 /* Skip leading space, optional '-', then digits. Trailing junk is
@@ -334,10 +314,8 @@ static int baseline(const MuroHttpRequest *req, MuroHttpResponse *resp) {
   int64_t b;
   int64_t total;
   int post = method_is(&req->method, "POST");
-  if (!method_is(&req->method, "GET") && !method_is(&req->method, "HEAD") && !post)
-    return reply(resp, 405, "Method Not Allowed", ALLOW_BASE, "method\n");
-  a = query_int(&req->query, 'a');
-  b = query_int(&req->query, 'b');
+  a = query_int(req, 'a');
+  b = query_int(req, 'b');
   if (__builtin_add_overflow(a, b, &total))
     return reply(resp, 400, "Bad Request", TEXT, "bad\n");
   if (post) {
@@ -446,8 +424,6 @@ static int spec_headers(const MuroHttpRequest *req, MuroHttpResponse *resp) {
   size_t need = 1;
   size_t n = 0;
   size_t i;
-  if (!method_is(&req->method, "GET") && !method_is(&req->method, "POST"))
-    return reply(resp, 405, "Method Not Allowed", ALLOW_SPEC_HDR, "method\n");
   if (drain_body(req) < 0) return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
   for (i = 0; i < count; i++) {
     MuroHttpSlice name;
@@ -490,39 +466,109 @@ static int spec_headers(const MuroHttpRequest *req, MuroHttpResponse *resp) {
   return 0;
 }
 
-static int spec(const MuroHttpRequest *req, MuroHttpResponse *resp) {
-  if (method_is(&req->method, "GET") || method_is(&req->method, "HEAD"))
-    return reply(resp, 200, "OK", TEXT, "spec ok");
-  if (method_is(&req->method, "POST")) return echo_body(req, resp);
-  if (method_is(&req->method, "OPTIONS")) return reply(resp, 200, "OK", ALLOW_SPEC_ONLY, NULL);
-  return reply(resp, 405, "Method Not Allowed", ALLOW_SPEC, "method\n");
+static MuroHttpRouter *g_router;
+
+static int h_base(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)user;
+  return baseline(req, resp);
 }
 
-static int pipeline(const MuroHttpRequest *req, MuroHttpResponse *resp) {
-  if (!method_is(&req->method, "GET"))
-    return reply(resp, 405, "Method Not Allowed", ALLOW_PIPE, "method\n");
+static int h_pipe(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)req;
+  (void)user;
   return reply(resp, 200, "OK", TEXT, "ok");
 }
 
-static int echo_route(const MuroHttpRequest *req, MuroHttpResponse *resp) {
-  if (!method_is(&req->method, "POST"))
-    return reply(resp, 405, "Method Not Allowed", ALLOW_ECHO, "method\n");
+static int h_echo(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)user;
   return echo_body(req, resp);
+}
+
+static int h_spec_get(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)req;
+  (void)user;
+  return reply(resp, 200, "OK", TEXT, "spec ok");
+}
+
+static int h_spec_post(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)user;
+  return echo_body(req, resp);
+}
+
+static int h_spec_opt(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)req;
+  (void)user;
+  return reply(resp, 200, "OK", ALLOW_SPEC_ONLY, NULL);
+}
+
+static int h_spec_hdr(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)user;
+  return spec_headers(req, resp);
+}
+
+static int h_json(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  MuroHttpSlice sp;
+  uint8_t dst[256];
+  MuroHttpSlice q;
+  int dup = 0;
+  int64_t count = 0;
+  int64_t m = 0;
+  int rc;
+  (void)user;
+  if (muro_http_param(req, "count", &sp) != 1 || json_arena_i64(sp.p, sp.n, &count) < 0)
+    return reply(resp, 400, "Bad Request", TEXT, "bad\n");
+  rc = muro_http_query_get(req, "m", dst, sizeof dst, &q, &dup);
+  if (rc != 1 || dup || !q.p || json_arena_i64(q.p, q.n, &m) < 0)
+    return reply(resp, 400, "Bad Request", TEXT, "bad\n");
+  return json_arena_respond(count, m, resp);
+}
+
+static int h_json_bad(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)req;
+  (void)user;
+  return reply(resp, 400, "Bad Request", TEXT, "bad\n");
+}
+
+static int add_route(unsigned methods, const char *pattern, MuroHttpHandler fn, int deny,
+                     const char *headers, const char *body) {
+  return muro_http_route(g_router, methods, 0, pattern, fn, NULL, deny, "Method Not Allowed",
+                         headers, body);
+}
+
+static int build_router(void) {
+  g_router = muro_http_router_new();
+  if (!g_router) return -1;
+  if (add_route(MURO_HTTP_GET | MURO_HTTP_HEAD | MURO_HTTP_POST, "/baseline11", h_base, 405,
+                ALLOW_BASE, "method\n") < 0)
+    return -1;
+  if (add_route(MURO_HTTP_GET | MURO_HTTP_HEAD | MURO_HTTP_POST, "/baseline2", h_base, 405,
+                ALLOW_BASE, "method\n") < 0)
+    return -1;
+  if (add_route(MURO_HTTP_GET, "/pipeline", h_pipe, 405, ALLOW_PIPE, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_POST, "/echo", h_echo, 405, ALLOW_ECHO, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET | MURO_HTTP_HEAD, "/spec", h_spec_get, 405, ALLOW_SPEC, "method\n") < 0)
+    return -1;
+  if (add_route(MURO_HTTP_POST, "/spec", h_spec_post, 0, NULL, NULL) < 0) return -1;
+  if (add_route(MURO_HTTP_OPTIONS, "/spec", h_spec_opt, 0, NULL, NULL) < 0) return -1;
+  if (add_route(MURO_HTTP_GET | MURO_HTTP_POST, "/spec/headers", h_spec_hdr, 405, ALLOW_SPEC_HDR,
+                "method\n") < 0)
+    return -1;
+  if (add_route(MURO_HTTP_GET, "/json/:count", h_json, 405, TEXT, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET, "/json", h_json_bad, 405, TEXT, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET, "/json/", h_json_bad, 405, TEXT, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET, "/json/*", h_json_bad, 405, TEXT, "method\n") < 0) return -1;
+  if (muro_http_route(g_router, MURO_HTTP_ANY_METHOD, 0, "/static/*", static_serve_on_req, NULL, 0,
+                      NULL, NULL, NULL) < 0)
+    return -1;
+  muro_http_router_not_found(g_router, 404, "Not Found", TEXT, "not found\n");
+  return 0;
 }
 
 static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   (void)user;
   if (!req->target.p || req->target.n == 0 || req->target.p[0] != '/')
     return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
-  if (path_is(&req->path, "/baseline11") || path_is(&req->path, "/baseline2"))
-    return baseline(req, resp);
-  if (path_is(&req->path, "/pipeline")) return pipeline(req, resp);
-  if (path_is(&req->path, "/echo")) return echo_route(req, resp);
-  if (path_is(&req->path, "/spec")) return spec(req, resp);
-  if (path_is(&req->path, "/spec/headers")) return spec_headers(req, resp);
-  if (json_arena_dispatch(req, resp)) return 0;
-  if (static_path(&req->path)) return static_serve_on_req(req, resp, NULL);
-  return reply(resp, 404, "Not Found", TEXT, "not found\n");
+  return muro_http_router_serve(req, resp, g_router);
 }
 
 static int parse_port(const char *s, int *out) {
@@ -648,6 +694,8 @@ static void child_cleanup(void) {
   g_spec_cap = 0;
   json_arena_free();
   static_serve_close();
+  muro_http_router_free(g_router);
+  g_router = NULL;
 }
 
 static int run_listener(MuroHttpConfig cfg, int index) {
@@ -656,6 +704,12 @@ static int run_listener(MuroHttpConfig cfg, int index) {
   cfg.gzip = g_gzip[index];
   cfg.name = NAME;
   cfg.transport = NULL;
+  cfg.h2_prior_only = index == 2 ? 1 : 0;
+  if (build_router() < 0) {
+    muro_http_router_free(g_router);
+    g_router = NULL;
+    return 2;
+  }
   if (g_tls[index] == 0) {
     cfg.tls_cert = NULL;
     cfg.tls_key = NULL;
