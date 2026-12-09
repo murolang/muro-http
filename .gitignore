@@ -65,6 +65,7 @@ c/autobahn-out/
 c/test_ws
 c/muro-ws-echo
 c/test_static
+c/test_static_cache
 c/muro-static
 c/muro-static-tls
 c/muro-arena
