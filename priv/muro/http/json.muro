@@ -1,7 +1,8 @@
 -- One JSON value, well-formed or not. This is not a document model.
 --
 -- ok is 1 for one value and optional surrounding whitespace.
--- Objects and arrays nest at most 32 deep. A trailing comma is
+-- Objects and arrays nest at most 32 deep: 32 opens are accepted
+-- and the 33rd is rejected. A trailing comma is
 -- rejected. \u rejects U+D800 through U+DFFF, so a surrogate pair is
 -- rejected too. Bytes at or above 0x80 inside a string are not
 -- checked as UTF-8. A raw control byte below 0x20 is rejected.
@@ -585,3 +586,5 @@ def j-obj-trail : evidence {ok b"{\"a\":1,}" ≡ toU64 0 : U64} := refl
 def j-dot : evidence {ok b".1" ≡ toU64 0 : U64} := refl
 def j-dot-end : evidence {ok b"1." ≡ toU64 0 : U64} := refl
 def j-true-case : evidence {ok b"True" ≡ toU64 0 : U64} := refl
+def j-depth-32 : evidence {ok b"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]" ≡ toU64 1 : U64} := refl
+def j-depth-33 : evidence {ok b"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]" ≡ toU64 0 : U64} := refl

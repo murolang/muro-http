@@ -1212,8 +1212,10 @@ static void h2_flush(Server *sv, Slot *s) {
 static int answer_star(Server *sv, const MuroHttpRequest *req, MuroHttpResponse *resp) {
   muro__slice allow;
   if (!req || !resp || !sv) return 0;
-  if (!(req->method.n == 7 && req->method.p && memcmp(req->method.p, "OPTIONS", 7) == 0)) return 0;
-  if (!(req->target.n == 1 && req->target.p && req->target.p[0] == '*')) return 0;
+  /* starAsk is the book's predicate: OPTIONS and a target of exactly *. */
+  if (!rr_starAsk(muro__slice_of(req->method.p, req->method.n),
+                  muro__slice_of(req->target.p, req->target.n)))
+    return 0;
   if (rr_starCode(sv->options_star ? 1u : 0u) == 0) {
     if (!sv->options_star) return -1;
     return sv->options_star(req, resp, sv->options_star_user) < 0 ? -1 : 1;

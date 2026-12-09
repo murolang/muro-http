@@ -1048,12 +1048,166 @@ static void test_prior_only(void) {
   stop_server(pid);
 }
 
+/* Literal :method OPTIONS, indexed :scheme, the same :authority as
+   GET_BLOCK, literal :path *. The response does not Huffman-code
+   new strings, so the Allow value is raw bytes. :status 204 is
+   static index 9 (0x89). The name allow is static index 22 and is
+   not inserted, so it is a literal without indexing: 4-bit prefix
+   15, then 7, which is the two bytes 0x0f 0x07. */
+static const uint8_t OPT_STAR[] = {0x02, 0x07, 'O', 'P', 'T', 'I', 'O', 'N', 'S', 0x86, 0x01, 0x09,
+                                   '1',  '2',  '7', '.', '0', '.',  '0',  '.', '1',  0x04, 0x01, '*'};
+
+static int bytes_at(const uint8_t *h, size_t n, const char *s) {
+  size_t m = strlen(s);
+  size_t i;
+  if (m == 0 || m > n) return 0;
+  for (i = 0; i + m <= n; i++) {
+    if (memcmp(h + i, s, m) == 0) return 1;
+  }
+  return 0;
+}
+
+static int byte_is(const uint8_t *h, size_t n, uint8_t b) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    if (h[i] == b) return 1;
+  }
+  return 0;
+}
+
+/* Raw "allow", or the static-index literal described above. */
+static int allow_name(const uint8_t *h, size_t n) {
+  size_t i;
+  if (bytes_at(h, n, "allow")) return 1;
+  if (n < 2) return 0;
+  for (i = 0; i + 1 < n; i++) {
+    if (h[i] == 0x0f && h[i + 1] == 0x07) return 1;
+  }
+  return 0;
+}
+
+/* OPTIONS * is 204 with Allow, and the connection stays up for a
+   later GET. */
+static void test_h2_options_star(int port) {
+  uint8_t msg[512];
+  size_t n;
+  size_t gn;
+  H2In in;
+  H2Stream s;
+  uint8_t pay[16384];
+  uint8_t hdr[4096];
+  size_t hdr_n = 0;
+  int ended = 0;
+  int saw = 0;
+  uint64_t dead;
+  const char *allow = "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH";
+  memset(&in, 0, sizeof in);
+  n = preface_settings(msg, sizeof msg);
+  gn = put_frame(msg + n, sizeof msg - n, 1, 0x5, 1, OPT_STAR, sizeof OPT_STAR);
+  CHECK(n > 0 && gn > 0, "options frame");
+  if (n == 0 || gn == 0) return;
+  n += gn;
+  if (h2_open(port, msg, n, &in) < 0) {
+    CHECK(0, "options open");
+    return;
+  }
+  dead = now_ms() + 3000;
+  while (!ended) {
+    uint8_t ty = 0;
+    uint8_t fl = 0;
+    uint32_t sid = 0;
+    size_t pn = 0;
+    if (take_frame(&in, dead, &ty, &fl, &sid, pay, sizeof pay, &pn) < 0) {
+      CHECK(0, "options frames");
+      close(in.fd);
+      return;
+    }
+    if (ty == 4 && (fl & 0x1) == 0) {
+      if (h2_ack_settings(&in) < 0) {
+        CHECK(0, "options settings ack");
+        close(in.fd);
+        return;
+      }
+      continue;
+    }
+    if (ty == 6 && (fl & 0x1) == 0) {
+      if (h2_ack_ping(&in, pay, pn) < 0) {
+        CHECK(0, "options ping");
+        close(in.fd);
+        return;
+      }
+      continue;
+    }
+    if (ty == 3) {
+      CHECK(0, "options rst");
+      close(in.fd);
+      return;
+    }
+    if (sid == 1 && ty == 1) {
+      if (hdr_n + pn > sizeof hdr) {
+        CHECK(0, "options header cap");
+        close(in.fd);
+        return;
+      }
+      memcpy(hdr + hdr_n, pay, pn);
+      hdr_n += pn;
+      saw = 1;
+    }
+    if (sid == 1 && (fl & 0x1)) ended = 1;
+  }
+  CHECK(saw, "options headers");
+  CHECK(byte_is(hdr, hdr_n, 0x89) || bytes_at(hdr, hdr_n, "204"), "options 204");
+  CHECK(allow_name(hdr, hdr_n), "options allow name");
+  CHECK(bytes_at(hdr, hdr_n, allow), "options allow value");
+  gn = put_frame(msg, sizeof msg, 1, 0x5, 3, GET_BLOCK, sizeof GET_BLOCK);
+  CHECK(gn > 0 && write_all(in.fd, msg, gn) == 0, "options then get");
+  memset(&s, 0, sizeof s);
+  dead = now_ms() + 3000;
+  ended = 0;
+  while (!ended) {
+    uint8_t ty = 0;
+    uint8_t fl = 0;
+    uint32_t sid = 0;
+    size_t pn = 0;
+    if (take_frame(&in, dead, &ty, &fl, &sid, pay, sizeof pay, &pn) < 0) {
+      CHECK(0, "get after options");
+      close(in.fd);
+      return;
+    }
+    if (ty == 4 && (fl & 0x1) == 0) {
+      if (h2_ack_settings(&in) < 0) {
+        close(in.fd);
+        return;
+      }
+      continue;
+    }
+    if (ty == 3 && sid == 3) {
+      CHECK(0, "get rst");
+      close(in.fd);
+      return;
+    }
+    if (sid == 3 && ty == 0) {
+      if (s.n + pn > sizeof s.body) {
+        CHECK(0, "get body cap");
+        close(in.fd);
+        return;
+      }
+      memcpy(s.body + s.n, pay, pn);
+      s.n += pn;
+    }
+    if (sid == 3 && (fl & 0x1)) ended = 1;
+  }
+  CHECK(s.n == 6 && memcmp(s.body, "hello\n", 6) == 0, "get after OPTIONS *");
+  close(in.fd);
+}
+
 static void test_server(void) {
   int port = 0;
   pid_t pid = start_server(0, "5000", NULL, 1, 0, &port);
   CHECK(pid > 0, "server");
   if (pid <= 0) return;
   test_on(port);
+  test_h2_options_star(port);
   stop_server(pid);
 }
 

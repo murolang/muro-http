@@ -1,9 +1,10 @@
 /* Route table, middleware pointers, and the request accessors.
    Matching, the pipeline order, query and form pairs, and JSON
-   well-formedness are the books (rr_, pp_, qy_, js_). This file
-   holds patterns, names, and function pointers, and it calls those
-   books. No per-request heap allocation. An empty middleware list
-   does not enter the pipeline book. */
+   well-formedness are the books (rr_, pp_, qy_, js_). First match
+   and the 405 Allow OR are rr_note. OPTIONS * is rr_starAsk, called
+   from the host. This file holds patterns, names, and function
+   pointers, and it calls those books. No per-request heap allocation.
+   An empty middleware list does not enter the pipeline book. */
 
 #include "muro_http.h"
 #include "router.h"
@@ -53,8 +54,6 @@ struct MuroHttpRouter {
   const char *nf_reason;
   const char *nf_headers;
   const char *nf_body;
-  char allow_buf[128];
-  size_t allow_len;
 };
 
 typedef struct Ctx {
@@ -232,7 +231,9 @@ static void set_text(MuroHttpResponse *resp, int status, const char *reason, con
   resp->body_len = body ? strlen(body) : 0;
 }
 
-static void format_allow(MuroHttpRouter *r, uint64_t bits) {
+/* Writes the Allow line into the response. The seven names are the
+   only bits registration accepts, and 64 bytes holds all of them. */
+static void format_allow(MuroHttpResponse *resp, uint64_t bits) {
   static const char *nm[] = {"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"};
   uint64_t bv[7];
   size_t o = 0;
@@ -245,24 +246,28 @@ static void format_allow(MuroHttpRouter *r, uint64_t bits) {
   bv[4] = rr_bitDelete();
   bv[5] = rr_bitOptions();
   bv[6] = rr_bitPatch();
-  memcpy(r->allow_buf, "Allow: ", 7);
+  memcpy(resp->allow_buf, "Allow: ", 7);
   o = 7;
   for (i = 0; i < 7; i++) {
     size_t ln;
+    size_t extra;
     if ((bits & bv[i]) == 0) continue;
+    ln = strlen(nm[i]);
+    extra = first ? 0 : 2;
+    if (o + extra + ln + 2 >= sizeof resp->allow_buf) break;
     if (!first) {
-      r->allow_buf[o++] = ',';
-      r->allow_buf[o++] = ' ';
+      resp->allow_buf[o++] = ',';
+      resp->allow_buf[o++] = ' ';
     }
     first = 0;
-    ln = strlen(nm[i]);
-    memcpy(r->allow_buf + o, nm[i], ln);
+    memcpy(resp->allow_buf + o, nm[i], ln);
     o += ln;
   }
-  r->allow_buf[o++] = '\r';
-  r->allow_buf[o++] = '\n';
-  r->allow_buf[o] = 0;
-  r->allow_len = o;
+  resp->allow_buf[o++] = '\r';
+  resp->allow_buf[o++] = '\n';
+  resp->allow_buf[o] = 0;
+  resp->headers = resp->allow_buf;
+  resp->headers_len = o;
 }
 
 static int method_ok(const Route *rt, uint64_t bit) {
@@ -379,19 +384,15 @@ static void write_405(Ctx *ctx, int pix, uint64_t allow) {
              rt->deny_headers, rt->deny_body);
     return;
   }
-  format_allow(ctx->r, allow);
   set_text(ctx->resp, 405, rt->deny_reason ? rt->deny_reason : "Method Not Allowed", NULL, NULL);
-  ctx->resp->headers = ctx->r->allow_buf;
-  ctx->resp->headers_len = ctx->r->allow_len;
+  format_allow(ctx->resp, allow);
 }
 
 static int route_phase(Ctx *ctx) {
   MuroHttpRouter *r = ctx->r;
   muro__slice path = muro__slice_of(ctx->view.path.p, ctx->view.path.n);
   uint64_t bit = rr_methodBit(muro__slice_of(ctx->view.method.p, ctx->view.method.n));
-  int win = -1;
-  int pix = -1;
-  uint64_t allow = 0;
+  rr_Dec d = rr_decBlank();
   uint64_t pack[4];
   int npar = 0;
   int i;
@@ -401,31 +402,32 @@ static int route_phase(Ctx *ctx) {
     uint64_t one[4];
     int np = 0;
     int hit = route_hit(&r->routes[i], path, bit, one, &np);
+    uint64_t before_m;
+    /* note on a miss is the identity. Skip that call. */
     if (!hit) continue;
-    allow |= r->routes[i].methods;
-    if (pix < 0) pix = i;
-    if (hit == 1 && win < 0) {
-      win = i;
+    before_m = rr_decSawM(d);
+    d = rr_note(d, (uint64_t)hit, r->routes[i].methods, (uint64_t)i);
+    if (hit == 1 && before_m == 0) {
       npar = np;
       memcpy(pack, one, sizeof pack);
-      /* First method hit wins. Allow is only written on 405, so a hit
-         does not need later routes. */
-      break;
     }
+    /* decStop is 1 after the first method match. Allow is only
+       written on 405, and a method match means this is not a 405. */
+    if (rr_decStop(d)) break;
   }
-  st = rr_status(pix >= 0 ? 1 : 0, win >= 0 ? 1 : 0);
+  st = rr_status(rr_decSawP(d), rr_decSawM(d));
   if (st == 1) {
     write_404(ctx);
     return 0;
   }
   if (st == 2) {
-    write_405(ctx, pix, allow);
+    write_405(ctx, (int)rr_decPix(d), rr_decAllow(d));
     return 0;
   }
-  ctx->win = win;
-  fill_match(ctx, &r->routes[win], pack, npar);
-  if (r->routes[win].nw == 0) return call_handler(ctx);
-  return run_list(r->routes[win].mw, r->routes[win].nw, call_handler, ctx);
+  ctx->win = (int)rr_decWin(d);
+  fill_match(ctx, &r->routes[ctx->win], pack, npar);
+  if (r->routes[ctx->win].nw == 0) return call_handler(ctx);
+  return run_list(r->routes[ctx->win].mw, r->routes[ctx->win].nw, call_handler, ctx);
 }
 
 MuroHttpRouter *muro_http_router_new(void) {

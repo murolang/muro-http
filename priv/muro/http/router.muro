@@ -8,6 +8,8 @@
 -- segment: /static matches /static, /static/, and /static/a, and
 -- does not match /staticX. The capture is the unmatched suffix,
 -- which may be empty and includes a leading slash when one is there.
+-- /* on / has an empty prefix, so the capture is the whole path
+-- and includes that slash: / captures /, and /a captures /a.
 -- At most four parameters.
 --
 -- staticEq, oneParam, and starHit are the hot matchers. scan reads
@@ -25,10 +27,21 @@
 --
 -- OPTIONS * is not a route. starCode 1 means the host answers
 -- (override is 0). starStatus is 204. starAllow is one header line,
--- with no blank line after it.
+-- with no blank line after it. starAsk is 1 only for the method
+-- OPTIONS and the target exactly *.
+--
+-- note folds one route result into the decision. hit 0 is a miss,
+-- 1 is a method match, and 2 is the path with the wrong method.
+-- The first method match wins and sets stop. A path-only hit ORs
+-- that route's methods into allow and does not stop. The host may
+-- stop calling note once stop is 1: Allow is written only when no
+-- method matched, and then stop stays 0, so every path hit is seen.
 
 unboxed data Hit : Type where
   hit : Π (+ code : U64) → Π (+ index : U64) → Π (+ allow : U64) → Π (+ npar : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ p2 : U64) → Π (+ p3 : U64) → Hit
+
+unboxed data Dec : Type where
+  dec : Π (+ sawP : U64) → Π (+ sawM : U64) → Π (+ allow : U64) → Π (+ win : U64) → Π (+ pix : U64) → Π (+ stop : U64) → Dec
 
 unboxed data Rst : Type where
   rst : Π (+ ph : U64) → Π (+ bad : U64) → Π (+ methods : U64) → Π (+ segLeft : U64) → Π (+ kind : U64) → Π (+ left : U64) → Π (+ pathAt : U64) → Π (+ npar : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ p2 : U64) → Π (+ p3 : U64) → Π (+ route : U64) → Π (+ sawP : U64) → Π (+ sawM : U64) → Π (+ allow : U64) → Π (+ win : U64) → Π (+ w0 : U64) → Π (+ w1 : U64) → Π (+ w2 : U64) → Π (+ w3 : U64) → Π (+ wn : U64) → Π (+ pix : U64) → Π (+ dead : U64) → Rst
@@ -179,6 +192,69 @@ def starStatus : run U64 := toU64 204
 
 def starAllow : run Slice :=
   b"Allow: GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH\r\n"
+
+def starAsk : run Π (+ method : Slice) → Π (+ target : Slice) → U64 :=
+  λ (+ method : Slice) → λ (+ target : Slice) →
+    match (sliceEq method b"OPTIONS") motive (λ _ → U64)
+      | wtrue =>
+          (match (sliceEq target b"*") motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse => toU64 0)
+      | wfalse => toU64 0
+
+def decBlank : run Dec :=
+  dec (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def note : run Π (+ d : Dec) → Π (+ hit : U64) → Π (+ methods : U64) → Π (+ index : U64) → Dec :=
+  λ (+ d : Dec) → λ (+ hit : U64) → λ (+ methods : U64) → λ (+ index : U64) →
+    match d motive (λ _ → Dec)
+      | dec sawP sawM allow win pix stop =>
+          (match (eqi hit (toU64 0)) motive (λ _ → Dec)
+            | wtrue => d
+            | wfalse =>
+                (match (eqi hit (toU64 1)) motive (λ _ → Dec)
+                  | wtrue =>
+                      dec (toU64 1) (toU64 1) (ori allow methods)
+                        (match (eqi sawM (toU64 0)) motive (λ _ → U64) | wtrue => index | wfalse => win)
+                        (match (eqi sawP (toU64 0)) motive (λ _ → U64) | wtrue => index | wfalse => pix)
+                        (toU64 1)
+                  | wfalse =>
+                      (match (eqi hit (toU64 2)) motive (λ _ → Dec)
+                        | wtrue =>
+                            dec (toU64 1) sawM (ori allow methods) win
+                              (match (eqi sawP (toU64 0)) motive (λ _ → U64) | wtrue => index | wfalse => pix)
+                              stop
+                        | wfalse => d)))
+
+def decSawP : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec sawP _sawM _allow _win _pix _stop => sawP
+
+def decSawM : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec _sawP sawM _allow _win _pix _stop => sawM
+
+def decAllow : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec _sawP _sawM allow _win _pix _stop => allow
+
+def decWin : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec _sawP _sawM _allow win _pix _stop => win
+
+def decPix : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec _sawP _sawM _allow _win pix _stop => pix
+
+def decStop : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec _sawP _sawM _allow _win _pix stop => stop
 
 def hitCode : run Π (+ h : Hit) → U64 :=
   λ (+ h : Hit) →
@@ -482,6 +558,10 @@ def static-hit : evidence {staticEq b"/foo" b"/foo" ≡ toU64 1 : U64} := refl
 def static-slash : evidence {staticEq b"/foo/" b"/foo" ≡ toU64 0 : U64} := refl
 def static-case : evidence {staticEq b"/Foo" b"/foo" ≡ toU64 0 : U64} := refl
 def static-root : evidence {staticEq b"/" b"/" ≡ toU64 1 : U64} := refl
+def static-pct : evidence {staticEq b"/a%2Fb" b"/a%2Fb" ≡ toU64 1 : U64} := refl
+def static-pct-slash : evidence {staticEq b"/a%2Fb" b"/a/b" ≡ toU64 0 : U64} := refl
+def static-dbl : evidence {staticEq b"//" b"//" ≡ toU64 1 : U64} := refl
+def static-dbl-root : evidence {staticEq b"//" b"/" ≡ toU64 0 : U64} := refl
 
 def param-hit : evidence {oneParam b"/p/42" b"/p" ≡ pack (toU64 3) (toU64 2) : U64} := refl
 def param-empty : evidence {oneParam b"/p/" b"/p" ≡ toU64 0 : U64} := refl
@@ -496,6 +576,9 @@ def star-suffix : evidence {starHit b"/static/a" b"/static" ≡ pack (toU64 7) (
 def star-exact : evidence {starHit b"/static" b"/static" ≡ pack (toU64 7) (toU64 0) : U64} := refl
 def star-glue : evidence {starHit b"/staticX" b"/static" ≡ toU64 0 : U64} := refl
 def star-slash : evidence {starHit b"/static/" b"/static" ≡ pack (toU64 7) (toU64 1) : U64} := refl
+def star-root : evidence {starHit b"/" b"" ≡ pack (toU64 0) (toU64 1) : U64} := refl
+def star-root-a : evidence {starHit b"/a" b"" ≡ pack (toU64 0) (toU64 2) : U64} := refl
+def star-root-dbl : evidence {starHit b"//" b"" ≡ pack (toU64 0) (toU64 2) : U64} := refl
 
 def method-get : evidence {methodBit b"GET" ≡ bitGet : U64} := refl
 def method-head : evidence {methodBit b"HEAD" ≡ bitHead : U64} := refl
@@ -536,3 +619,17 @@ def star-host : evidence {starCode (toU64 0) ≡ toU64 1 : U64} := refl
 def star-over : evidence {starCode (toU64 1) ≡ toU64 0 : U64} := refl
 def star-status : evidence {starStatus ≡ toU64 204 : U64} := refl
 def star-allow-line : evidence {sliceEq starAllow b"Allow: GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH\r\n" ≡ wtrue : WBool} := refl
+def star-ask : evidence {starAsk b"OPTIONS" b"*" ≡ toU64 1 : U64} := refl
+def star-ask-get : evidence {starAsk b"GET" b"*" ≡ toU64 0 : U64} := refl
+def star-ask-slash : evidence {starAsk b"OPTIONS" b"/" ≡ toU64 0 : U64} := refl
+def star-ask-starx : evidence {starAsk b"OPTIONS" b"*x" ≡ toU64 0 : U64} := refl
+def star-ask-lower : evidence {starAsk b"options" b"*" ≡ toU64 0 : U64} := refl
+def note-miss : evidence {decStop (note decBlank (toU64 0) bitGet (toU64 0)) ≡ toU64 0 : U64} := refl
+def note-hit-stop : evidence {decStop (note decBlank (toU64 1) bitGet (toU64 3)) ≡ toU64 1 : U64} := refl
+def note-hit-win : evidence {decWin (note decBlank (toU64 1) bitGet (toU64 3)) ≡ toU64 3 : U64} := refl
+def note-path-allow : evidence {decAllow (note decBlank (toU64 2) bitGet (toU64 0)) ≡ bitGet : U64} := refl
+def note-path-stop : evidence {decStop (note decBlank (toU64 2) bitPost (toU64 1)) ≡ toU64 0 : U64} := refl
+def note-or : evidence {decAllow (note (note decBlank (toU64 2) bitGet (toU64 0)) (toU64 2) bitPost (toU64 1)) ≡ ori bitGet bitPost : U64} := refl
+def note-pix : evidence {decPix (note (note decBlank (toU64 2) bitGet (toU64 0)) (toU64 2) bitPost (toU64 1)) ≡ toU64 0 : U64} := refl
+def note-first-win : evidence {decWin (note (note decBlank (toU64 1) bitGet (toU64 0)) (toU64 1) bitPost (toU64 1)) ≡ toU64 0 : U64} := refl
+def note-later-allow : evidence {decAllow (note (note decBlank (toU64 1) bitGet (toU64 0)) (toU64 2) bitPost (toU64 1)) ≡ ori bitGet bitPost : U64} := refl

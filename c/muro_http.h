@@ -112,7 +112,10 @@ int muro_http_header_find(const MuroHttpRequest *req, const char *name, MuroHttp
    MURO_HTTP_DELAY_MAX_MS counts as a handler failure. HTTP/1.1
    defers; an HTTP/2 stream refuses a deferred response and takes
    the handler-failure path instead of answering early. delay_ms is
-   appended at the end so existing initializers keep their order. */
+   appended after pull_end so existing initializers keep their order.
+   allow_buf follows it. A 405 with no custom deny header writes its
+   Allow line there, so two responses can hold different Allow sets
+   at the same time. 64 bytes covers the seven method names. */
 #define MURO_HTTP_DELAY_MAX_MS 600000u
 
 /* Per-worker connection cap. --max-connections and
@@ -140,6 +143,7 @@ typedef struct MuroHttpResponse {
   uint64_t content_length;
   MuroHttpPullEnd pull_end;
   uint32_t delay_ms;
+  char allow_buf[64];
 } MuroHttpResponse;
 
 /* Return 0 to send resp. Return -1 to close without that resp.
@@ -319,17 +323,22 @@ int muro_http_watch_fd(int fd, void (*fn)(void *), void *user);
    segment (at most four per pattern). A final * is a catch-all:
    /static/ plus a star matches /static, /static/, and /static/a,
    and does not match /staticX. The capture's name is "*".
-   No percent-decoding
-   on the match. A pattern with : or * and an empty segment, or a
-   star that is not the last segment, is rejected.
+   A star pattern on / captures the whole path, including the leading slash,
+   so / captures the one byte /. No percent-decoding on the match:
+   %2F is three bytes, not a slash, and // is not collapsed.
+   A pattern with : or * and an empty segment, or a
+   star that is not the last segment, is rejected. A static //
+   is exact and is accepted.
    imply_head non-zero adds HEAD when GET is set, at registration.
    The scan itself does not.
    deny_status 0: a 405 carries a generated Allow line (HEAD included
    when it was registered) and the reason "Method Not Allowed" when
-   deny_reason is NULL. deny_status non-zero: that status, reason,
-   header block, and body are sent as given, with no generated Allow.
-   The first registered route whose path matches supplies the 405.
-   The first whose method also matches runs. Strings passed here are
+   deny_reason is NULL. That line is the OR of every path-matching
+   route's methods, stored on the response. deny_status non-zero:
+   that status, reason, header block, and body are sent as given,
+   with no generated Allow. The first registered route whose path
+   matches supplies a custom 405. The first whose method also
+   matches runs. Strings passed here are
    not copied. They must outlive the router.
    404 uses muro_http_router_not_found, or 404 "Not Found" with no
    body when that was not set. */
