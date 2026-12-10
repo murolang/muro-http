@@ -1,0 +1,90 @@
+-- Middleware step. One list, registered in order.
+--
+-- act 0 is a before hook at ix. act 1 is the handler. act 2 is an
+-- after hook at ix. act 3 is done.
+-- Befores run from 0 up to n - 1, then the handler, then afters from
+-- n - 1 down to 0. stop is honored only on a before: that skips every
+-- later before and the handler, and the after of this ix still runs,
+-- then the afters below it. Afters of hooks that did not run are the
+-- caller's concern; this book only names the next step.
+-- n 0 is the handler, then done. The host skips the book when no
+-- hook is installed.
+-- The host owns the function pointers. This book owns the order.
+
+unboxed data Step : Type where
+  step : Π (+ act : U64) → Π (+ ix : U64) → Step
+
+def stepAct : run Π (+ s : Step) → U64 :=
+  λ (+ s : Step) →
+    match s motive (λ _ → U64)
+      | step act _ix => act
+
+def stepIx : run Π (+ s : Step) → U64 :=
+  λ (+ s : Step) →
+    match s motive (λ _ → U64)
+      | step _act ix => ix
+
+def enter : run Π (+ n : U64) → Step :=
+  λ (+ n : U64) →
+    match (eqi n (toU64 0)) motive (λ _ → Step)
+      | wtrue => step (toU64 1) (toU64 0)
+      | wfalse => step (toU64 0) (toU64 0)
+
+def goBefore : run internal Π (+ n : U64) → Π (+ ix : U64) → Π (+ stop : U64) → Step :=
+  λ (+ n : U64) → λ (+ ix : U64) → λ (+ stop : U64) →
+    match (eqi stop (toU64 0)) motive (λ _ → Step)
+      | wtrue =>
+          (match (lti (addi ix (toU64 1)) n) motive (λ _ → Step)
+            | wtrue => step (toU64 0) (addi ix (toU64 1))
+            | wfalse => step (toU64 1) (toU64 0))
+      | wfalse => step (toU64 2) ix
+
+def goHandler : run internal Π (+ n : U64) → Step :=
+  λ (+ n : U64) →
+    match (eqi n (toU64 0)) motive (λ _ → Step)
+      | wtrue => step (toU64 3) (toU64 0)
+      | wfalse => step (toU64 2) (subi n (toU64 1))
+
+def goAfter : run internal Π (+ ix : U64) → Step :=
+  λ (+ ix : U64) →
+    match (eqi ix (toU64 0)) motive (λ _ → Step)
+      | wtrue => step (toU64 3) (toU64 0)
+      | wfalse => step (toU64 2) (subi ix (toU64 1))
+
+def go : run Π (+ n : U64) → Π (+ act : U64) → Π (+ ix : U64) → Π (+ stop : U64) → Step :=
+  λ (+ n : U64) → λ (+ act : U64) → λ (+ ix : U64) → λ (+ stop : U64) →
+    match (eqi act (toU64 0)) motive (λ _ → Step)
+      | wtrue => goBefore n ix stop
+      | wfalse =>
+          (match (eqi act (toU64 1)) motive (λ _ → Step)
+            | wtrue => goHandler n
+            | wfalse =>
+                (match (eqi act (toU64 2)) motive (λ _ → Step)
+                  | wtrue => goAfter ix
+                  | wfalse => step (toU64 3) (toU64 0)))
+
+-- n = 0: handler, then done.
+def pipe-empty-act : evidence {stepAct (enter (toU64 0)) ≡ toU64 1 : U64} := refl
+def pipe-empty-done : evidence {stepAct (go (toU64 0) (toU64 1) (toU64 0) (toU64 0)) ≡ toU64 3 : U64} := refl
+
+-- n = 2, no short: before 0, before 1, handler, after 1, after 0, done.
+def pipe-b0 : evidence {stepIx (enter (toU64 2)) ≡ toU64 0 : U64} := refl
+def pipe-b0-act : evidence {stepAct (enter (toU64 2)) ≡ toU64 0 : U64} := refl
+def pipe-b1 : evidence {stepIx (go (toU64 2) (toU64 0) (toU64 0) (toU64 0)) ≡ toU64 1 : U64} := refl
+def pipe-b1-act : evidence {stepAct (go (toU64 2) (toU64 0) (toU64 0) (toU64 0)) ≡ toU64 0 : U64} := refl
+def pipe-handler : evidence {stepAct (go (toU64 2) (toU64 0) (toU64 1) (toU64 0)) ≡ toU64 1 : U64} := refl
+def pipe-after1 : evidence {stepIx (go (toU64 2) (toU64 1) (toU64 0) (toU64 0)) ≡ toU64 1 : U64} := refl
+def pipe-after1-act : evidence {stepAct (go (toU64 2) (toU64 1) (toU64 0) (toU64 0)) ≡ toU64 2 : U64} := refl
+def pipe-after0 : evidence {stepIx (go (toU64 2) (toU64 2) (toU64 1) (toU64 0)) ≡ toU64 0 : U64} := refl
+def pipe-after0-act : evidence {stepAct (go (toU64 2) (toU64 2) (toU64 1) (toU64 0)) ≡ toU64 2 : U64} := refl
+def pipe-done : evidence {stepAct (go (toU64 2) (toU64 2) (toU64 0) (toU64 0)) ≡ toU64 3 : U64} := refl
+
+-- stop on the handler does not skip afters.
+def pipe-stop-ignored : evidence {stepAct (go (toU64 2) (toU64 1) (toU64 0) (toU64 1)) ≡ toU64 2 : U64} := refl
+
+-- n = 3, short at before 1: after 1, then after 0. Before 2 and the
+-- handler do not run.
+def pipe-cut : evidence {stepAct (go (toU64 3) (toU64 0) (toU64 1) (toU64 1)) ≡ toU64 2 : U64} := refl
+def pipe-cut-ix : evidence {stepIx (go (toU64 3) (toU64 0) (toU64 1) (toU64 1)) ≡ toU64 1 : U64} := refl
+def pipe-cut-next : evidence {stepIx (go (toU64 3) (toU64 2) (toU64 1) (toU64 0)) ≡ toU64 0 : U64} := refl
+def pipe-cut-done : evidence {stepAct (go (toU64 3) (toU64 2) (toU64 0) (toU64 0)) ≡ toU64 3 : U64} := refl

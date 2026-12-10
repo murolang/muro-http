@@ -18,4 +18,9 @@ int json_arena_i64(const uint8_t *s, size_t n, int64_t *out);
    is filled, including 400 and 405. 0 when the path is not /json. */
 int json_arena_dispatch(const MuroHttpRequest *req, MuroHttpResponse *resp);
 
+/* Fill resp for a count and m the caller already parsed. 400 when
+   count is outside 1..50 or the totals overflow. 500 when the body
+   buffer cannot be grown. 0 always: the status is in resp. */
+int json_arena_respond(int64_t count, int64_t m, MuroHttpResponse *resp);
+
 #endif

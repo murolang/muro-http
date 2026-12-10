@@ -24,13 +24,25 @@ typedef struct MuroHttpSlice {
   size_t n;
 } MuroHttpSlice;
 
+/* Path parameters filled by the router. Absent (the request's match
+   pointer is NULL) when this request did not come through the router.
+   Valid only until the handler returns. Each pack is offset * 2^32
+   plus length into path. The bytes are not copied and are not
+   percent-decoded. n is 0..4. A catch-all capture is named "*". */
+typedef struct MuroHttpMatch {
+  int n;
+  const char *name[4];
+  uint64_t pack[4];
+} MuroHttpMatch;
+
 /* Request slices point at the connection receive buffer, except a
    decoded chunked body: that body is a side buffer, freed when the
    connection finishes the response. The receive buffer stays live
    while the host frames the response, which is after the handler
    returns. A slice into the handler's own stack does not. buf is
    the request span the image accepted. A streamed body leaves
-   body.n at 0 and sets body_in. */
+   body.n at 0 and sets body_in. match is appended so a handler that
+   does not use the router still sees NULL after a zeroed request. */
 typedef struct MuroHttpBody MuroHttpBody;
 
 typedef struct MuroHttpRequest {
@@ -43,6 +55,7 @@ typedef struct MuroHttpRequest {
   const uint8_t *buf;
   size_t buf_n;
   MuroHttpBody *body_in;
+  const MuroHttpMatch *match;
 } MuroHttpRequest;
 
 /* >0 bytes copied, 0 at the end, -1 on a framing error or a body
@@ -99,7 +112,10 @@ int muro_http_header_find(const MuroHttpRequest *req, const char *name, MuroHttp
    MURO_HTTP_DELAY_MAX_MS counts as a handler failure. HTTP/1.1
    defers; an HTTP/2 stream refuses a deferred response and takes
    the handler-failure path instead of answering early. delay_ms is
-   appended at the end so existing initializers keep their order. */
+   appended after pull_end so existing initializers keep their order.
+   allow_buf follows it. A 405 with no custom deny header writes its
+   Allow line there, so two responses can hold different Allow sets
+   at the same time. 64 bytes covers the seven method names. */
 #define MURO_HTTP_DELAY_MAX_MS 600000u
 
 /* Per-worker connection cap. --max-connections and
@@ -127,6 +143,7 @@ typedef struct MuroHttpResponse {
   uint64_t content_length;
   MuroHttpPullEnd pull_end;
   uint32_t delay_ms;
+  char allow_buf[64];
 } MuroHttpResponse;
 
 /* Return 0 to send resp. Return -1 to close without that resp.
@@ -229,6 +246,21 @@ typedef struct MuroHttpConfig {
      the cap is refused with Close 1009 before the payload is stored.
      Appended at the end so existing initializers keep their order. */
   int ws_max_message;
+  /* 0: a cleartext listener speaks HTTP/1.1 and also accepts the
+     HTTP/2 connection preface (prior knowledge). 1: cleartext is
+     HTTP/2 prior knowledge only. An invalid preface is then a
+     connection error of type PROTOCOL_ERROR (GOAWAY, then close).
+     --h2-prior-only or MURO_HTTP_H2_PRIOR_ONLY, which is 0 or 1.
+     serve returns -1 for any other value.
+     Appended at the end so existing initializers keep their order. */
+  int h2_prior_only;
+  /* Server-wide OPTIONS * . NULL: the host answers 204 with Allow
+     listing the seven known methods, and keeps the connection.
+     Non-NULL: this handler answers instead, before any route.
+     GET * and every other method with target * stay malformed.
+     Appended at the end so existing initializers keep their order. */
+  MuroHttpHandler options_star;
+  void *options_star_user;
 } MuroHttpConfig;
 
 void muro_http_config_init(MuroHttpConfig *cfg);
@@ -244,9 +276,9 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg);
    or drain_ms has passed. -1 if listen or setup fails, if max_conn
    is outside 1..MURO_HTTP_MAX_CONN, if workers is outside 1..64, if h2_max_streams
    is outside 0..256, if workers is above 1 and the port is 0, or if
-   max_body, drain_ms, or ws_max_message is negative, or gzip is on
-   and compressor setup fails, or ws_path is set and is not a request
-   path.
+   max_body, drain_ms, or ws_max_message is negative, or h2_prior_only
+   is not 0 or 1, or gzip is on and compressor setup fails, or
+   ws_path is set and is not a request path.
    -2 if the bind host is empty or not an IPv4 address. Every
    successful listen prints "listening <host> <port>", including
    port 0. workers above 1 prints one line per listening socket.
@@ -269,5 +301,120 @@ int muro_http_serve(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *us
    fd and callback, -1 outside muro_http_serve or if the poll rejects
    the fd. A repeat in the same serve does not call epoll. */
 int muro_http_watch_fd(int fd, void (*fn)(void *), void *user);
+
+/* Method bits. Same values as the router book. OR them to register
+   more than one method. MURO_HTTP_ANY_METHOD matches every method,
+   including one the book does not name, and does not by itself add
+   an Allow token. */
+#define MURO_HTTP_GET 1u
+#define MURO_HTTP_HEAD 2u
+#define MURO_HTTP_POST 4u
+#define MURO_HTTP_PUT 8u
+#define MURO_HTTP_DELETE 16u
+#define MURO_HTTP_OPTIONS 32u
+#define MURO_HTTP_PATCH 64u
+#define MURO_HTTP_ANY_METHOD 0x80000000u
+
+/* Router. The book matches method and path. This object holds the
+   patterns, the handlers, and the middleware pointers. Built once.
+   No per-request heap allocation.
+   A pattern starts with /. A trailing slash is its own path: /foo
+   does not match /foo/. Segments are case-sensitive. :name is one
+   segment (at most four per pattern). A final * is a catch-all:
+   /static/ plus a star matches /static, /static/, and /static/a,
+   and does not match /staticX. The capture's name is "*".
+   A star pattern on / captures the whole path, including the leading slash,
+   so / captures the one byte /. No percent-decoding on the match:
+   %2F is three bytes, not a slash, and // is not collapsed.
+   A pattern with : or * and an empty segment, or a
+   star that is not the last segment, is rejected. A static //
+   is exact and is accepted.
+   imply_head non-zero adds HEAD when GET is set, at registration.
+   The scan itself does not.
+   deny_status 0: a 405 carries a generated Allow line (HEAD included
+   when it was registered) and the reason "Method Not Allowed" when
+   deny_reason is NULL. That line is the OR of every path-matching
+   route's methods, stored on the response. deny_status non-zero:
+   that status, reason, header block, and body are sent as given,
+   with no generated Allow. The first registered route whose path
+   matches supplies a custom 405. The first whose method also
+   matches runs. Strings passed here are
+   not copied. They must outlive the router.
+   404 uses muro_http_router_not_found, or 404 "Not Found" with no
+   body when that was not set. */
+typedef struct MuroHttpRouter MuroHttpRouter;
+
+/* 0 continue, 1 short-circuit (skip later befores and the handler;
+   afters of hooks that already ran still run), negative fail (skip
+   every later hook, including afters, and fail the request). */
+typedef int (*MuroHttpBefore)(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user);
+/* Runs after the handler, in reverse registration order. */
+typedef void (*MuroHttpAfter)(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user);
+
+MuroHttpRouter *muro_http_router_new(void);
+void muro_http_router_free(MuroHttpRouter *r);
+
+/* 0 registered, -1 rejected (full table, bad pattern, no method, a
+   method bit outside the seven, or a NULL handler). At most 256
+   routes. */
+int muro_http_route(MuroHttpRouter *r, unsigned methods, int imply_head, const char *pattern,
+                    MuroHttpHandler fn, void *user, int deny_status, const char *deny_reason,
+                    const char *deny_headers, const char *deny_body);
+
+/* App-wide middleware, around routing. Before hooks run in
+   registration order, then the matched route's own middleware and
+   handler, then after hooks in reverse. A before that short-circuits
+   skips routing. At most 16. Both callbacks NULL is rejected, so an
+   empty pipeline stays a direct call. 0 ok, -1 full or rejected. */
+int muro_http_use(MuroHttpRouter *r, MuroHttpBefore before, void *before_user, MuroHttpAfter after,
+                  void *after_user);
+
+/* Same, attached to every route already registered with this exact
+   pattern. A later route with the same pattern does not inherit it.
+   At most 8 per route. 0 ok, -1 if the pattern is missing or a route
+   is full. */
+int muro_http_route_use(MuroHttpRouter *r, const char *pattern, MuroHttpBefore before,
+                        void *before_user, MuroHttpAfter after, void *after_user);
+
+/* status 0 restores the default 404. Strings are not copied. */
+void muro_http_router_not_found(MuroHttpRouter *r, int status, const char *reason,
+                                const char *headers, const char *body);
+
+/* MuroHttpHandler. user is the router. With no app middleware and no
+   middleware on the matched route, the route handler is called
+   directly and the pipeline book is not entered. */
+int muro_http_router_serve(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user);
+
+/* 1 and *out is a span of path. 0 missing. Raw bytes, no decoding. */
+int muro_http_param(const MuroHttpRequest *req, const char *name, MuroHttpSlice *out);
+
+/* First pair whose key matches after '+' and %HH decoding. A later
+   pair with the same key sets *dup and does not replace the value.
+   '+' is a space. When the value has no '+' and no '%', *out points
+   into the request and dst may be NULL. Otherwise the decoded value
+   is written to dst. 1 found, 0 missing, -1 bad escape in the value,
+   -2 dst is too small. An empty query does not call the book. */
+int muro_http_query_get(const MuroHttpRequest *req, const char *key, uint8_t *dst, size_t cap,
+                        MuroHttpSlice *out, int *dup);
+
+/* application/x-www-form-urlencoded body, same pair rules. 0 when
+   the Content-Type is not that media type (or is absent). -3 when
+   the body is streamed and the buffered body is empty: copy it
+   first, then parse the bytes. Other codes match query_get. */
+int muro_http_form_get(const MuroHttpRequest *req, const char *key, uint8_t *dst, size_t cap,
+                       MuroHttpSlice *out, int *dup);
+
+/* Percent-decode and '+' to space. 1 ok, -1 bad escape, -2 too small.
+   *out_n is the decoded length. */
+int muro_http_pct_decode(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, size_t *out_n);
+
+/* 1 when body is one JSON value, 0 otherwise. No DOM. Depth cap 32.
+   Raw controls and lone surrogates are rejected. Bytes at or above
+   0x80 are not checked as UTF-8. */
+int muro_http_json_ok(MuroHttpSlice body);
+
+/* Copy the buffered body, or read a streamed body, into dst.
+   1 ok (*out_n may be 0), -1 read error, -2 cap too small. */
+int muro_http_body_copy(const MuroHttpRequest *req, uint8_t *dst, size_t cap, size_t *out_n);
 
 #endif

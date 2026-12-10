@@ -793,19 +793,19 @@ def run_exchange(srv):
     )
     case(
         "options-star",
-        "405 close",
+        "204 keep-alive",
         b"OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n",
-        405,
-        b"method\n",
-        True,
+        204,
+        b"",
+        False,
     )
     case(
         "host-empty-star",
-        "405 close",
+        "204 keep-alive",
         b"OPTIONS * HTTP/1.1\r\nHost: \r\n\r\n",
-        405,
-        b"method\n",
-        True,
+        204,
+        b"",
+        False,
     )
     case(
         "options-slash",

@@ -65,6 +65,7 @@ c/autobahn-out/
 c/test_ws
 c/muro-ws-echo
 c/test_static
+c/test_static_cache
 c/muro-static
 c/muro-static-tls
 c/muro-arena
@@ -72,3 +73,4 @@ c/test_pull_end
 c/test_pull_end_ref
 c/test_delay_host
 c/test_delay_host_ref
+c/test_router

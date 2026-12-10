@@ -205,15 +205,21 @@ statuses, the dataset path, and HTTP/1.1 over TLS.
 `make c/muro-arena` and runs. Each port is its own `muro_http_serve`
 process group.
 
-- 8080 and 8082: plaintext HTTP/1.1 and HTTP/2 prior knowledge, gzip on
+- 8080: plaintext HTTP/1.1 and HTTP/2 prior knowledge, gzip on
+- 8082: plaintext HTTP/2 prior knowledge only, gzip on
 - 8081: TLS, ALPN `http/1.1` only, gzip off
 - 8443: TLS, ALPN `h2` then `http/1.1`, gzip on
 
-Every port serves `GET`, `HEAD`, and `POST /baseline11` and
-`/baseline2` (a missing or non-numeric `a` or `b` counts as 0, and a
-`POST` adds an integer body), `GET /pipeline`, `POST /echo`,
-`GET /json/{count}?m=`, `GET` and `HEAD /static/<name>`, `/spec`, and
-`/spec/headers`. The JSON example's `/baseline2` stays strict.
+Every port registers the same routes and serves them through
+`muro_http_router_serve`. No middleware is installed. The routes are
+`GET`, `HEAD`, and `POST /baseline11` and `/baseline2` (a missing or
+non-numeric `a` or `b` counts as 0, read through the query accessor,
+and a `POST` adds an integer body), `GET /pipeline`, `POST /echo`,
+`GET /json/:count?m=` (the count is a path parameter), `GET` and
+`HEAD /static/<name>` through the library static handler on
+`/static/*`, `/spec`, and `/spec/headers`. The JSON example's
+`/baseline2` stays strict. 8080 stays a shared listener, so an
+HTTP/1.1 client on that port is unchanged.
 
 Flags are `--base-port` (N through N+3), `--port-h1`, `--port-tls`,
 `--port-h2c`, `--port-h2`, `--cert`, `--key`, `--dataset`, and
@@ -241,8 +247,10 @@ and HEAD `/` answer `ok\n`. GET and HEAD `/blob` pull 1 MiB + 1 of
 `x` with a known length. GET `/live` pulls `abc` with no length, so
 HTTP/1.1 is chunked and HTTP/1.0 is close-delimited. HEAD `/live`
 closes and writes no body. POST, PUT, and PATCH `/echo` pull the
-request body back out. DELETE `/echo` is 204. OPTIONS, including
-`OPTIONS *`, answers `Allow`. One pull is in progress at a time.
+request body back out. DELETE `/echo` is 204. OPTIONS `/` answers
+`Allow`. `OPTIONS *` is the host response (204, `Allow` of the seven
+known methods) and does not reach this handler. One pull is in
+progress at a time.
 `c/test_http11` drives this server: methods, `Date`, HEAD, chunked
 requests and responses, a body over 1 MiB in each direction, 413,
 100-continue, and SIGTERM while a 20000-byte body is still arriving.

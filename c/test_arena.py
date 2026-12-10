@@ -393,6 +393,71 @@ class Port:
         )
 
 
+def recv_until(sock, marker, cap=65536):
+    buf = b""
+    while marker not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > cap:
+            break
+    return buf
+
+
+def options_star(port):
+    """204 for OPTIONS *, then a second request on the same connection."""
+    sock = socket.create_connection((HOST, port), 5)
+    sock.settimeout(5)
+    try:
+        sock.sendall(b"OPTIONS * HTTP/1.1\r\nHost: " + HOST.encode() + b"\r\n\r\n")
+        first = recv_until(sock, b"\r\n\r\n")
+        if b" 204 " not in first.split(b"\r\n", 1)[0]:
+            raise Fail("OPTIONS * %r" % first[:180])
+        if b"Allow: GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH\r\n" not in first:
+            raise Fail("Allow %r" % first[:240])
+        sock.sendall(
+            b"GET /pipeline HTTP/1.1\r\nHost: " + HOST.encode() + b"\r\nConnection: close\r\n\r\n"
+        )
+        second = recv_until(sock, b"ok")
+        if b" 200 " not in second.split(b"\r\n", 1)[0] or not second.endswith(b"ok"):
+            raise Fail("keep-alive %r" % second[:180])
+    finally:
+        sock.close()
+
+
+def bad_star(port):
+    sock = socket.create_connection((HOST, port), 5)
+    sock.settimeout(5)
+    try:
+        sock.sendall(b"GET * HTTP/1.1\r\nHost: " + HOST.encode() + b"\r\n\r\n")
+        got = recv_until(sock, b"\r\n\r\n")
+        if b" 400 " not in got.split(b"\r\n", 1)[0]:
+            raise Fail("GET * %r" % got[:180])
+    finally:
+        sock.close()
+
+
+def h2c_goaway(port):
+    """Invalid preface on the h2c listener is GOAWAY PROTOCOL_ERROR."""
+    sock = socket.create_connection((HOST, port), 5)
+    sock.settimeout(5)
+    try:
+        sock.sendall(b"XXXXXXXX")
+        buf = b""
+        while len(buf) < 17:
+            chunk = sock.recv(17 - len(buf))
+            if not chunk:
+                break
+            buf += chunk
+        if len(buf) < 17 or buf[0:3] != b"\x00\x00\x08" or buf[3] != 7 or buf[4] != 0:
+            raise Fail("goaway %r" % buf[:17])
+        if buf[13:17] != b"\x00\x00\x00\x01":
+            raise Fail("error code %r" % buf[13:17])
+    finally:
+        sock.close()
+
+
 def require(status, hdrs, body, want_status, want_body=None, encoding=None):
     if status != want_status:
         raise Fail("status %s body %r" % (status, body[:80]))
@@ -436,8 +501,11 @@ def check_port(port, dataset, plain, gz_bytes):
     big = b"Z" * 102400
     status, hdrs, body = port.req("POST", "/echo", body=big)
     require(status, hdrs, body, 200, big)
-    status, hdrs, body = port.req("POST", "/echo", body=b"hello-chunk", chunked=True)
-    require(status, hdrs, body, 200, b"hello-chunk")
+    # The h2c listener is HTTP/2 prior knowledge only, so a chunked
+    # HTTP/1.1 request is a bad preface, not an echo.
+    if port.kind != "h2c":
+        status, hdrs, body = port.req("POST", "/echo", body=b"hello-chunk", chunked=True)
+        require(status, hdrs, body, 200, b"hello-chunk")
 
     for count, m in PAIRS:
         path = "/json/%d?m=%d" % (count, m)
@@ -488,6 +556,11 @@ def check_port(port, dataset, plain, gz_bytes):
 
     status, hdrs, body = port.req("GET", "/missing")
     require(status, hdrs, body, 404, b"not found\n")
+    if port.kind == "h1":
+        options_star(port.n)
+        bad_star(port.n)
+    if port.kind == "h2c":
+        h2c_goaway(port.n)
     status, hdrs, body = port.req("GET", "/spec/headers", headers=[("X-Arena-Test", "yes")])
     require(status, hdrs, body, 200)
     if b"x-arena-test: yes\n" not in body.lower():
@@ -507,10 +580,10 @@ def main():
         return 2
     h2_reason = curl_h2_reason()
     if h2_reason:
-        print("skip: %s; HTTP/2 checks on the h2c and h2 ports use HTTP/1.1 instead" % h2_reason)
+        print("skip: %s; the TLS h2 port uses HTTP/1.1, and the h2c port only checks GOAWAY" % h2_reason)
     else:
         print("curl HTTP/2 enabled")
-    print("chunked echo uses HTTP/1.1 on every port; HTTP/2 has no chunked bodies")
+    print("chunked echo uses HTTP/1.1 except on the h2-only cleartext port")
 
     def help_ok():
         code, out, err = run_fail(binary, ["--help"])
@@ -558,6 +631,11 @@ def main():
             check("tls alpn http/1.1", alpn_http11)
             check("tls alpn h2", alpn_h2)
             for i, kind in enumerate(kinds):
+                if kind == "h2c" and h2_reason:
+                    def goaway_only(port=ports[i]):
+                        h2c_goaway(port)
+                    check("h2c goaway", goaway_only)
+                    continue
                 use_h2 = kind in ("h2c", "h2") and not h2_reason
                 port = Port(ports[i], kind, cert, use_h2)
 

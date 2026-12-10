@@ -27,7 +27,7 @@ connection preface (prior knowledge). See
 over TLS: 146/146 default cases and 147/147 `--strict`. Over
 cleartext the same suites pass except h2spec 3.5.2. This repository is a
 separate library,
-version `0.2.2`; it is not part of muro's standard library and it is
+version `0.3.0`; it is not part of muro's standard library and it is
 not a book inside [murolang/muro](https://github.com/murolang/muro).
 The Hex package is [`muro_http`](https://hex.pm/packages/muro_http).
 It pins muro `0.26.11` (`{:muro, "~> 0.26.11"}` in `mix.exs`,
@@ -166,7 +166,9 @@ gets `no_application_protocol`. A plain HTTP request or other junk
 on the TLS port fails
 the handshake and is closed. A listener with no TLS handshake
 serves HTTP/2 when the connection starts with the prior-knowledge
-preface, and HTTP/1.1 otherwise. `Upgrade: h2c` is not used.
+preface, and HTTP/1.1 otherwise. `--h2-prior-only` (or
+`MURO_HTTP_H2_PRIOR_ONLY=1`) makes that listener HTTP/2 prior
+knowledge only. `Upgrade: h2c` is not used.
 Without the TLS flags a `-tls` binary
 is plain HTTP. A plain binary given the TLS flags exits 1. The
 handshake, reads, and writes are non-blocking inside the same
@@ -388,6 +390,7 @@ and the wait. The backend contract is
 | Doc | What it covers |
 | --- | --- |
 | [docs/http-core.md](docs/http-core.md) | Request classifier, connection step, session stepper |
+| [docs/routing.md](docs/routing.md) | Router, middleware pipeline, query, form, and JSON request API |
 | [docs/http2.md](docs/http2.md) | HTTP/2 framing and stream-state book (RFC 9113) |
 | [docs/hpack.md](docs/hpack.md) | HPACK header compression book (RFC 7541) |
 | [docs/h2sem.md](docs/h2sem.md) | HTTP/2 flow-control windows and field-semantics book (RFC 9113) |

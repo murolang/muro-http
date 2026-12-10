@@ -124,10 +124,19 @@ and `c/test_hello` (a 20000-byte echo). The hello echo sends the
 headers, waits until `muro_http_body_read` is entered, then sends
 the body.
 
-Routing lives in the handler. The challenge routes are
-`priv/muro/challenge/route.muro` (`routeVerb`, `routePath`, `routeId`,
-`routeIdn`). `priv/muro/challenge/decide.muro` is the 46-equation
-challenge policy. The request book does not import it.
+Routing is `priv/muro/http/router.muro`. The host registers
+patterns and handlers, and the book matches method and path,
+including `:name` segments and a final `*`. See
+[routing.md](routing.md). The challenge app still has its own
+classifier, `priv/muro/challenge/route.muro` (`routeVerb`,
+`routePath`, `routeId`, `routeIdn`). `priv/muro/challenge/decide.muro`
+is the 46-equation challenge policy. The request book does not
+import it.
+
+The host answers `OPTIONS *` with 204 and `Allow` of the seven
+known methods, from the router book, before the application
+handler. `MuroHttpConfig.options_star` replaces that response.
+`GET *` stays malformed.
 
 ## One connection step
 

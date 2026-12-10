@@ -118,7 +118,7 @@ static void stop_server(pid_t pid) {
 }
 
 static pid_t start_server(int fixed_port, const char *idle, const char *wait_name, int workers,
-                          int *port) {
+                          int h2_only, int *port) {
   int sp[2];
   pid_t pid;
   int lines;
@@ -136,7 +136,7 @@ static pid_t start_server(int fixed_port, const char *idle, const char *wait_nam
     char portbuf[16];
     char idlebuf[16];
     char wbuf[16];
-    char *av[16];
+    char *av[20];
     int ac = 0;
     alarm(0);
     if (dup2(sp[1], STDOUT_FILENO) < 0) _exit(127);
@@ -151,6 +151,7 @@ static pid_t start_server(int fixed_port, const char *idle, const char *wait_nam
     unsetenv("MURO_HTTP_WORKERS");
     unsetenv("MURO_HTTP_WAIT");
     unsetenv("MURO_HTTP_H2_MAX_STREAMS");
+    unsetenv("MURO_HTTP_H2_PRIOR_ONLY");
     unsetenv("MURO_HTTP_DB");
     unsetenv("MURO_HTTP_JWT_KEY");
     snprintf(portbuf, sizeof portbuf, "%d", fixed_port > 0 ? fixed_port : 0);
@@ -171,6 +172,7 @@ static pid_t start_server(int fixed_port, const char *idle, const char *wait_nam
       av[ac++] = "--wait";
       av[ac++] = (char *)wait_name;
     }
+    if (h2_only) av[ac++] = "--h2-prior-only";
     av[ac] = NULL;
     execv(bin_path, av);
     perror("exec");
@@ -860,7 +862,7 @@ static void test_on(int port) {
 
 static void test_idle(void) {
   int port = 0;
-  pid_t pid = start_server(0, "250", NULL, 1, &port);
+  pid_t pid = start_server(0, "250", NULL, 1, 0, &port);
   int fd;
   char buf[64];
   size_t n = 0;
@@ -899,7 +901,7 @@ static void test_idle(void) {
 
 static void test_poll(void) {
   int port = 0;
-  pid_t pid = start_server(0, "5000", "poll", 1, &port);
+  pid_t pid = start_server(0, "5000", "poll", 1, 0, &port);
   uint8_t bad[24];
   int fd;
   char storage[2048];
@@ -948,7 +950,7 @@ static void test_workers(void) {
   int is_close = 0;
   CHECK(port > 0, "workers port");
   if (port <= 0) return;
-  pid = start_server(port, "5000", NULL, 2, &port);
+  pid = start_server(port, "5000", NULL, 2, 0, &port);
   CHECK(pid > 0, "workers server");
   if (pid <= 0) return;
   CHECK(h2_one(port, NULL, 0, 0) == 0, "workers h2");
@@ -1004,12 +1006,208 @@ static void test_help(void) {
   CHECK(strstr(buf, "h2c") != NULL, "help h2c");
 }
 
+/* Invalid preface on an h2-only cleartext listener: GOAWAY,
+   error code 1 (PROTOCOL_ERROR), then the socket closes. */
+static void test_prior_only(void) {
+  int port = 0;
+  pid_t pid = start_server(0, "5000", NULL, 1, 1, &port);
+  int fd;
+  uint8_t bad[8];
+  uint8_t buf[32];
+  size_t n = 0;
+  uint64_t dead;
+  memset(bad, 'X', sizeof bad);
+  CHECK(pid > 0, "h2-only server");
+  if (pid <= 0) return;
+  CHECK(h2_one(port, NULL, 0, 0) == 0, "h2-only real preface");
+  fd = dial(port);
+  CHECK(fd >= 0, "h2-only dial");
+  if (fd >= 0) {
+    CHECK(write_all(fd, bad, sizeof bad) == 0, "h2-only bad preface");
+    dead = now_ms() + 1000;
+    while (n < 17 && now_ms() < dead) {
+      struct pollfd pfd;
+      ssize_t r;
+      pfd.fd = fd;
+      pfd.events = POLLIN;
+      if (poll(&pfd, 1, 200) <= 0) continue;
+      r = read(fd, buf + n, 17 - n);
+      if (r < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        break;
+      }
+      if (r == 0) break;
+      n += (size_t)r;
+    }
+    CHECK(n == 17, "goaway length %zu", n);
+    CHECK(n == 17 && buf[0] == 0 && buf[1] == 0 && buf[2] == 8, "goaway payload len");
+    CHECK(n == 17 && buf[3] == 7 && buf[4] == 0, "goaway type");
+    CHECK(n == 17 && buf[13] == 0 && buf[14] == 0 && buf[15] == 0 && buf[16] == 1, "protocol error");
+    close(fd);
+  }
+  stop_server(pid);
+}
+
+/* Literal :method OPTIONS, indexed :scheme, the same :authority as
+   GET_BLOCK, literal :path *. The response does not Huffman-code
+   new strings, so the Allow value is raw bytes. :status 204 is
+   static index 9 (0x89). The name allow is static index 22 and is
+   not inserted, so it is a literal without indexing: 4-bit prefix
+   15, then 7, which is the two bytes 0x0f 0x07. */
+static const uint8_t OPT_STAR[] = {0x02, 0x07, 'O', 'P', 'T', 'I', 'O', 'N', 'S', 0x86, 0x01, 0x09,
+                                   '1',  '2',  '7', '.', '0', '.',  '0',  '.', '1',  0x04, 0x01, '*'};
+
+static int bytes_at(const uint8_t *h, size_t n, const char *s) {
+  size_t m = strlen(s);
+  size_t i;
+  if (m == 0 || m > n) return 0;
+  for (i = 0; i + m <= n; i++) {
+    if (memcmp(h + i, s, m) == 0) return 1;
+  }
+  return 0;
+}
+
+static int byte_is(const uint8_t *h, size_t n, uint8_t b) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    if (h[i] == b) return 1;
+  }
+  return 0;
+}
+
+/* Raw "allow", or the static-index literal described above. */
+static int allow_name(const uint8_t *h, size_t n) {
+  size_t i;
+  if (bytes_at(h, n, "allow")) return 1;
+  if (n < 2) return 0;
+  for (i = 0; i + 1 < n; i++) {
+    if (h[i] == 0x0f && h[i + 1] == 0x07) return 1;
+  }
+  return 0;
+}
+
+/* OPTIONS * is 204 with Allow, and the connection stays up for a
+   later GET. */
+static void test_h2_options_star(int port) {
+  uint8_t msg[512];
+  size_t n;
+  size_t gn;
+  H2In in;
+  H2Stream s;
+  uint8_t pay[16384];
+  uint8_t hdr[4096];
+  size_t hdr_n = 0;
+  int ended = 0;
+  int saw = 0;
+  uint64_t dead;
+  const char *allow = "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH";
+  memset(&in, 0, sizeof in);
+  n = preface_settings(msg, sizeof msg);
+  gn = put_frame(msg + n, sizeof msg - n, 1, 0x5, 1, OPT_STAR, sizeof OPT_STAR);
+  CHECK(n > 0 && gn > 0, "options frame");
+  if (n == 0 || gn == 0) return;
+  n += gn;
+  if (h2_open(port, msg, n, &in) < 0) {
+    CHECK(0, "options open");
+    return;
+  }
+  dead = now_ms() + 3000;
+  while (!ended) {
+    uint8_t ty = 0;
+    uint8_t fl = 0;
+    uint32_t sid = 0;
+    size_t pn = 0;
+    if (take_frame(&in, dead, &ty, &fl, &sid, pay, sizeof pay, &pn) < 0) {
+      CHECK(0, "options frames");
+      close(in.fd);
+      return;
+    }
+    if (ty == 4 && (fl & 0x1) == 0) {
+      if (h2_ack_settings(&in) < 0) {
+        CHECK(0, "options settings ack");
+        close(in.fd);
+        return;
+      }
+      continue;
+    }
+    if (ty == 6 && (fl & 0x1) == 0) {
+      if (h2_ack_ping(&in, pay, pn) < 0) {
+        CHECK(0, "options ping");
+        close(in.fd);
+        return;
+      }
+      continue;
+    }
+    if (ty == 3) {
+      CHECK(0, "options rst");
+      close(in.fd);
+      return;
+    }
+    if (sid == 1 && ty == 1) {
+      if (hdr_n + pn > sizeof hdr) {
+        CHECK(0, "options header cap");
+        close(in.fd);
+        return;
+      }
+      memcpy(hdr + hdr_n, pay, pn);
+      hdr_n += pn;
+      saw = 1;
+    }
+    if (sid == 1 && (fl & 0x1)) ended = 1;
+  }
+  CHECK(saw, "options headers");
+  CHECK(byte_is(hdr, hdr_n, 0x89) || bytes_at(hdr, hdr_n, "204"), "options 204");
+  CHECK(allow_name(hdr, hdr_n), "options allow name");
+  CHECK(bytes_at(hdr, hdr_n, allow), "options allow value");
+  gn = put_frame(msg, sizeof msg, 1, 0x5, 3, GET_BLOCK, sizeof GET_BLOCK);
+  CHECK(gn > 0 && write_all(in.fd, msg, gn) == 0, "options then get");
+  memset(&s, 0, sizeof s);
+  dead = now_ms() + 3000;
+  ended = 0;
+  while (!ended) {
+    uint8_t ty = 0;
+    uint8_t fl = 0;
+    uint32_t sid = 0;
+    size_t pn = 0;
+    if (take_frame(&in, dead, &ty, &fl, &sid, pay, sizeof pay, &pn) < 0) {
+      CHECK(0, "get after options");
+      close(in.fd);
+      return;
+    }
+    if (ty == 4 && (fl & 0x1) == 0) {
+      if (h2_ack_settings(&in) < 0) {
+        close(in.fd);
+        return;
+      }
+      continue;
+    }
+    if (ty == 3 && sid == 3) {
+      CHECK(0, "get rst");
+      close(in.fd);
+      return;
+    }
+    if (sid == 3 && ty == 0) {
+      if (s.n + pn > sizeof s.body) {
+        CHECK(0, "get body cap");
+        close(in.fd);
+        return;
+      }
+      memcpy(s.body + s.n, pay, pn);
+      s.n += pn;
+    }
+    if (sid == 3 && (fl & 0x1)) ended = 1;
+  }
+  CHECK(s.n == 6 && memcmp(s.body, "hello\n", 6) == 0, "get after OPTIONS *");
+  close(in.fd);
+}
+
 static void test_server(void) {
   int port = 0;
-  pid_t pid = start_server(0, "5000", NULL, 1, &port);
+  pid_t pid = start_server(0, "5000", NULL, 1, 0, &port);
   CHECK(pid > 0, "server");
   if (pid <= 0) return;
   test_on(port);
+  test_h2_options_star(port);
   stop_server(pid);
 }
 
@@ -1022,6 +1220,7 @@ int main(int argc, char **argv) {
   test_idle();
   test_poll();
   test_workers();
+  test_prior_only();
   if (failures) {
     fprintf(stderr, "FAILED %d (%s)\n", failures, bin_path);
     return 1;

@@ -25,6 +25,8 @@
 #include "host_h2.h"
 #include "host_ws.h"
 #include "h2c.h"
+#include "h2.h"
+#include "router.h"
 #include "step.h"
 #include "host_gzip.h"
 #include "host_timer.h"
@@ -219,6 +221,10 @@ typedef struct Server {
   /* Deferred-response deadlines, one per slot at most, so the count
      per worker is bounded by max_conn. */
   HostTimers *holds;
+  /* Copied from the config. Workers fork after this struct is filled. */
+  int h2_prior_only;
+  MuroHttpHandler options_star;
+  void *options_star_user;
 } Server;
 
 /* The body reader re-enters this loop. NULL outside muro_http_serve. */
@@ -527,6 +533,35 @@ static void close_slot(Server *sv, Slot *s) {
   s->fd = -1;
   if (sv->nconn > 0) sv->nconn -= 1;
   (void)sync_listen(sv);
+}
+
+/* h2-only cleartext listener, invalid preface. The HTTP/2 engine is
+   not up yet, so the frame is written here. Last-stream is 0.
+   Error code is PROTOCOL_ERROR (1). Best effort on a non-blocking
+   socket, then close. app 2 keeps close_slot from appending an
+   HTTP/1.1 status after the GOAWAY. */
+static void probe_goaway(Server *sv, Slot *s) {
+  uint8_t frame[17];
+  uint8_t payload[8];
+  uint64_t i;
+  uint64_t ty = (uint64_t)h2_muro__tag_FrameType_ftGoaway;
+  uint64_t code = (uint64_t)h2_muro__tag_ErrCode_protocolError;
+  size_t off = 0;
+  memset(payload, 0, sizeof payload);
+  payload[4] = (uint8_t)((code >> 24) & 0xff);
+  payload[5] = (uint8_t)((code >> 16) & 0xff);
+  payload[6] = (uint8_t)((code >> 8) & 0xff);
+  payload[7] = (uint8_t)(code & 0xff);
+  for (i = 0; i < 9; i++) frame[i] = h2_encOctet(8, ty, 0, 0, i);
+  memcpy(frame + 9, payload, 8);
+  while (off < sizeof frame) {
+    ssize_t w = slot_write(sv, s, frame + off, sizeof frame - off);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) break;
+    off += (size_t)w;
+  }
+  s->app = 2;
+  close_slot(sv, s);
 }
 
 /* Best-effort status before close. The fd is non-blocking. A short
@@ -1171,6 +1206,31 @@ static void h2_flush(Server *sv, Slot *s) {
   }
 }
 
+/* 1 when this call answered OPTIONS *, 0 when it is not that
+   request, -1 when the override handler failed. starCode in the
+   router book is 1 unless the application set a handler. */
+static int answer_star(Server *sv, const MuroHttpRequest *req, MuroHttpResponse *resp) {
+  muro__slice allow;
+  if (!req || !resp || !sv) return 0;
+  /* starAsk is the book's predicate: OPTIONS and a target of exactly *. */
+  if (!rr_starAsk(muro__slice_of(req->method.p, req->method.n),
+                  muro__slice_of(req->target.p, req->target.n)))
+    return 0;
+  if (rr_starCode(sv->options_star ? 1u : 0u) == 0) {
+    if (!sv->options_star) return -1;
+    return sv->options_star(req, resp, sv->options_star_user) < 0 ? -1 : 1;
+  }
+  allow = rr_starAllow();
+  resp->status = (int)rr_starStatus();
+  resp->reason = "No Content";
+  resp->reason_len = 10;
+  resp->headers = (const char *)allow.p;
+  resp->headers_len = allow.n;
+  resp->body = NULL;
+  resp->body_len = 0;
+  return 1;
+}
+
 /* The HTTP/1.1 handler the step calls. It runs the application
    handler with the application's user pointer. A response with
    delay_ms above 0 is rendered by the step as usual, and the host
@@ -1178,12 +1238,17 @@ static void h2_flush(Server *sv, Slot *s) {
    millisecond past now + delay_ms, because now is truncated to the
    millisecond. The step sees an outstanding write, the same as a
    socket that cannot take more, so no book state changes. Above
-   MURO_HTTP_DELAY_MAX_MS the handler counts as failed. */
+   MURO_HTTP_DELAY_MAX_MS the handler counts as failed.
+   OPTIONS * is answered here, before the application, so every
+   handler gets the book's response without a special case. */
 static int h1_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   Slot *s = user;
   Server *sv = s->owner;
   uint64_t at;
-  int rc = sv->handler(req, resp, sv->user);
+  int star = answer_star(sv, req, resp);
+  int rc;
+  if (star < 0) return -1;
+  rc = star > 0 ? 0 : sv->handler(req, resp, sv->user);
   if (rc < 0 || resp->delay_ms == 0) return rc;
   if (resp->delay_ms > MURO_HTTP_DELAY_MAX_MS) {
     fprintf(stderr, "%s: delay_ms %u is above %u\n", sv->name, (unsigned)resp->delay_ms,
@@ -1212,7 +1277,10 @@ static int h1_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *
    (500 when owe_status is set, RST_STREAM otherwise). */
 static int h2_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   Server *sv = user;
-  int rc = sv->handler(req, resp, sv->user);
+  int star = answer_star(sv, req, resp);
+  int rc;
+  if (star < 0) return -1;
+  rc = star > 0 ? 0 : sv->handler(req, resp, sv->user);
   if (rc >= 0 && resp->delay_ms > 0) {
     fprintf(stderr, "%s: HTTP/2 does not defer a response; refusing the stream\n", sv->name);
     return -1;
@@ -1720,16 +1788,22 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
     return;
   }
   if (s->app == APP_PROBE) {
-    int dec = h2c_decide(p, len);
+    int dec = h2c_decide(p, len, hit_eof || hangup, 0, sv->h2_prior_only);
     if (dec == H2C_HTTP2) {
       promote_h2c(sv, s, p, len, got, hit_eof, hangup);
       return;
     }
+    if (dec == H2C_ERR) {
+      probe_goaway(sv, s);
+      return;
+    }
     /* A strict prefix stays here. Eighteen octets of the preface are
        also a finished HTTP/1.1 head, so the step must not see them
-       yet. A later read appends in this same buffer. EOF on a prefix
-       is not HTTP/2. The idle window matches a partial HTTP/1.1 read:
-       the arrival arms now+idle. */
+       yet. A later read appends in this same buffer. EOF or idle on
+       a prefix is HTTP/1.1 on a shared listener and a connection
+       error on an h2-only listener (that case already returned).
+       The idle window matches a partial HTTP/1.1 read: the arrival
+       arms now+idle. */
     if (dec == H2C_NEED && !hit_eof && !hangup) {
       if (got) s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
       if (s->used) sync_watch(sv, s);
@@ -1917,8 +1991,27 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
     s->body_idle = 1;
     return;
   }
-  /* An idle preface prefix is not HTTP/2: same as the EOF path. */
-  if (s->app == APP_PROBE) s->app = 1;
+  /* Idle while the preface is still open. A full preface is HTTP/2
+     even now. A prefix on a shared listener falls through as
+     HTTP/1.1. A prefix on an h2-only listener is GOAWAY. */
+  if (s->app == APP_PROBE) {
+    uint8_t *bp = NULL;
+    size_t blen = 0;
+    size_t bcap = 0;
+    int dec;
+    muro_http_step_recv(&s->step, &bp, &blen, &bcap);
+    (void)bcap;
+    dec = h2c_decide(bp, blen, 0, 1, sv->h2_prior_only);
+    if (dec == H2C_HTTP2) {
+      promote_h2c(sv, s, bp, blen, 0, 0, 0);
+      return;
+    }
+    if (dec == H2C_ERR) {
+      probe_goaway(sv, s);
+      return;
+    }
+    s->app = 1;
+  }
   if (s->app == 1) {
     int skip = ws_consider(sv, s);
     if (!s->used) return;
@@ -2359,6 +2452,7 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "  --gzip-level N         gzip level, 1 through 9. default 1\n"
           "  --ws-path PATH         plain-TCP WebSocket path. default off\n"
           "  --ws-max-message N     WebSocket message cap in bytes. default 67108864\n"
+          "  --h2-prior-only        cleartext is HTTP/2 prior knowledge only\n"
           "\n"
           "Environment, used when the flag is absent: MURO_HTTP_BIND,\n"
           "MURO_HTTP_PORT, MURO_HTTP_IDLE_MS, MURO_HTTP_MAX_CONNECTIONS,\n"
@@ -2366,16 +2460,23 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "MURO_HTTP_H2_MAX_STREAMS, MURO_HTTP_WAIT, MURO_HTTP_TLS_CERT,\n"
           "MURO_HTTP_TLS_KEY, MURO_HTTP_GZIP, MURO_HTTP_GZIP_MIN_BYTES,\n"
           "MURO_HTTP_GZIP_LEVEL, MURO_HTTP_WS_PATH,\n"
-          "MURO_HTTP_WS_MAX_MESSAGE.\n"
+          "MURO_HTTP_WS_MAX_MESSAGE, MURO_HTTP_H2_PRIOR_ONLY.\n"
           "Gzip is off unless --gzip or MURO_HTTP_GZIP=1 (0 or 1 only).\n"
           "br in Accept-Encoding is ignored. Gzip uses libdeflate when\n"
           "the binary is built with it, and zlib otherwise.\n"
           "HTTPS needs a -tls build (OpenSSL). It is TLS 1.2 or newer\n"
           "and ALPN http/1.1. Without the TLS flags the port is plain HTTP.\n"
           "A cleartext connection is HTTP/2 when its first bytes are the\n"
-          "connection preface (prior knowledge). The first octet that breaks\n"
-          "the preface prefix makes it HTTP/1.1 on that same port. An HTTP/1.1\n"
-          "Upgrade to h2c is not used.\n"
+          "connection preface (prior knowledge, h2c). On a shared listener\n"
+          "the first octet that breaks the preface prefix makes it HTTP/1.1\n"
+          "on that same port. --h2-prior-only (or MURO_HTTP_H2_PRIOR_ONLY=1)\n"
+          "does not speak HTTP/1.1: an invalid preface, or a preface prefix\n"
+          "ended by EOF or the idle timeout, is a connection error of type\n"
+          "PROTOCOL_ERROR (GOAWAY, then close). A preface prefix with the\n"
+          "peer still open still waits. An HTTP/1.1 Upgrade to h2c is not\n"
+          "used. OPTIONS * is answered 204 with Allow of the known methods,\n"
+          "unless the application sets its own handler. That response does\n"
+          "not close the connection.\n"
           "--ws-path names one request path on a plain-TCP listener.\n"
           "A request on that path with Upgrade: websocket is served by\n"
           "the WebSocket engine. Any other request, including that path\n"
@@ -2452,6 +2553,7 @@ int muro_http_config_env(MuroHttpConfig *cfg) {
     if (key) cfg->tls_key = key;
   }
   if (take_env_bool(cfg, "MURO_HTTP_GZIP", &cfg->gzip) < 0) return -1;
+  if (take_env_bool(cfg, "MURO_HTTP_H2_PRIOR_ONLY", &cfg->h2_prior_only) < 0) return -1;
   if (take_env_i(cfg, "MURO_HTTP_GZIP_MIN_BYTES", 0, 2147483647L, &cfg->gzip_min_bytes) < 0)
     return -1;
   if (take_env_i(cfg, "MURO_HTTP_GZIP_LEVEL", 1, 9, &cfg->gzip_level) < 0) return -1;
@@ -2519,6 +2621,10 @@ int muro_http_config_arg(MuroHttpConfig *cfg, int *index, int argc, char **argv)
   }
   if (strcmp(a, "--gzip") == 0) {
     cfg->gzip = 1;
+    return 1;
+  }
+  if (strcmp(a, "--h2-prior-only") == 0) {
+    cfg->h2_prior_only = 1;
     return 1;
   }
   if (strcmp(a, "--ws-path") == 0) {
@@ -2892,7 +2998,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
       cfg->max_conn < 1 || cfg->max_conn > MURO_HTTP_MAX_CONN || cfg->max_body < 0 || cfg->drain_ms < 0 ||
       cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS ||
-      cfg->ws_max_message < 0)
+      cfg->ws_max_message < 0 || (cfg->h2_prior_only != 0 && cfg->h2_prior_only != 1))
     return -1;
   if (cfg->ws_path && !ws_path_ok(cfg->ws_path)) {
     fprintf(stderr, "%s: bad ws path\n", cfg_name(cfg));
@@ -2928,6 +3034,9 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   sv.ws_on_message = cfg->ws_on_message;
   sv.ws_user = cfg->ws_user;
   sv.ws_max_message = cfg->ws_max_message > 0 ? cfg->ws_max_message : (64 << 20);
+  sv.h2_prior_only = cfg->h2_prior_only;
+  sv.options_star = cfg->options_star;
+  sv.options_star_user = cfg->options_star_user;
   if (sv.write_log && !sv.write_log[0]) sv.write_log = NULL;
   name = cfg_name(cfg);
   snprintf(sv.name, sizeof sv.name, "%s", name);
@@ -3649,7 +3758,7 @@ int muro_http_serve(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *us
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
       cfg->max_conn < 1 || cfg->max_conn > MURO_HTTP_MAX_CONN || cfg->max_body < 0 || cfg->drain_ms < 0 ||
       cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS ||
-      cfg->ws_max_message < 0)
+      cfg->ws_max_message < 0 || (cfg->h2_prior_only != 0 && cfg->h2_prior_only != 1))
     return -1;
   if (cfg->ws_path && !ws_path_ok(cfg->ws_path)) {
     fprintf(stderr, "%s: bad ws path\n", cfg_name(cfg));

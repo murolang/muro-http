@@ -146,7 +146,12 @@ books. `c/host_tls.c` offers ALPN `h2` and then `http/1.1`. A
 connection that selects `h2` is handled there. `http/1.1` and no
 ALPN stay on the HTTP/1.1 path. A connection with no TLS handshake
 is HTTP/2 when its first bytes are the connection preface, and
-HTTP/1.1 otherwise. A strict prefix waits. The same `c/host_h2.c`
-engine serves both. Only prior knowledge is supported. RFC 9113
-deprecated the HTTP/1.1 Upgrade to `h2c` because that mechanism was
-not widely deployed. See [host.md](host.md).
+HTTP/1.1 otherwise, unless the listener is HTTP/2 prior knowledge
+only (`--h2-prior-only`, `MURO_HTTP_H2_PRIOR_ONLY=1`). On that
+listener an invalid preface, or a preface prefix ended by EOF or
+the idle timeout, is `GOAWAY` `PROTOCOL_ERROR`. The choice is
+`clearOpen` in `priv/muro/http2/h2.muro`. A strict prefix with the
+peer still open waits. The same `c/host_h2.c` engine serves both
+once the preface has matched. Only prior knowledge is supported.
+RFC 9113 deprecated the HTTP/1.1 Upgrade to `h2c` because that
+mechanism was not widely deployed. See [host.md](host.md).

@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.3.0 - 2026-12-09
+
+**Breaking:** `OPTIONS *` is now decided by the router book, and the
+host sends that response before the
+application handler, with 204 and `Allow: GET, HEAD, POST, PUT,
+DELETE, OPTIONS, PATCH`, and the connection stays open. Previously
+the request reached the application handler, and the response
+depended on the application. The arena example rejected a target
+that does not start with `/`, so the status was 400 and the host
+closed the connection. The hello example answered 405 with body
+`method\n`, and the host closed. The stream example answered 200
+with `Allow` of the seven methods and kept the connection. A caller
+that wants that handler path sets `MuroHttpConfig.options_star` to
+its own handler. The new `MuroHttpConfig` and `MuroHttpRequest`
+fields are appended.
+
+- A router (`priv/muro/http/router.muro`, `c/router.c`) matches
+  method and path: static segments, `:name` parameters, and a final
+  `*` catch-all. The book returns the route, parameter spans into
+  the path, and the methods registered for that path. 404 when no
+  path matches. 405 carries `Allow` from those methods, or the
+  header block the route registered. `HEAD` is added at
+  registration when the caller asks, not inside the match.
+  Patterns are not percent-decoded. See `docs/routing.md`.
+- Middleware (`priv/muro/http/pipe.muro`) is an ordered pipeline
+  around the router or one route. Befores run in registration
+  order, afters in reverse. A before can short-circuit. An empty
+  list does not enter the book.
+- Request accessors: `muro_http_param`, `muro_http_query_get`
+  (first pair wins, `+` is a space, `%HH` decoded into caller
+  storage only when an escape is present), `muro_http_form_get`,
+  `muro_http_json_ok`, and `muro_http_body_copy`. Query and form
+  decisions are `priv/muro/http/query.muro`. JSON well-formedness
+  is `priv/muro/http/json.muro`.
+- `OPTIONS *` is 204 with `Allow` of the seven known methods,
+  from the router book, before the application handler. The
+  connection stays open. `options_star` replaces that response.
+  `GET *` stays malformed.
+- `--h2-prior-only` and `MURO_HTTP_H2_PRIOR_ONLY` (0 or 1, default
+  0) make a cleartext listener HTTP/2 prior knowledge only. The
+  decision is `clearOpen` in `priv/muro/http2/h2.muro`. On that
+  listener an invalid preface, or a preface prefix ended by EOF or
+  the idle timeout, is `GOAWAY` with `PROTOCOL_ERROR`. A shared
+  listener still treats those bytes as HTTP/1.1. The arena h2c
+  port (8082) uses the flag. 8080 stays shared.
+- The arena binary registers its routes on the router and reads
+  `a`, `b`, `m`, and the JSON count through the request API.
+
 ## 0.2.2 - 2026-12-07
 
 No breaking changes. Everything below is additive or internal, so a

@@ -1,0 +1,635 @@
+-- Route match. The host owns the pattern table, the handlers, and
+-- the deny literals. This book owns the match.
+--
+-- A path matches by exact segments. /foo does not match /foo/.
+-- The root is the path / . Methods are case-sensitive. A parameter
+-- is one segment, returned as a span (offset * 2^32 + length) into
+-- the path. No percent-decoding happens here. A star is the last
+-- segment: /static matches /static, /static/, and /static/a, and
+-- does not match /staticX. The capture is the unmatched suffix,
+-- which may be empty and includes a leading slash when one is there.
+-- /* on / has an empty prefix, so the capture is the whole path
+-- and includes that slash: / captures /, and /a captures /a.
+-- At most four parameters.
+--
+-- staticEq, oneParam, and starHit are the hot matchers. scan reads
+-- a compiled table for everything else, and for the equations that
+-- pin the three matchers. The table is a sequence of routes:
+--   methods, nseg, then nseg times (kind, len, bytes).
+-- kind 1 static, 2 parameter, 3 star. nseg 0 is the root.
+-- The slash before a static or parameter segment is not in the
+-- bytes. A star's bytes are its name and may be empty.
+-- scan returns code 0 (method match), 2 (path, wrong method), or
+-- 1 (no path). allow is the OR of every matching route's methods.
+-- index is the first method match, or the first path match on a 405.
+-- maskHead is applied by the host at registration when the caller
+-- asks for it. scan does not add HEAD by itself.
+--
+-- OPTIONS * is not a route. starCode 1 means the host answers
+-- (override is 0). starStatus is 204. starAllow is one header line,
+-- with no blank line after it. starAsk is 1 only for the method
+-- OPTIONS and the target exactly *.
+--
+-- note folds one route result into the decision. hit 0 is a miss,
+-- 1 is a method match, and 2 is the path with the wrong method.
+-- The first method match wins and sets stop. A path-only hit ORs
+-- that route's methods into allow and does not stop. The host may
+-- stop calling note once stop is 1: Allow is written only when no
+-- method matched, and then stop stays 0, so every path hit is seen.
+
+unboxed data Hit : Type where
+  hit : Π (+ code : U64) → Π (+ index : U64) → Π (+ allow : U64) → Π (+ npar : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ p2 : U64) → Π (+ p3 : U64) → Hit
+
+unboxed data Dec : Type where
+  dec : Π (+ sawP : U64) → Π (+ sawM : U64) → Π (+ allow : U64) → Π (+ win : U64) → Π (+ pix : U64) → Π (+ stop : U64) → Dec
+
+unboxed data Rst : Type where
+  rst : Π (+ ph : U64) → Π (+ bad : U64) → Π (+ methods : U64) → Π (+ segLeft : U64) → Π (+ kind : U64) → Π (+ left : U64) → Π (+ pathAt : U64) → Π (+ npar : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ p2 : U64) → Π (+ p3 : U64) → Π (+ route : U64) → Π (+ sawP : U64) → Π (+ sawM : U64) → Π (+ allow : U64) → Π (+ win : U64) → Π (+ w0 : U64) → Π (+ w1 : U64) → Π (+ w2 : U64) → Π (+ w3 : U64) → Π (+ wn : U64) → Π (+ pix : U64) → Π (+ dead : U64) → Rst
+
+def wide : run U64 := muli (toU64 65536) (toU64 65536)
+
+def bitGet : run U64 := toU64 1
+def bitHead : run U64 := toU64 2
+def bitPost : run U64 := toU64 4
+def bitPut : run U64 := toU64 8
+def bitDelete : run U64 := toU64 16
+def bitOptions : run U64 := toU64 32
+def bitPatch : run U64 := toU64 64
+
+def pack : run Π (+ off : U64) → Π (+ len : U64) → U64 :=
+  λ (+ off : U64) → λ (+ len : U64) → ori (muli off wide) len
+
+def staticEq : run Π (+ path : Slice) → Π (+ lit : Slice) → U64 :=
+  λ (+ path : Slice) → λ (+ lit : Slice) →
+    match (sliceEq path lit) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse => toU64 0
+
+def rrByte : run internal Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U8)
+      | wsome b => b
+      | wnone => toU8 0
+
+def rrIn : run internal Π (+ i : U64) → Π (+ n : U64) → U64 :=
+  λ (+ i : U64) → λ (+ n : U64) →
+    match (lti i n) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse => toU64 0
+
+def rrNoSlash : run internal Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (eqi (sliceLen (sliceUntil s (toU8 47))) (sliceLen s)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse => toU64 0
+
+def oneParam : run Π (+ path : Slice) → Π (+ prefix : Slice) → U64 :=
+  λ (+ path : Slice) → λ (+ prefix : Slice) →
+    match (eqi (sliceLen prefix) (toU64 0)) motive (λ _ → U64)
+      | wtrue =>
+          (match (lti (sliceLen path) (toU64 2)) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse =>
+                (match (eqi (rrByte path (toU64 0)) (toU8 47)) motive (λ _ → U64)
+                  | wtrue =>
+                      (match (eqi (rrNoSlash (slice path (toU64 1) (subi (sliceLen path) (toU64 1)))) (toU64 1)) motive (λ _ → U64)
+                        | wtrue => pack (toU64 1) (subi (sliceLen path) (toU64 1))
+                        | wfalse => toU64 0)
+                  | wfalse => toU64 0))
+      | wfalse =>
+          (match (lti (sliceLen path) (addi (sliceLen prefix) (toU64 2))) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse =>
+                (match (sliceEq (slice path (toU64 0) (sliceLen prefix)) prefix) motive (λ _ → U64)
+                  | wtrue =>
+                      (match (eqi (rrByte path (sliceLen prefix)) (toU8 47)) motive (λ _ → U64)
+                        | wtrue =>
+                            (match (eqi (sliceLen (slice path (addi (sliceLen prefix) (toU64 1)) (subi (sliceLen path) (addi (sliceLen prefix) (toU64 1))))) (toU64 0)) motive (λ _ → U64)
+                              | wtrue => toU64 0
+                              | wfalse =>
+                                  (match (eqi (rrNoSlash (slice path (addi (sliceLen prefix) (toU64 1)) (subi (sliceLen path) (addi (sliceLen prefix) (toU64 1))))) (toU64 1)) motive (λ _ → U64)
+                                    | wtrue => pack (addi (sliceLen prefix) (toU64 1)) (subi (sliceLen path) (addi (sliceLen prefix) (toU64 1)))
+                                    | wfalse => toU64 0))
+                        | wfalse => toU64 0)
+                  | wfalse => toU64 0))
+
+def starHit : run Π (+ path : Slice) → Π (+ prefix : Slice) → U64 :=
+  λ (+ path : Slice) → λ (+ prefix : Slice) →
+    match (eqi (sliceLen prefix) (toU64 0)) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi (sliceLen path) (toU64 0)) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse =>
+                (match (eqi (rrByte path (toU64 0)) (toU8 47)) motive (λ _ → U64)
+                  | wtrue => pack (toU64 0) (sliceLen path)
+                  | wfalse => toU64 0))
+      | wfalse =>
+          (match (lti (sliceLen path) (sliceLen prefix)) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse =>
+                (match (sliceEq (slice path (toU64 0) (sliceLen prefix)) prefix) motive (λ _ → U64)
+                  | wtrue =>
+                      (match (eqi (sliceLen path) (sliceLen prefix)) motive (λ _ → U64)
+                        | wtrue => pack (sliceLen prefix) (toU64 0)
+                        | wfalse =>
+                            (match (eqi (rrByte path (sliceLen prefix)) (toU8 47)) motive (λ _ → U64)
+                              | wtrue => pack (sliceLen prefix) (subi (sliceLen path) (sliceLen prefix))
+                              | wfalse => toU64 0))
+                  | wfalse => toU64 0))
+
+def methodBit : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (sliceEq s b"GET") motive (λ _ → U64)
+      | wtrue => bitGet
+      | wfalse =>
+          (match (sliceEq s b"HEAD") motive (λ _ → U64)
+            | wtrue => bitHead
+            | wfalse =>
+                (match (sliceEq s b"POST") motive (λ _ → U64)
+                  | wtrue => bitPost
+                  | wfalse =>
+                      (match (sliceEq s b"PUT") motive (λ _ → U64)
+                        | wtrue => bitPut
+                        | wfalse =>
+                            (match (sliceEq s b"DELETE") motive (λ _ → U64)
+                              | wtrue => bitDelete
+                              | wfalse =>
+                                  (match (sliceEq s b"OPTIONS") motive (λ _ → U64)
+                                    | wtrue => bitOptions
+                                    | wfalse =>
+                                        (match (sliceEq s b"PATCH") motive (λ _ → U64)
+                                          | wtrue => bitPatch
+                                          | wfalse => toU64 0))))))
+
+def maskHead : run Π (+ m : U64) → U64 :=
+  λ (+ m : U64) →
+    match (eqi (andi m bitGet) (toU64 0)) motive (λ _ → U64)
+      | wtrue => m
+      | wfalse => ori m bitHead
+
+def admit : run Π (+ mask : U64) → Π (+ bit : U64) → U64 :=
+  λ (+ mask : U64) → λ (+ bit : U64) →
+    match (eqi (andi mask bit) (toU64 0)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse => toU64 1
+
+def status : run Π (+ pathHit : U64) → Π (+ methodHit : U64) → U64 :=
+  λ (+ pathHit : U64) → λ (+ methodHit : U64) →
+    match (eqi pathHit (toU64 0)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (eqi methodHit (toU64 0)) motive (λ _ → U64)
+            | wtrue => toU64 2
+            | wfalse => toU64 0)
+
+def starCode : run Π (+ override : U64) → U64 :=
+  λ (+ override : U64) →
+    match (eqi override (toU64 0)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse => toU64 0
+
+def starStatus : run U64 := toU64 204
+
+def starAllow : run Slice :=
+  b"Allow: GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH\r\n"
+
+def starAsk : run Π (+ method : Slice) → Π (+ target : Slice) → U64 :=
+  λ (+ method : Slice) → λ (+ target : Slice) →
+    match (sliceEq method b"OPTIONS") motive (λ _ → U64)
+      | wtrue =>
+          (match (sliceEq target b"*") motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse => toU64 0)
+      | wfalse => toU64 0
+
+def decBlank : run Dec :=
+  dec (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def note : run Π (+ d : Dec) → Π (+ hit : U64) → Π (+ methods : U64) → Π (+ index : U64) → Dec :=
+  λ (+ d : Dec) → λ (+ hit : U64) → λ (+ methods : U64) → λ (+ index : U64) →
+    match d motive (λ _ → Dec)
+      | dec sawP sawM allow win pix stop =>
+          (match (eqi hit (toU64 0)) motive (λ _ → Dec)
+            | wtrue => d
+            | wfalse =>
+                (match (eqi hit (toU64 1)) motive (λ _ → Dec)
+                  | wtrue =>
+                      dec (toU64 1) (toU64 1) (ori allow methods)
+                        (match (eqi sawM (toU64 0)) motive (λ _ → U64) | wtrue => index | wfalse => win)
+                        (match (eqi sawP (toU64 0)) motive (λ _ → U64) | wtrue => index | wfalse => pix)
+                        (toU64 1)
+                  | wfalse =>
+                      (match (eqi hit (toU64 2)) motive (λ _ → Dec)
+                        | wtrue =>
+                            dec (toU64 1) sawM (ori allow methods) win
+                              (match (eqi sawP (toU64 0)) motive (λ _ → U64) | wtrue => index | wfalse => pix)
+                              stop
+                        | wfalse => d)))
+
+def decSawP : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec sawP _sawM _allow _win _pix _stop => sawP
+
+def decSawM : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec _sawP sawM _allow _win _pix _stop => sawM
+
+def decAllow : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec _sawP _sawM allow _win _pix _stop => allow
+
+def decWin : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec _sawP _sawM _allow win _pix _stop => win
+
+def decPix : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec _sawP _sawM _allow _win pix _stop => pix
+
+def decStop : run Π (+ d : Dec) → U64 :=
+  λ (+ d : Dec) →
+    match d motive (λ _ → U64)
+      | dec _sawP _sawM _allow _win _pix stop => stop
+
+def hitCode : run Π (+ h : Hit) → U64 :=
+  λ (+ h : Hit) →
+    match h motive (λ _ → U64)
+      | hit code _index _allow _npar _p0 _p1 _p2 _p3 => code
+
+def hitIndex : run Π (+ h : Hit) → U64 :=
+  λ (+ h : Hit) →
+    match h motive (λ _ → U64)
+      | hit _code index _allow _npar _p0 _p1 _p2 _p3 => index
+
+def hitAllow : run Π (+ h : Hit) → U64 :=
+  λ (+ h : Hit) →
+    match h motive (λ _ → U64)
+      | hit _code _index allow _npar _p0 _p1 _p2 _p3 => allow
+
+def hitN : run Π (+ h : Hit) → U64 :=
+  λ (+ h : Hit) →
+    match h motive (λ _ → U64)
+      | hit _code _index _allow npar _p0 _p1 _p2 _p3 => npar
+
+def hitP0 : run Π (+ h : Hit) → U64 :=
+  λ (+ h : Hit) →
+    match h motive (λ _ → U64)
+      | hit _code _index _allow _npar p0 _p1 _p2 _p3 => p0
+
+def hitP1 : run Π (+ h : Hit) → U64 :=
+  λ (+ h : Hit) →
+    match h motive (λ _ → U64)
+      | hit _code _index _allow _npar _p0 p1 _p2 _p3 => p1
+
+def hitP2 : run Π (+ h : Hit) → U64 :=
+  λ (+ h : Hit) →
+    match h motive (λ _ → U64)
+      | hit _code _index _allow _npar _p0 _p1 p2 _p3 => p2
+
+def hitP3 : run Π (+ h : Hit) → U64 :=
+  λ (+ h : Hit) →
+    match h motive (λ _ → U64)
+      | hit _code _index _allow _npar _p0 _p1 _p2 p3 => p3
+
+def rrBlank : run internal Rst :=
+  rst (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def rrNext : run internal Π (+ route : U64) → Π (+ sawP : U64) → Π (+ sawM : U64) → Π (+ allow : U64) → Π (+ win : U64) → Π (+ w0 : U64) → Π (+ w1 : U64) → Π (+ w2 : U64) → Π (+ w3 : U64) → Π (+ wn : U64) → Π (+ pix : U64) → Π (+ dead : U64) → Rst :=
+  λ (+ route : U64) → λ (+ sawP : U64) → λ (+ sawM : U64) → λ (+ allow : U64) → λ (+ win : U64) → λ (+ w0 : U64) → λ (+ w1 : U64) → λ (+ w2 : U64) → λ (+ w3 : U64) → λ (+ wn : U64) → λ (+ pix : U64) → λ (+ dead : U64) →
+    rst (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (addi route (toU64 1)) sawP sawM allow win w0 w1 w2 w3 wn pix dead
+
+def rrAccept : run internal Π (+ methods : U64) → Π (+ bit : U64) → Π (+ npar : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ p2 : U64) → Π (+ p3 : U64) → Π (+ route : U64) → Π (+ sawP : U64) → Π (+ sawM : U64) → Π (+ allow : U64) → Π (+ win : U64) → Π (+ w0 : U64) → Π (+ w1 : U64) → Π (+ w2 : U64) → Π (+ w3 : U64) → Π (+ wn : U64) → Π (+ pix : U64) → Π (+ dead : U64) → Rst :=
+  λ (+ methods : U64) → λ (+ bit : U64) → λ (+ npar : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ p2 : U64) → λ (+ p3 : U64) → λ (+ route : U64) → λ (+ sawP : U64) → λ (+ sawM : U64) → λ (+ allow : U64) → λ (+ win : U64) → λ (+ w0 : U64) → λ (+ w1 : U64) → λ (+ w2 : U64) → λ (+ w3 : U64) → λ (+ wn : U64) → λ (+ pix : U64) → λ (+ dead : U64) →
+    match (eqi sawP (toU64 0)) motive (λ _ → Rst)
+      | wtrue =>
+          (match (eqi (andi (admit methods bit) (match (eqi sawM (toU64 0)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0)) (toU64 0)) motive (λ _ → Rst)
+            | wtrue => rrNext route (toU64 1) sawM (ori allow methods) win w0 w1 w2 w3 wn route dead
+            | wfalse => rrNext route (toU64 1) (toU64 1) (ori allow methods) route p0 p1 p2 p3 npar route dead)
+      | wfalse =>
+          (match (eqi (andi (admit methods bit) (match (eqi sawM (toU64 0)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0)) (toU64 0)) motive (λ _ → Rst)
+            | wtrue => rrNext route sawP sawM (ori allow methods) win w0 w1 w2 w3 wn pix dead
+            | wfalse => rrNext route sawP (toU64 1) (ori allow methods) route p0 p1 p2 p3 npar pix dead)
+
+def rrCommit : run internal Π (+ st : Rst) → Π (+ bit : U64) → Π (+ pathLen : U64) → Rst :=
+  λ (+ st : Rst) → λ (+ bit : U64) → λ (+ pathLen : U64) →
+    match st motive (λ _ → Rst)
+      | rst _ph bad methods _segLeft _kind _left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead =>
+          (match (eqi dead (toU64 1)) motive (λ _ → Rst)
+            | wtrue => rrNext route sawP sawM allow win w0 w1 w2 w3 wn pix dead
+            | wfalse =>
+                (match (eqi bad (toU64 1)) motive (λ _ → Rst)
+                  | wtrue => rrNext route sawP sawM allow win w0 w1 w2 w3 wn pix dead
+                  | wfalse =>
+                      (match (eqi pathAt pathLen) motive (λ _ → Rst)
+                        | wtrue => rrAccept methods bit npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead
+                        | wfalse => rrNext route sawP sawM allow win w0 w1 w2 w3 wn pix dead)))
+
+def rrSegDone : run internal Π (+ st : Rst) → Π (+ bit : U64) → Π (+ path : Slice) → Rst :=
+  λ (+ st : Rst) → λ (+ bit : U64) → λ (+ path : Slice) →
+    match st motive (λ _ → Rst)
+      | rst _ph bad methods segLeft kind _left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead =>
+          (match (lti (toU64 1) segLeft) motive (λ _ → Rst)
+            | wtrue => rst (toU64 2) bad methods (subi segLeft (toU64 1)) kind (toU64 0) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead
+            | wfalse => rrCommit st bit (sliceLen path))
+
+def rrAfterByte : run internal Π (+ st : Rst) → Π (+ bit : U64) → Π (+ path : Slice) → Rst :=
+  λ (+ st : Rst) → λ (+ bit : U64) → λ (+ path : Slice) →
+    match st motive (λ _ → Rst)
+      | rst _ph _bad _methods _segLeft _kind left _pathAt _npar _p0 _p1 _p2 _p3 _route _sawP _sawM _allow _win _w0 _w1 _w2 _w3 _wn _pix _dead =>
+          (match (eqi left (toU64 0)) motive (λ _ → Rst)
+            | wtrue => rrSegDone st bit path
+            | wfalse => st)
+
+def rrPut : run internal Π (+ npar : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ p2 : U64) → Π (+ p3 : U64) → Π (+ packed : U64) → Π (+ slot : U64) → U64 :=
+  λ (+ npar : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ p2 : U64) → λ (+ p3 : U64) → λ (+ packed : U64) → λ (+ slot : U64) →
+    match (eqi npar slot) motive (λ _ → U64)
+      | wtrue => packed
+      | wfalse =>
+          (match (eqi slot (toU64 0)) motive (λ _ → U64)
+            | wtrue => p0
+            | wfalse =>
+                (match (eqi slot (toU64 1)) motive (λ _ → U64)
+                  | wtrue => p1
+                  | wfalse =>
+                      (match (eqi slot (toU64 2)) motive (λ _ → U64)
+                        | wtrue => p2
+                        | wfalse => p3)))
+
+def rrPh0 : run internal Π (+ st : Rst) → Π (+ b : U8) → Rst :=
+  λ (+ st : Rst) → λ (+ b : U8) →
+    match st motive (λ _ → Rst)
+      | rst _ph _bad _methods _segLeft _kind _left _pathAt _npar _p0 _p1 _p2 _p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead =>
+          rst (toU64 1) (toU64 0) (asU64 b) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) route sawP sawM allow win w0 w1 w2 w3 wn pix dead
+
+def rrRoot : run internal Π (+ path : Slice) → U64 :=
+  λ (+ path : Slice) →
+    match (eqi (sliceLen path) (toU64 0)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (eqi (sliceLen path) (toU64 1)) motive (λ _ → U64)
+            | wtrue =>
+                (match (eqi (rrByte path (toU64 0)) (toU8 47)) motive (λ _ → U64)
+                  | wtrue => toU64 1
+                  | wfalse => toU64 0)
+            | wfalse => toU64 0)
+
+def rrPh1 : run internal Π (+ st : Rst) → Π (+ path : Slice) → Π (+ bit : U64) → Π (+ b : U8) → Rst :=
+  λ (+ st : Rst) → λ (+ path : Slice) → λ (+ bit : U64) → λ (+ b : U8) →
+    match st motive (λ _ → Rst)
+      | rst _ph bad methods _segLeft kind left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead =>
+          (match (eqi (asU64 b) (toU64 0)) motive (λ _ → Rst)
+            | wtrue =>
+                (match (eqi (rrRoot path) (toU64 1)) motive (λ _ → Rst)
+                  | wtrue => rrCommit (rst (toU64 1) (toU64 0) methods (toU64 0) kind left (sliceLen path) npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) bit (sliceLen path)
+                  | wfalse => rrCommit (rst (toU64 1) (toU64 1) methods (toU64 0) kind left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) bit (sliceLen path))
+            | wfalse => rst (toU64 2) bad methods (asU64 b) kind left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead)
+
+def rrPh2 : run internal Π (+ st : Rst) → Π (+ b : U8) → Rst :=
+  λ (+ st : Rst) → λ (+ b : U8) →
+    match st motive (λ _ → Rst)
+      | rst _ph bad methods segLeft _kind left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead =>
+          (match (eqi (asU64 b) (toU64 0)) motive (λ _ → Rst)
+            | wtrue => rst (toU64 9) bad methods segLeft (asU64 b) left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix (toU64 1)
+            | wfalse =>
+                (match (lti (toU64 3) (asU64 b)) motive (λ _ → Rst)
+                  | wtrue => rst (toU64 9) bad methods segLeft (asU64 b) left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix (toU64 1)
+                  | wfalse => rst (toU64 3) bad methods segLeft (asU64 b) left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead))
+
+def rrEat : run internal Π (+ bad : U64) → Π (+ pathAt : U64) → Π (+ path : Slice) → Π (+ which : U64) → U64 :=
+  λ (+ bad : U64) → λ (+ pathAt : U64) → λ (+ path : Slice) → λ (+ which : U64) →
+    match (eqi bad (toU64 1)) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi which (toU64 0)) motive (λ _ → U64)
+            | wtrue => bad
+            | wfalse => pathAt)
+      | wfalse =>
+          (match (eqi (rrIn pathAt (sliceLen path)) (toU64 0)) motive (λ _ → U64)
+            | wtrue =>
+                (match (eqi which (toU64 0)) motive (λ _ → U64)
+                  | wtrue => toU64 1
+                  | wfalse => pathAt)
+            | wfalse =>
+                (match (eqi (rrByte path pathAt) (toU8 47)) motive (λ _ → U64)
+                  | wtrue =>
+                      (match (eqi which (toU64 0)) motive (λ _ → U64)
+                        | wtrue => toU64 0
+                        | wfalse => addi pathAt (toU64 1))
+                  | wfalse =>
+                      (match (eqi which (toU64 0)) motive (λ _ → U64)
+                        | wtrue => toU64 1
+                        | wfalse => pathAt)))
+
+def rrStaticByte : run internal Π (+ st : Rst) → Π (+ path : Slice) → Π (+ bit : U64) → Π (+ b : U8) → Rst :=
+  λ (+ st : Rst) → λ (+ path : Slice) → λ (+ bit : U64) → λ (+ b : U8) →
+    match st motive (λ _ → Rst)
+      | rst _ph bad methods segLeft kind left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead =>
+          (match (eqi bad (toU64 0)) motive (λ _ → Rst)
+            | wtrue =>
+                (match (eqi (andi (rrIn pathAt (sliceLen path)) (match (eqi b (rrByte path pathAt)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0)) (toU64 1)) motive (λ _ → Rst)
+                  | wtrue => rrAfterByte (rst (toU64 4) (toU64 0) methods segLeft kind (subi left (toU64 1)) (addi pathAt (toU64 1)) npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) bit path
+                  | wfalse => rrAfterByte (rst (toU64 4) (toU64 1) methods segLeft kind (subi left (toU64 1)) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) bit path)
+            | wfalse => rrAfterByte (rst (toU64 4) bad methods segLeft kind (subi left (toU64 1)) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) bit path)
+
+def rrSkipByte : run internal Π (+ st : Rst) → Π (+ path : Slice) → Π (+ bit : U64) → Rst :=
+  λ (+ st : Rst) → λ (+ path : Slice) → λ (+ bit : U64) →
+    match st motive (λ _ → Rst)
+      | rst _ph bad methods segLeft kind left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead =>
+          rrAfterByte (rst (toU64 4) bad methods segLeft kind (subi left (toU64 1)) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) bit path
+
+def rrCapture : run internal Π (+ st : Rst) → Π (+ path : Slice) → Π (+ pathAt : U64) → Π (+ seglen : U64) → Π (+ badIn : U64) → Rst :=
+  λ (+ st : Rst) → λ (+ path : Slice) → λ (+ pathAt : U64) → λ (+ seglen : U64) → λ (+ badIn : U64) →
+    match st motive (λ _ → Rst)
+      | rst ph bad methods segLeft kind left _pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead =>
+          (match (eqi (ori bad badIn) (toU64 0)) motive (λ _ → Rst)
+            | wtrue =>
+                (match (lti npar (toU64 4)) motive (λ _ → Rst)
+                  | wtrue => rst ph (toU64 0) methods segLeft kind left (addi pathAt seglen) (addi npar (toU64 1)) (rrPut npar p0 p1 p2 p3 (pack pathAt seglen) (toU64 0)) (rrPut npar p0 p1 p2 p3 (pack pathAt seglen) (toU64 1)) (rrPut npar p0 p1 p2 p3 (pack pathAt seglen) (toU64 2)) (rrPut npar p0 p1 p2 p3 (pack pathAt seglen) (toU64 3)) route sawP sawM allow win w0 w1 w2 w3 wn pix dead
+                  | wfalse => rst ph (toU64 1) methods segLeft kind left (addi pathAt seglen) npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead)
+            | wfalse => rst ph (toU64 1) methods segLeft kind left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead)
+
+def rrStarBad : run internal Π (+ path : Slice) → Π (+ pathAt : U64) → Π (+ segLeft : U64) → U64 :=
+  λ (+ path : Slice) → λ (+ pathAt : U64) → λ (+ segLeft : U64) →
+    match (eqi segLeft (toU64 1)) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi (rrIn pathAt (sliceLen path)) (toU64 1)) motive (λ _ → U64)
+            | wtrue =>
+                (match (eqi (rrByte path pathAt) (toU8 47)) motive (λ _ → U64)
+                  | wtrue => toU64 0
+                  | wfalse => toU64 1)
+            | wfalse => toU64 0)
+      | wfalse => toU64 1
+
+def rrPh3b : run internal Π (+ st : Rst) → Π (+ path : Slice) → Π (+ bit : U64) → Π (+ b : U8) → Rst :=
+  λ (+ st : Rst) → λ (+ path : Slice) → λ (+ bit : U64) → λ (+ b : U8) →
+    match st motive (λ _ → Rst)
+      | rst _ph bad methods segLeft kind _left pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead =>
+          (match (eqi kind (toU64 1)) motive (λ _ → Rst)
+            | wtrue =>
+                (match (eqi (asU64 b) (toU64 0)) motive (λ _ → Rst)
+                  | wtrue => rrSegDone (rst (toU64 4) (rrEat bad pathAt path (toU64 0)) methods segLeft kind (toU64 0) (rrEat bad pathAt path (toU64 1)) npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) bit path
+                  | wfalse => rst (toU64 4) (rrEat bad pathAt path (toU64 0)) methods segLeft kind (asU64 b) (rrEat bad pathAt path (toU64 1)) npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead)
+            | wfalse =>
+                (match (eqi kind (toU64 2)) motive (λ _ → Rst)
+                  | wtrue =>
+                      (match (eqi (rrEat bad pathAt path (toU64 0)) (toU64 1)) motive (λ _ → Rst)
+                        | wtrue =>
+                            (match (eqi (asU64 b) (toU64 0)) motive (λ _ → Rst)
+                              | wtrue => rrSegDone (rst (toU64 4) (toU64 1) methods segLeft kind (toU64 0) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) bit path
+                              | wfalse => rst (toU64 4) (toU64 1) methods segLeft kind (asU64 b) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead)
+                        | wfalse =>
+                            (match (eqi (sliceLen (sliceUntil (slice path (rrEat (toU64 0) pathAt path (toU64 1)) (subi (sliceLen path) (rrEat (toU64 0) pathAt path (toU64 1)))) (toU8 47))) (toU64 0)) motive (λ _ → Rst)
+                              | wtrue =>
+                                  (match (eqi (asU64 b) (toU64 0)) motive (λ _ → Rst)
+                                    | wtrue => rrSegDone (rst (toU64 4) (toU64 1) methods segLeft kind (toU64 0) (rrEat (toU64 0) pathAt path (toU64 1)) npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) bit path
+                                    | wfalse => rst (toU64 4) (toU64 1) methods segLeft kind (asU64 b) (rrEat (toU64 0) pathAt path (toU64 1)) npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead)
+                              | wfalse =>
+                                  (match (eqi (asU64 b) (toU64 0)) motive (λ _ → Rst)
+                                    | wtrue => rrSegDone (rrCapture (rst (toU64 4) bad methods segLeft kind (toU64 0) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) path (rrEat (toU64 0) pathAt path (toU64 1)) (sliceLen (sliceUntil (slice path (rrEat (toU64 0) pathAt path (toU64 1)) (subi (sliceLen path) (rrEat (toU64 0) pathAt path (toU64 1)))) (toU8 47))) (toU64 0)) bit path
+                                    | wfalse => rrCapture (rst (toU64 4) bad methods segLeft kind (asU64 b) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) path (rrEat (toU64 0) pathAt path (toU64 1)) (sliceLen (sliceUntil (slice path (rrEat (toU64 0) pathAt path (toU64 1)) (subi (sliceLen path) (rrEat (toU64 0) pathAt path (toU64 1)))) (toU8 47))) (toU64 0))))
+                  | wfalse =>
+                      (match (eqi (rrStarBad path pathAt segLeft) (toU64 1)) motive (λ _ → Rst)
+                        | wtrue =>
+                            (match (eqi (asU64 b) (toU64 0)) motive (λ _ → Rst)
+                              | wtrue => rrSegDone (rst (toU64 4) (toU64 1) methods segLeft kind (toU64 0) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) bit path
+                              | wfalse => rst (toU64 4) (toU64 1) methods segLeft kind (asU64 b) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead)
+                        | wfalse =>
+                            (match (eqi (asU64 b) (toU64 0)) motive (λ _ → Rst)
+                              | wtrue => rrSegDone (rrCapture (rst (toU64 4) bad methods segLeft kind (toU64 0) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) path pathAt (subi (sliceLen path) pathAt) (rrStarBad path pathAt segLeft)) bit path
+                              | wfalse => rrCapture (rst (toU64 4) bad methods segLeft kind (asU64 b) pathAt npar p0 p1 p2 p3 route sawP sawM allow win w0 w1 w2 w3 wn pix dead) path pathAt (subi (sliceLen path) pathAt) (rrStarBad path pathAt segLeft)))))
+
+def rrPh4 : run internal Π (+ st : Rst) → Π (+ path : Slice) → Π (+ bit : U64) → Π (+ b : U8) → Rst :=
+  λ (+ st : Rst) → λ (+ path : Slice) → λ (+ bit : U64) → λ (+ b : U8) →
+    match st motive (λ _ → Rst)
+      | rst _ph _bad _methods _segLeft kind _left _pathAt _npar _p0 _p1 _p2 _p3 _route _sawP _sawM _allow _win _w0 _w1 _w2 _w3 _wn _pix _dead =>
+          (match (eqi kind (toU64 1)) motive (λ _ → Rst)
+            | wtrue => rrStaticByte st path bit b
+            | wfalse => rrSkipByte st path bit)
+
+def rrStep : run internal Π (+ path : Slice) → Π (+ bit : U64) → Π (+ b : U8) → Π (+ st : Rst) → Rst :=
+  λ (+ path : Slice) → λ (+ bit : U64) → λ (+ b : U8) → λ (+ st : Rst) →
+    match st motive (λ _ → Rst)
+      | rst ph _bad _methods _segLeft _kind _left _pathAt _npar _p0 _p1 _p2 _p3 _route _sawP _sawM _allow _win _w0 _w1 _w2 _w3 _wn _pix dead =>
+          (match (eqi dead (toU64 1)) motive (λ _ → Rst)
+            | wtrue => st
+            | wfalse =>
+                (match (eqi ph (toU64 0)) motive (λ _ → Rst)
+                  | wtrue => rrPh0 st b
+                  | wfalse =>
+                      (match (eqi ph (toU64 1)) motive (λ _ → Rst)
+                        | wtrue => rrPh1 st path bit b
+                        | wfalse =>
+                            (match (eqi ph (toU64 2)) motive (λ _ → Rst)
+                              | wtrue => rrPh2 st b
+                              | wfalse =>
+                                  (match (eqi ph (toU64 3)) motive (λ _ → Rst)
+                                    | wtrue => rrPh3b st path bit b
+                                    | wfalse =>
+                                        (match (eqi ph (toU64 4)) motive (λ _ → Rst)
+                                          | wtrue => rrPh4 st path bit b
+                                          | wfalse => st))))))
+
+def rrFold : run internal Π (+ path : Slice) → Π (+ bit : U64) → Π (+ table : Slice) → Rst :=
+  λ (+ path : Slice) → λ (+ bit : U64) → λ (+ table : Slice) →
+    sliceFold Rst rrBlank
+      (λ (b : U8) → λ (_r : Slice) → λ (st : Rst) → rrStep path bit b st)
+      table
+
+def rrFinish : run internal Π (+ st : Rst) → Hit :=
+  λ (+ st : Rst) →
+    match st motive (λ _ → Hit)
+      | rst _ph _bad _methods _segLeft _kind _left _pathAt _npar _p0 _p1 _p2 _p3 _route sawP sawM allow win w0 w1 w2 w3 wn pix _dead =>
+          (match (eqi sawM (toU64 0)) motive (λ _ → Hit)
+            | wtrue =>
+                (match (eqi sawP (toU64 0)) motive (λ _ → Hit)
+                  | wtrue => hit (toU64 1) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                  | wfalse => hit (toU64 2) pix allow (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0))
+            | wfalse => hit (toU64 0) win allow wn w0 w1 w2 w3)
+
+def scan : run Π (+ path : Slice) → Π (+ bit : U64) → Π (+ table : Slice) → Hit :=
+  λ (+ path : Slice) → λ (+ bit : U64) → λ (+ table : Slice) →
+    rrFinish (rrFold path bit table)
+
+def static-hit : evidence {staticEq b"/foo" b"/foo" ≡ toU64 1 : U64} := refl
+def static-slash : evidence {staticEq b"/foo/" b"/foo" ≡ toU64 0 : U64} := refl
+def static-case : evidence {staticEq b"/Foo" b"/foo" ≡ toU64 0 : U64} := refl
+def static-root : evidence {staticEq b"/" b"/" ≡ toU64 1 : U64} := refl
+def static-pct : evidence {staticEq b"/a%2Fb" b"/a%2Fb" ≡ toU64 1 : U64} := refl
+def static-pct-slash : evidence {staticEq b"/a%2Fb" b"/a/b" ≡ toU64 0 : U64} := refl
+def static-dbl : evidence {staticEq b"//" b"//" ≡ toU64 1 : U64} := refl
+def static-dbl-root : evidence {staticEq b"//" b"/" ≡ toU64 0 : U64} := refl
+
+def param-hit : evidence {oneParam b"/p/42" b"/p" ≡ pack (toU64 3) (toU64 2) : U64} := refl
+def param-empty : evidence {oneParam b"/p/" b"/p" ≡ toU64 0 : U64} := refl
+def param-extra : evidence {oneParam b"/p/42/x" b"/p" ≡ toU64 0 : U64} := refl
+def param-wrong : evidence {oneParam b"/q/1" b"/p" ≡ toU64 0 : U64} := refl
+def param-bare : evidence {oneParam b"/json" b"/json" ≡ toU64 0 : U64} := refl
+def param-only-slash : evidence {oneParam b"/json/" b"/json" ≡ toU64 0 : U64} := refl
+def param-tail : evidence {oneParam b"/json/1/extra" b"/json" ≡ toU64 0 : U64} := refl
+def param-count : evidence {oneParam b"/json/1" b"/json" ≡ pack (toU64 6) (toU64 1) : U64} := refl
+
+def star-suffix : evidence {starHit b"/static/a" b"/static" ≡ pack (toU64 7) (toU64 2) : U64} := refl
+def star-exact : evidence {starHit b"/static" b"/static" ≡ pack (toU64 7) (toU64 0) : U64} := refl
+def star-glue : evidence {starHit b"/staticX" b"/static" ≡ toU64 0 : U64} := refl
+def star-slash : evidence {starHit b"/static/" b"/static" ≡ pack (toU64 7) (toU64 1) : U64} := refl
+def star-root : evidence {starHit b"/" b"" ≡ pack (toU64 0) (toU64 1) : U64} := refl
+def star-root-a : evidence {starHit b"/a" b"" ≡ pack (toU64 0) (toU64 2) : U64} := refl
+def star-root-dbl : evidence {starHit b"//" b"" ≡ pack (toU64 0) (toU64 2) : U64} := refl
+
+def method-get : evidence {methodBit b"GET" ≡ bitGet : U64} := refl
+def method-head : evidence {methodBit b"HEAD" ≡ bitHead : U64} := refl
+def method-options : evidence {methodBit b"OPTIONS" ≡ bitOptions : U64} := refl
+def method-lower : evidence {methodBit b"get" ≡ toU64 0 : U64} := refl
+def method-post : evidence {methodBit b"POST" ≡ bitPost : U64} := refl
+
+def mask-get : evidence {maskHead bitGet ≡ ori bitGet bitHead : U64} := refl
+def mask-post : evidence {maskHead bitPost ≡ bitPost : U64} := refl
+def mask-both : evidence {maskHead (ori bitGet bitPost) ≡ ori (ori bitGet bitPost) bitHead : U64} := refl
+def admit-head : evidence {admit (maskHead bitGet) bitHead ≡ toU64 1 : U64} := refl
+def admit-miss : evidence {admit bitGet bitPost ≡ toU64 0 : U64} := refl
+def admit-zero : evidence {admit bitGet (toU64 0) ≡ toU64 0 : U64} := refl
+
+def status-ok : evidence {status (toU64 1) (toU64 1) ≡ toU64 0 : U64} := refl
+def status-method : evidence {status (toU64 1) (toU64 0) ≡ toU64 2 : U64} := refl
+def status-miss : evidence {status (toU64 0) (toU64 0) ≡ toU64 1 : U64} := refl
+def status-odd : evidence {status (toU64 0) (toU64 1) ≡ toU64 1 : U64} := refl
+
+def scan-static : evidence {hitCode (scan b"/foo" bitGet b"\x01\x01\x01\x03foo") ≡ toU64 0 : U64} := refl
+def scan-static-ix : evidence {hitIndex (scan b"/foo" bitGet b"\x01\x01\x01\x03foo") ≡ toU64 0 : U64} := refl
+def scan-static-allow : evidence {hitAllow (scan b"/foo" bitGet b"\x01\x01\x01\x03foo") ≡ bitGet : U64} := refl
+def scan-slash : evidence {hitCode (scan b"/foo/" bitGet b"\x01\x01\x01\x03foo") ≡ toU64 1 : U64} := refl
+def scan-405 : evidence {hitCode (scan b"/a" bitHead b"\x01\x01\x01\x01a\x04\x01\x01\x01a") ≡ toU64 2 : U64} := refl
+def scan-405-allow : evidence {hitAllow (scan b"/a" bitHead b"\x01\x01\x01\x01a\x04\x01\x01\x01a") ≡ ori bitGet bitPost : U64} := refl
+def scan-405-ix : evidence {hitIndex (scan b"/a" bitHead b"\x01\x01\x01\x01a\x04\x01\x01\x01a") ≡ toU64 0 : U64} := refl
+def scan-post : evidence {hitCode (scan b"/a" bitPost b"\x01\x01\x01\x01a\x04\x01\x01\x01a") ≡ toU64 0 : U64} := refl
+def scan-post-ix : evidence {hitIndex (scan b"/a" bitPost b"\x01\x01\x01\x01a\x04\x01\x01\x01a") ≡ toU64 1 : U64} := refl
+def scan-get-first : evidence {hitIndex (scan b"/a" bitGet b"\x01\x01\x01\x01a\x04\x01\x01\x01a") ≡ toU64 0 : U64} := refl
+def scan-param : evidence {hitP0 (scan b"/p/42" bitGet b"\x01\x02\x01\x01p\x02\x02id") ≡ oneParam b"/p/42" b"/p" : U64} := refl
+def scan-param-n : evidence {hitN (scan b"/p/42" bitGet b"\x01\x02\x01\x01p\x02\x02id") ≡ toU64 1 : U64} := refl
+def scan-star : evidence {hitP0 (scan b"/static/a" bitGet b"\x01\x02\x01\x06static\x03\x00") ≡ starHit b"/static/a" b"/static" : U64} := refl
+def scan-star-exact : evidence {hitP0 (scan b"/static" bitGet b"\x01\x02\x01\x06static\x03\x00") ≡ starHit b"/static" b"/static" : U64} := refl
+def scan-star-miss : evidence {hitCode (scan b"/staticX" bitGet b"\x01\x02\x01\x06static\x03\x00") ≡ toU64 1 : U64} := refl
+def scan-root : evidence {hitCode (scan b"/" bitGet b"\x01\x00") ≡ toU64 0 : U64} := refl
+
+def star-host : evidence {starCode (toU64 0) ≡ toU64 1 : U64} := refl
+def star-over : evidence {starCode (toU64 1) ≡ toU64 0 : U64} := refl
+def star-status : evidence {starStatus ≡ toU64 204 : U64} := refl
+def star-allow-line : evidence {sliceEq starAllow b"Allow: GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH\r\n" ≡ wtrue : WBool} := refl
+def star-ask : evidence {starAsk b"OPTIONS" b"*" ≡ toU64 1 : U64} := refl
+def star-ask-get : evidence {starAsk b"GET" b"*" ≡ toU64 0 : U64} := refl
+def star-ask-slash : evidence {starAsk b"OPTIONS" b"/" ≡ toU64 0 : U64} := refl
+def star-ask-starx : evidence {starAsk b"OPTIONS" b"*x" ≡ toU64 0 : U64} := refl
+def star-ask-lower : evidence {starAsk b"options" b"*" ≡ toU64 0 : U64} := refl
+def note-miss : evidence {decStop (note decBlank (toU64 0) bitGet (toU64 0)) ≡ toU64 0 : U64} := refl
+def note-hit-stop : evidence {decStop (note decBlank (toU64 1) bitGet (toU64 3)) ≡ toU64 1 : U64} := refl
+def note-hit-win : evidence {decWin (note decBlank (toU64 1) bitGet (toU64 3)) ≡ toU64 3 : U64} := refl
+def note-path-allow : evidence {decAllow (note decBlank (toU64 2) bitGet (toU64 0)) ≡ bitGet : U64} := refl
+def note-path-stop : evidence {decStop (note decBlank (toU64 2) bitPost (toU64 1)) ≡ toU64 0 : U64} := refl
+def note-or : evidence {decAllow (note (note decBlank (toU64 2) bitGet (toU64 0)) (toU64 2) bitPost (toU64 1)) ≡ ori bitGet bitPost : U64} := refl
+def note-pix : evidence {decPix (note (note decBlank (toU64 2) bitGet (toU64 0)) (toU64 2) bitPost (toU64 1)) ≡ toU64 0 : U64} := refl
+def note-first-win : evidence {decWin (note (note decBlank (toU64 1) bitGet (toU64 0)) (toU64 1) bitPost (toU64 1)) ≡ toU64 0 : U64} := refl
+def note-later-allow : evidence {decAllow (note (note decBlank (toU64 1) bitGet (toU64 0)) (toU64 2) bitPost (toU64 1)) ≡ ori bitGet bitPost : U64} := refl
