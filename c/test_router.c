@@ -448,6 +448,83 @@ static void test_form_json(void) {
   CHECK(muro_http_body_copy(&req, copy, 4, &n) == -2, "body cap");
   mem.off = 0;
   CHECK(muro_http_body_copy(&req, copy, sizeof copy, &n) == 1 && n == 6, "body stream");
+  mem.off = 0;
+  n = 99;
+  CHECK(muro_http_body_copy(&req, copy, 6, &n) == 1 && n == 6 && memcmp(copy, "abcdef", 6) == 0,
+        "body copy at cap");
+  req.body_in = NULL;
+  req.body.p = NULL;
+  req.body.n = 0;
+  n = 7;
+  CHECK(muro_http_body_copy(&req, copy, sizeof copy, &n) == 1 && n == 0, "body copy empty");
+}
+
+static void test_body_own(void) {
+  MuroHttpRequest req;
+  MemBody mem;
+  uint8_t *own = (uint8_t *)1;
+  size_t n = 7;
+  const char *abc = "abc";
+  const char *four = "abcd";
+  req = req_of("POST", "/b", NULL);
+  req.body.p = (const uint8_t *)abc;
+  req.body.n = 3;
+  CHECK(muro_http_body_take(&req, &own, 8, &n) == 1 && n == 3 && own && memcmp(own, "abc", 3) == 0,
+        "take buffered");
+  free(own);
+  own = (uint8_t *)1;
+  n = 7;
+  CHECK(muro_http_body_take(&req, &own, 3, &n) == 1 && n == 3 && own && memcmp(own, "abc", 3) == 0,
+        "take buffered at cap");
+  free(own);
+  own = (uint8_t *)1;
+  n = 7;
+  CHECK(muro_http_body_take(&req, &own, 2, &n) == -2 && own == NULL, "take buffered over cap");
+  req.body.p = NULL;
+  req.body.n = 0;
+  own = (uint8_t *)1;
+  n = 7;
+  CHECK(muro_http_body_take(&req, &own, 8, &n) == 1 && n == 0 && own == NULL, "take empty");
+  CHECK(muro_http_body_discard(&req) == 1, "discard empty");
+  mem.p = (const uint8_t *)four;
+  mem.n = 4;
+  mem.off = 0;
+  req.body_in = (MuroHttpBody *)&mem;
+  own = (uint8_t *)1;
+  n = 7;
+  CHECK(muro_http_body_take(&req, &own, 4, &n) == 1 && n == 4 && own && memcmp(own, "abcd", 4) == 0 &&
+            mem.off == 4,
+        "take stream at cap");
+  free(own);
+  mem.off = 0;
+  own = (uint8_t *)1;
+  n = 7;
+  CHECK(muro_http_body_take(&req, &own, 8, &n) == 1 && n == 4 && own && memcmp(own, "abcd", 4) == 0,
+        "take stream");
+  free(own);
+  mem.off = 0;
+  own = (uint8_t *)1;
+  n = 7;
+  CHECK(muro_http_body_take(&req, &own, 3, &n) == -2 && own == NULL, "take stream over cap");
+  mem.off = 0;
+  req.body.p = (const uint8_t *)abc;
+  req.body.n = 3;
+  CHECK(muro_http_body_take(&req, &own, 8, &n) == 1 && n == 3 && mem.off == 0, "take skips body_in");
+  free(own);
+  CHECK(muro_http_body_discard(&req) == 1 && mem.off == 0, "discard leaves buffered");
+  req.body.p = NULL;
+  req.body.n = 0;
+  mem.off = 0;
+  CHECK(muro_http_body_discard(&req) == 1 && mem.off == 4, "discard stream");
+  mem.n = 0;
+  mem.off = 0;
+  CHECK(muro_http_body_take(&req, &own, 0, &n) == 1 && n == 0 && own == NULL, "take cap 0 empty");
+  mem.n = 1;
+  mem.off = 0;
+  own = (uint8_t *)1;
+  CHECK(muro_http_body_take(&req, &own, 0, &n) == -2 && own == NULL, "take cap 0 over");
+  CHECK(muro_http_body_take(NULL, &own, 4, &n) == -1, "take null");
+  CHECK(muro_http_body_discard(NULL) == -1, "discard null");
 }
 
 static void test_books(void) {
@@ -991,6 +1068,7 @@ int main(int argc, char **argv) {
   test_pipe();
   test_query();
   test_form_json();
+  test_body_own();
   test_books();
   test_agree();
   test_allow_hold();

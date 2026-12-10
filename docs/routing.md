@@ -88,7 +88,12 @@ called directly.
 Headers are `muro_http_header_count`, `muro_http_header_at`, and
 `muro_http_header_find`. The body is `req->body` when it is
 buffered, and `muro_http_body_read` when it is streamed.
-`muro_http_body_copy` collects either into caller storage.
+`muro_http_body_copy` collects either into caller storage of a
+fixed capacity. `muro_http_body_take` collects either into a heap
+buffer the caller frees with `free`, and never writes past the
+caller's cap (a longer body returns -2). `muro_http_body_discard`
+reads a streamed body and drops the bytes. A buffered body stays
+in `req->body` and is not read again through `body_in`.
 
 `muro_http_query_get` returns the first pair whose key matches
 after `+` and `%HH` decoding. A later pair with the same key sets
@@ -113,7 +118,9 @@ most `headerLimit` (16384, `priv/muro/http/limits.muro`). The form
 accessor scans the buffered body only. A body above `bodyLimit`
 (16384) is streamed, the accessor returns -3, and the caller
 copies it first. The host does not read a body past `max_body`
-(default 8388608). `muro_http_json_ok` scans the slice it is
+(default 8388608). `muro_http_body_take` and `muro_http_body_copy`
+stop at the caller's cap. They do not raise `max_body`, and they
+do not decide framing. `muro_http_json_ok` scans the slice it is
 given and does not apply a length cap of its own. A request body
 the host delivers is still capped by `max_body`. Each of these
 accessors walks its whole slice on every call, so N lookups cost

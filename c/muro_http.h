@@ -417,4 +417,18 @@ int muro_http_json_ok(MuroHttpSlice body);
    1 ok (*out_n may be 0), -1 read error, -2 cap too small. */
 int muro_http_body_copy(const MuroHttpRequest *req, uint8_t *dst, size_t cap, size_t *out_n);
 
+/* Copy a buffered body, or read a streamed body, into a heap buffer
+   the caller frees with free. Grows to the body length and never past
+   cap. 1 ok. *out is NULL when *out_n is 0. -1 on a read or allocation
+   error. -2 when the body is larger than cap. On -1 and -2, *out is
+   NULL. A -2 on a streamed body may already have consumed bytes. A
+   buffered body is copied from req->body and body_in is not read.
+   Does not change the host body limit. */
+int muro_http_body_take(const MuroHttpRequest *req, uint8_t **out, size_t cap, size_t *out_n);
+
+/* Read a streamed body and drop the bytes. A buffered body (req->body
+   non-empty) is left in place and body_in is not read. 1 ok, -1 read
+   error. An empty body is ok. */
+int muro_http_body_discard(const MuroHttpRequest *req);
+
 #endif

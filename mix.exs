@@ -4,7 +4,7 @@ defmodule MuroHttp.MixProject do
   def project do
     [
       app: :muro_http,
-      version: "0.3.0",
+      version: "0.3.1",
       elixir: "~> 1.15",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
