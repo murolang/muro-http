@@ -14,6 +14,11 @@ No breaking changes.
   `muro_http_body_take` when the body is streamed or does not fit
   that buffer. `/echo` uses `muro_http_body_take`. `/spec/headers`
   uses `muro_http_body_discard`.
+- A plaintext HTTP/1.1 short read no longer does a second read to
+  look for a half-close. The wait reports a half-close it has
+  already seen, and one it has not seen yet arrives as its own
+  event. Responses are unchanged. TLS still reads while a later
+  record is pending.
 
 ## 0.3.0 - 2026-12-09
 
