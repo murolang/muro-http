@@ -505,7 +505,22 @@ static void test_body_own(void) {
   mem.off = 0;
   own = (uint8_t *)1;
   n = 7;
-  CHECK(muro_http_body_take(&req, &own, 3, &n) == -2 && own == NULL, "take stream over cap");
+  CHECK(muro_http_body_take(&req, &own, 3, &n) == -2 && own == NULL && mem.off == 4,
+        "take stream over cap");
+  /* body.n > 0 with no pointer is an error in every body accessor,
+     even when body_in is set. */
+  mem.off = 0;
+  req.body.p = NULL;
+  req.body.n = 3;
+  own = (uint8_t *)1;
+  n = 7;
+  {
+    uint8_t small[8];
+    CHECK(muro_http_body_copy(&req, small, sizeof small, &n) == -1, "copy length without pointer");
+  }
+  CHECK(muro_http_body_take(&req, &own, 8, &n) == -1 && own == NULL, "take length without pointer");
+  CHECK(muro_http_body_discard(&req) == -1 && mem.off == 0, "discard length without pointer");
+  req.body.n = 0;
   mem.off = 0;
   req.body.p = (const uint8_t *)abc;
   req.body.n = 3;

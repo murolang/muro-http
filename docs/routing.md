@@ -93,7 +93,12 @@ fixed capacity. `muro_http_body_take` collects either into a heap
 buffer the caller frees with `free`, and never writes past the
 caller's cap (a longer body returns -2). `muro_http_body_discard`
 reads a streamed body and drops the bytes. A buffered body stays
-in `req->body` and is not read again through `body_in`.
+in `req->body` and is not read again through `body_in`. All three
+return -1 when `body.n > 0` and `body.p` is NULL. When one of them
+fails on a streamed body (-1, or -2 for `body_copy` and
+`body_take`), bytes of that body have already been read, so the
+accessor cannot be retried from the start. Fail the request or
+close the connection.
 
 `muro_http_query_get` returns the first pair whose key matches
 after `+` and `%HH` decoding. A later pair with the same key sets

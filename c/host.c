@@ -1748,10 +1748,7 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
          already reported is a FIN. One it has not flagged yet stays
          readable and arrives as its own event, so this path does not
          take another read just to tell FIN from EAGAIN. */
-      if ((size_t)n < want && (!s->xc || !sv->xt->pending(s->xc))) {
-        if (hangup) hit_eof = 1;
-        break;
-      }
+      if ((size_t)n < want && (!s->xc || !sv->xt->pending(s->xc))) break;
       continue;
     }
     if (n == 0) {

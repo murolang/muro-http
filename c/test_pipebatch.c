@@ -1561,6 +1561,88 @@ static void check_peer_bytes(const char *bin, const char *name) {
   free(solo_buf);
 }
 
+/* The plaintext read loop does not take a second read after a short
+   read to tell a half-close from EAGAIN. A half-close the wait has
+   reported still has to close the connection once the responses are
+   written, and a short read with no half-close has to leave a
+   keep-alive connection open for the next request. A whole request
+   sent at once is one short read when it is smaller than the receive
+   buffer. */
+static int closed_within(int fd, int ms) {
+  struct pollfd pfd;
+  uint8_t b;
+  ssize_t r;
+  int pr;
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  do {
+    pr = poll(&pfd, 1, ms);
+  } while (pr < 0 && errno == EINTR);
+  if (pr <= 0) return 0;
+  r = recv(fd, &b, 1, MSG_DONTWAIT);
+  return r == 0;
+}
+
+static void check_short_read(const char *bin, const char *name) {
+  char label[96];
+  const uint8_t *one = (const uint8_t *)GET1;
+  size_t n = strlen(GET1);
+  uint8_t buf[4096];
+  size_t got = 0;
+  int port = -1;
+  pid_t pid;
+  int fd;
+  long eof;
+  snprintf(label, sizeof label, "%s short-read", name);
+  g_limit = NULL;
+  g_fail = NULL;
+  g_log = NULL;
+  g_db = NULL;
+  g_jwt = NULL;
+  g_admit = NULL;
+  g_max = NULL;
+  pid = start_bin(bin, &port);
+  if (pid < 0) return;
+
+  /* No half-close: the first response arrives, the connection stays
+     open, and a second request on it is answered. */
+  fd = dial(port);
+  if (fd < 0 || send_all(fd, one, n) < 0) fail(label, "send");
+  else if (recv_frames(fd, buf, sizeof buf, NULL, 1, &got) < 0) fail(label, "first response");
+  else {
+    expect_hellos(label, "keep first", buf, got, 1);
+    if (closed_within(fd, 300)) fail(label, "closed without half-close");
+    else if (send_all(fd, one, n) < 0) fail(label, "send again");
+    else if (recv_frames(fd, buf, sizeof buf, NULL, 1, &got) < 0) fail(label, "second response");
+    else expect_hellos(label, "keep second", buf, got, 1);
+  }
+  if (fd >= 0) close(fd);
+
+  /* Half-close right after one request: one response, then the
+     server closes. */
+  fd = dial(port);
+  if (fd < 0 || send_all(fd, one, n) < 0 || shutdown(fd, SHUT_WR) < 0) fail(label, "half-close");
+  else {
+    eof = read_to_eof_ms(fd, buf, sizeof buf, 2000);
+    if (eof < 0) fail(label, "half-close not closed");
+    else expect_hellos(label, "half-close", buf, (size_t)eof, 1);
+  }
+  if (fd >= 0) close(fd);
+
+  /* Two pipelined requests and a half-close: both answered, then
+     the server closes. */
+  fd = dial(port);
+  if (fd < 0 || send_all(fd, one, n) < 0 || send_all(fd, one, n) < 0 || shutdown(fd, SHUT_WR) < 0)
+    fail(label, "pipelined half-close");
+  else {
+    eof = read_to_eof_ms(fd, buf, sizeof buf, 2000);
+    if (eof < 0) fail(label, "pipelined half-close not closed");
+    else expect_hellos(label, "pipelined half-close", buf, (size_t)eof, 2);
+  }
+  if (fd >= 0) close(fd);
+  stop_server(label, pid);
+}
+
 static void check_bin(const char *bin, const char *name) {
   const char *diff[3];
   const char *body[2];
@@ -1589,6 +1671,7 @@ static void check_bin(const char *bin, const char *name) {
   check_keep_batch(bin, name, "body", body, 2);
   check_keep_batch(bin, name, "chunk", chunk, 2);
   check_peer_bytes(bin, name);
+  check_short_read(bin, name);
 }
 
 int main(void) {

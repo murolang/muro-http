@@ -636,7 +636,8 @@ int muro_http_json_ok(MuroHttpSlice body) {
 int muro_http_body_copy(const MuroHttpRequest *req, uint8_t *dst, size_t cap, size_t *out_n) {
   size_t o;
   if (!req) return -1;
-  if (req->body.n > 0 && req->body.p) {
+  if (req->body.n > 0) {
+    if (!req->body.p) return -1;
     if (req->body.n > cap) return -2;
     if (dst && req->body.n) memcpy(dst, req->body.p, req->body.n);
     if (out_n) *out_n = req->body.n;
@@ -693,10 +694,6 @@ int muro_http_body_take(const MuroHttpRequest *req, uint8_t **out, size_t cap, s
     size_t room;
     size_t got;
     int rd;
-    if (n > cap) {
-      free(buf);
-      return -2;
-    }
     /* One byte past cap tells a full buffer from a longer body.
        body_read rejects a zero length. */
     if (n == cap) {
@@ -756,6 +753,7 @@ int muro_http_body_take(const MuroHttpRequest *req, uint8_t **out, size_t cap, s
 
 int muro_http_body_discard(const MuroHttpRequest *req) {
   if (!req) return -1;
+  if (req->body.n > 0 && !req->body.p) return -1;
   if (req->body.n > 0 || !req->body_in) return 1;
   for (;;) {
     uint8_t tmp[8192];
