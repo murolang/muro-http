@@ -5,7 +5,9 @@
    8081 is TLS with ALPN http/1.1 only and gzip off.
    8443 is TLS with ALPN h2 then http/1.1 and gzip on.
    Every route is registered on the router. No middleware is
-   registered. A request still enters muro_http_router_serve. */
+   registered. A request still enters muro_http_router_serve.
+   GET /delay/{ms} defers its response with MuroHttpResponse.delay_ms,
+   which the host honours on HTTP/1.1 only. */
 
 #include "json_arena.h"
 #include "static_serve.h"
@@ -50,6 +52,7 @@ static const char OCTET[] = "Content-Type: application/octet-stream\r\n";
 
 static const char ALLOW_BASE[] = "Content-Type: text/plain\r\nAllow: GET, HEAD, POST\r\n";
 static const char ALLOW_PIPE[] = "Content-Type: text/plain\r\nAllow: GET\r\n";
+static const char ALLOW_DELAY[] = "Content-Type: text/plain\r\nAllow: GET\r\n";
 static const char ALLOW_ECHO[] = "Content-Type: text/plain\r\nAllow: POST\r\n";
 static const char ALLOW_SPEC[] =
     "Content-Type: text/plain\r\nAllow: GET, HEAD, POST, OPTIONS\r\n";
@@ -131,7 +134,15 @@ static void usage(FILE *out) {
         "/baseline2 (lenient decimal a+b, plus a POST body integer),\n"
         "GET /pipeline, POST /echo, GET /json/{count}?m=, GET and HEAD\n"
         "/static/<name>, /spec, and /spec/headers. This is the binary an\n"
-        "HttpArena entry runs.\n",
+        "HttpArena entry runs.\n"
+        "\n"
+        "GET /delay/{ms} answers 200 with ms as text/plain after ms\n"
+        "milliseconds. ms is decimal digits, at most 600000; /delay/0\n"
+        "answers at once. A missing, non-numeric, negative or larger ms\n"
+        "is 400, and any other method is 405 with Allow: GET. The wait\n"
+        "is the host's per-connection timer, so it blocks nothing else.\n"
+        "HTTP/2 does not defer a response, so only /delay/0 is answered\n"
+        "there; the host refuses the stream for any other value.\n",
         out);
 }
 
@@ -239,6 +250,21 @@ static int put_sum(MuroHttpResponse *resp, int64_t total) {
   resp->headers_len = sizeof TEXT - 1;
   resp->body = (const uint8_t *)slot;
   resp->body_len = (size_t)n;
+  return 0;
+}
+
+/* Whole token of 1..9 decimal digits, at most MURO_HTTP_DELAY_MAX_MS.
+   Leading zeros are numeric. A sign, a space, or anything else fails. */
+static int parse_delay(const uint8_t *s, size_t n, uint32_t *out) {
+  uint32_t v = 0;
+  size_t i;
+  if (!s || n == 0 || n > 9) return -1;
+  for (i = 0; i < n; i++) {
+    if (s[i] < '0' || s[i] > '9') return -1;
+    v = v * 10u + (uint32_t)(s[i] - '0');
+  }
+  if (v > MURO_HTTP_DELAY_MAX_MS) return -1;
+  *out = v;
   return 0;
 }
 
@@ -474,10 +500,22 @@ static int h_json(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user
   return json_arena_respond(count, m, resp);
 }
 
-static int h_json_bad(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+static int h_bad(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   (void)req;
   (void)user;
   return reply(resp, 400, "Bad Request", TEXT, "bad\n");
+}
+
+static int h_delay(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  MuroHttpSlice sp;
+  uint32_t ms = 0;
+  int rc;
+  (void)user;
+  if (muro_http_param(req, "ms", &sp) != 1 || parse_delay(sp.p, sp.n, &ms) < 0)
+    return reply(resp, 400, "Bad Request", TEXT, "bad\n");
+  rc = put_sum(resp, (int64_t)ms);
+  if (rc == 0 && resp->status == 200) resp->delay_ms = ms;
+  return rc;
 }
 
 static int add_route(unsigned methods, const char *pattern, MuroHttpHandler fn, int deny,
@@ -505,9 +543,13 @@ static int build_router(void) {
                 "method\n") < 0)
     return -1;
   if (add_route(MURO_HTTP_GET, "/json/:count", h_json, 405, TEXT, "method\n") < 0) return -1;
-  if (add_route(MURO_HTTP_GET, "/json", h_json_bad, 405, TEXT, "method\n") < 0) return -1;
-  if (add_route(MURO_HTTP_GET, "/json/", h_json_bad, 405, TEXT, "method\n") < 0) return -1;
-  if (add_route(MURO_HTTP_GET, "/json/*", h_json_bad, 405, TEXT, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET, "/json", h_bad, 405, TEXT, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET, "/json/", h_bad, 405, TEXT, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET, "/json/*", h_bad, 405, TEXT, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET, "/delay/:ms", h_delay, 405, ALLOW_DELAY, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET, "/delay", h_bad, 405, ALLOW_DELAY, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET, "/delay/", h_bad, 405, ALLOW_DELAY, "method\n") < 0) return -1;
+  if (add_route(MURO_HTTP_GET, "/delay/*", h_bad, 405, ALLOW_DELAY, "method\n") < 0) return -1;
   if (muro_http_route(g_router, MURO_HTTP_ANY_METHOD, 0, "/static/*", static_serve_on_req, NULL, 0,
                       NULL, NULL, NULL) < 0)
     return -1;

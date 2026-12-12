@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.2 - 2026-12-12
+
+No breaking changes.
+
+- The arena example serves `GET /delay/{ms}`, which HttpArena's
+  `async` profile uses. It answers 200 as `text/plain` with `ms` as
+  the body after `ms` milliseconds, using `delay_ms`, so the host
+  parks the connection on its timer and serves nothing else on it
+  meanwhile. `/delay/0` answers at once. `ms` is decimal digits up
+  to `MURO_HTTP_DELAY_MAX_MS` (600000). Anything else, including
+  `/delay` and `/delay/` with no value, is 400, and any other method
+  is 405 with `Allow: GET`. HTTP/2 does not defer a response, so over
+  HTTP/2 only `/delay/0` is answered.
+
 ## 0.3.1 - 2026-12-09
 
 No breaking changes.
