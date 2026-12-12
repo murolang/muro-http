@@ -19,6 +19,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HOST = "127.0.0.1"
@@ -470,6 +471,62 @@ def require(status, hdrs, body, want_status, want_body=None, encoding=None):
         raise Fail("body %r want %r" % (body[:80], want_body[:80]))
 
 
+def check_delay(port):
+    """GET /delay/{ms}: ms of text/plain after ms milliseconds.
+
+    HTTP/2 does not defer a response, so over HTTP/2 only /delay/0 is
+    sent. Everything else here is the same on every port."""
+    for ms, want in (("0", b"0"), ("00", b"0")) if port.use_h2 else (("0", b"0"), ("007", b"7"), ("1", b"1")):
+        status, hdrs, body = port.req("GET", "/delay/" + ms, headers=[("Accept-Encoding", "")])
+        require(status, hdrs, body, 200, want)
+        if "text/plain" not in hdrs.get("content-type", ""):
+            raise Fail("delay type %r" % hdrs.get("content-type"))
+    for bad in ("abc", "-1", "+5", "1x", "600001", "99999999999999999999", "1.5", "", "5/x", "0x10"):
+        path = "/delay/" + bad if bad else "/delay/"
+        status, hdrs, body = port.req("GET", path, headers=[("Accept-Encoding", "")])
+        require(status, hdrs, body, 400, b"bad\n")
+    status, hdrs, body = port.req("GET", "/delay", headers=[("Accept-Encoding", "")])
+    require(status, hdrs, body, 400, b"bad\n")
+    for method in ("POST", "HEAD"):
+        if method == "HEAD" and port.use_h2:
+            continue
+        status, hdrs, body = port.req(
+            method, "/delay/15", body=b"x" if method == "POST" else None, head=method == "HEAD"
+        )
+        if status != 405:
+            raise Fail("%s /delay/15 status %s" % (method, status))
+        if hdrs.get("allow") != "GET":
+            raise Fail("%s /delay/15 allow %r" % (method, hdrs.get("allow")))
+    if port.use_h2:
+        return
+    t0 = time.monotonic()
+    status, hdrs, body = port.req("GET", "/delay/15", headers=[("Accept-Encoding", "")])
+    took = time.monotonic() - t0
+    require(status, hdrs, body, 200, b"15")
+    if took < 0.015 or took > 2.0:
+        raise Fail("/delay/15 took %.3fs" % took)
+    # One worker holds many parked connections at once: eight 200 ms
+    # waits overlap instead of adding up.
+    out = [None] * 8
+
+    def one(i):
+        out[i] = port.req("GET", "/delay/%d" % (200 + i), headers=[("Accept-Encoding", "")])
+
+    t0 = time.monotonic()
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    took = time.monotonic() - t0
+    for i, r in enumerate(out):
+        if r is None:
+            raise Fail("/delay/%d no answer" % (200 + i))
+        require(r[0], r[1], r[2], 200, b"%d" % (200 + i))
+    if took < 0.207 or took > 1.2:
+        raise Fail("eight overlapping delays took %.3fs" % took)
+
+
 def check_port(port, dataset, plain, gz_bytes):
     tag = "%s:%d" % (port.kind, port.n)
 
@@ -516,6 +573,8 @@ def check_port(port, dataset, plain, gz_bytes):
     require(status, hdrs, body, 200, b"ok")
     status, hdrs, body = port.req("POST", "/pipeline", body=b"x")
     require(status, hdrs, body, 405, b"method\n")
+
+    check_delay(port)
 
     status, hdrs, body = port.req("POST", "/echo", body=b"abc")
     require(status, hdrs, body, 200, b"abc")
