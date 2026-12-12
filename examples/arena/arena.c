@@ -228,73 +228,6 @@ static int64_t body_int(const uint8_t *s, size_t n) {
   return -(int64_t)v;
 }
 
-/* 0 ok, -1 a read or allocation failure. A buffered body is not read
-   again through body_in: that cursor is the same bytes. */
-static int body_bytes(const MuroHttpRequest *req, uint8_t **out, size_t *out_n) {
-  uint8_t *buf = NULL;
-  size_t n = 0;
-  size_t cap = 0;
-  *out = NULL;
-  *out_n = 0;
-  if (req->body.n > 0) {
-    if (!req->body.p) return -1;
-    buf = malloc(req->body.n);
-    if (!buf) return -1;
-    memcpy(buf, req->body.p, req->body.n);
-    *out = buf;
-    *out_n = req->body.n;
-    return 0;
-  }
-  if (!req->body_in) return 0;
-  for (;;) {
-    uint8_t tmp[8192];
-    int r = muro_http_body_read(req->body_in, tmp, sizeof tmp);
-    size_t nc;
-    uint8_t *np;
-    if (r < 0) {
-      free(buf);
-      return -1;
-    }
-    if (r == 0) break;
-    if (n > SIZE_MAX - (size_t)r) {
-      free(buf);
-      return -1;
-    }
-    if (n + (size_t)r > cap) {
-      nc = cap ? cap : 8192;
-      while (nc < n + (size_t)r) {
-        if (nc > SIZE_MAX / 2) {
-          free(buf);
-          return -1;
-        }
-        nc *= 2;
-      }
-      np = realloc(buf, nc);
-      if (!np) {
-        free(buf);
-        return -1;
-      }
-      buf = np;
-      cap = nc;
-    }
-    memcpy(buf + n, tmp, (size_t)r);
-    n += (size_t)r;
-  }
-  *out = buf;
-  *out_n = n;
-  return 0;
-}
-
-static int drain_body(const MuroHttpRequest *req) {
-  if (req->body.n > 0 || !req->body_in) return 0;
-  for (;;) {
-    uint8_t tmp[8192];
-    int r = muro_http_body_read(req->body_in, tmp, sizeof tmp);
-    if (r < 0) return -1;
-    if (r == 0) return 0;
-  }
-}
-
 static int put_sum(MuroHttpResponse *resp, int64_t total) {
   char *slot = g_sum[g_sum_at++ % SUM_SLOTS];
   int n = snprintf(slot, 32, "%" PRId64, total);
@@ -319,12 +252,28 @@ static int baseline(const MuroHttpRequest *req, MuroHttpResponse *resp) {
   if (__builtin_add_overflow(a, b, &total))
     return reply(resp, 400, "Bad Request", TEXT, "bad\n");
   if (post) {
-    uint8_t *buf = NULL;
+    /* A short integer stays on the stack. A buffered body that does
+       not fit, and every streamed body, is owned storage from
+       muro_http_body_take. body_copy on a stream that does not fit
+       would consume bytes, so that path is take only. */
+    uint8_t stack[4096];
+    uint8_t *heap = NULL;
+    const uint8_t *bytes = stack;
     size_t n = 0;
     int64_t extra;
-    if (body_bytes(req, &buf, &n) < 0) return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
-    extra = body_int(buf, n);
-    free(buf);
+    int rc;
+    if (req->body.n == 0 && req->body_in)
+      rc = muro_http_body_take(req, &heap, SIZE_MAX, &n);
+    else
+      rc = muro_http_body_copy(req, stack, sizeof stack, &n);
+    if (rc == -2) rc = muro_http_body_take(req, &heap, SIZE_MAX, &n);
+    if (rc != 1) {
+      free(heap);
+      return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
+    }
+    if (heap) bytes = heap;
+    extra = body_int(bytes, n);
+    free(heap);
     if (__builtin_add_overflow(total, extra, &total))
       return reply(resp, 400, "Bad Request", TEXT, "bad\n");
   }
@@ -385,8 +334,9 @@ static int echo_load(const MuroHttpRequest *req, EchoSlot **out) {
   uint8_t *buf = NULL;
   size_t n = 0;
   if (!s) return -2;
-  if (body_bytes(req, &buf, &n) < 0) {
+  if (muro_http_body_take(req, &buf, SIZE_MAX, &n) != 1) {
     s->live = 0;
+    free(buf);
     return req->body.n > 0 ? -1 : -3;
   }
   s->buf = buf;
@@ -424,7 +374,8 @@ static int spec_headers(const MuroHttpRequest *req, MuroHttpResponse *resp) {
   size_t need = 1;
   size_t n = 0;
   size_t i;
-  if (drain_body(req) < 0) return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
+  if (muro_http_body_discard(req) != 1)
+    return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
   for (i = 0; i < count; i++) {
     MuroHttpSlice name;
     MuroHttpSlice value;

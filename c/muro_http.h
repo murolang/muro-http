@@ -414,7 +414,33 @@ int muro_http_pct_decode(const uint8_t *src, size_t n, uint8_t *dst, size_t cap,
 int muro_http_json_ok(MuroHttpSlice body);
 
 /* Copy the buffered body, or read a streamed body, into dst.
-   1 ok (*out_n may be 0), -1 read error, -2 cap too small. */
+   1 ok (*out_n may be 0), -1 read error, -2 cap too small. A body
+   with a length and no pointer (body.n > 0, body.p NULL) is -1.
+   After a streamed -1 or -2, bytes of the body have already been
+   read and dropped or partly copied. The body cannot be read again
+   from the start, so retrying the accessor is not safe. Fail the
+   request or close the connection. */
 int muro_http_body_copy(const MuroHttpRequest *req, uint8_t *dst, size_t cap, size_t *out_n);
+
+/* Copy a buffered body, or read a streamed body, into a heap buffer
+   the caller frees with free. Grows to the body length and never past
+   cap. 1 ok. *out is NULL when *out_n is 0. -1 on a read or allocation
+   error. -2 when the body is larger than cap. On -1 and -2, *out is
+   NULL. A body with a length and no pointer (body.n > 0, body.p
+   NULL) is -1. After a streamed -1 (a read or allocation failure)
+   or -2, bytes of the body have already been read and the buffer
+   is freed. The body cannot be read again from the start, so
+   retrying the accessor is not safe. Fail the request or close the
+   connection. A buffered body is copied from req->body and body_in
+   is not read. Does not change the host body limit. */
+int muro_http_body_take(const MuroHttpRequest *req, uint8_t **out, size_t cap, size_t *out_n);
+
+/* Read a streamed body and drop the bytes. A buffered body (req->body
+   non-empty) is left in place and body_in is not read. 1 ok, -1 read
+   error. An empty body is ok. A body with a length and no pointer
+   (body.n > 0, body.p NULL) is -1. After a streamed -1, bytes of
+   the body have already been read and dropped. Retrying the
+   accessor is not safe. Fail the request or close the connection. */
+int muro_http_body_discard(const MuroHttpRequest *req);
 
 #endif

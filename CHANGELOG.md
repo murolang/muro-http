@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.1 - 2026-12-09
+
+No breaking changes.
+
+- `muro_http_body_take` reads a buffered or streamed body into a
+  heap buffer the caller frees. The read stops at the caller's cap.
+  A longer body returns -2. `muro_http_body_discard` reads a
+  streamed body and drops it. A buffered body stays in `req->body`.
+  Body limits and framing are unchanged.
+- The arena example reads POST bodies through the request accessors.
+  `/baseline11` uses `muro_http_body_copy` for a short body and
+  `muro_http_body_take` when the body is streamed or does not fit
+  that buffer. `/echo` uses `muro_http_body_take`. `/spec/headers`
+  uses `muro_http_body_discard`.
+- A plaintext HTTP/1.1 short read no longer does a second read to
+  look for a half-close. The wait reports a half-close it has
+  already seen, and one it has not seen yet arrives as its own
+  event. Responses are unchanged. TLS still reads while a later
+  record is pending.
+
 ## 0.3.0 - 2026-12-09
 
 **Breaking:** `OPTIONS *` is now decided by the router book, and the

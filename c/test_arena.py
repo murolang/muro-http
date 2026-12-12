@@ -488,6 +488,29 @@ def check_port(port, dataset, plain, gz_bytes):
         baseline_one(path, "2", "3", "4", "9")
     baseline_one("/baseline11", "foo", "4", None, "4")
     baseline_one("/baseline2", "01", "2", "  -3", "0")
+    # Chunked and a Content-Length past the buffered body limit.
+    # h2c is prior knowledge only, so those HTTP/1.1 bodies are not sent there.
+    # HTTP/2 ports still post the large Content-Length body.
+    if port.kind != "h2c":
+        status, hdrs, body = port.req(
+            "POST", "/baseline11?a=2&b=3", body=b"4", chunked=True, headers=[("Accept-Encoding", "")]
+        )
+        require(status, hdrs, body, 200, b"9")
+        streamed = b"7" + (b" " * 20000)
+        status, hdrs, body = port.req(
+            "POST", "/baseline11?a=1&b=1", body=streamed, headers=[("Accept-Encoding", "")]
+        )
+        require(status, hdrs, body, 200, b"9")
+        if not port.use_h2:
+            chunk_stream = b"5" + (b"\n" + (b"x" * 20000))
+            status, hdrs, body = port.req(
+                "POST",
+                "/baseline11?a=2&b=2",
+                body=chunk_stream,
+                chunked=True,
+                headers=[("Accept-Encoding", "")],
+            )
+            require(status, hdrs, body, 200, b"9")
 
     status, hdrs, body = port.req("GET", "/pipeline")
     require(status, hdrs, body, 200, b"ok")
@@ -506,6 +529,15 @@ def check_port(port, dataset, plain, gz_bytes):
     if port.kind != "h2c":
         status, hdrs, body = port.req("POST", "/echo", body=b"hello-chunk", chunked=True)
         require(status, hdrs, body, 200, b"hello-chunk")
+        chunk_big = b"Q" * 20000
+        status, hdrs, body = port.req("POST", "/echo", body=chunk_big, chunked=True)
+        require(status, hdrs, body, 200, chunk_big)
+    status, hdrs, body = port.req(
+        "POST", "/spec/headers", body=b"zz", headers=[("X-Arena-Test", "yes"), ("Accept-Encoding", "")]
+    )
+    require(status, hdrs, body, 200)
+    if b"x-arena-test: yes\n" not in body.lower():
+        raise Fail("post headers %r" % body[:200])
 
     for count, m in PAIRS:
         path = "/json/%d?m=%d" % (count, m)

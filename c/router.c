@@ -3,8 +3,9 @@
    well-formedness are the books (rr_, pp_, qy_, js_). First match
    and the 405 Allow OR are rr_note. OPTIONS * is rr_starAsk, called
    from the host. This file holds patterns, names, and function
-   pointers, and it calls those books. No per-request heap allocation.
-   An empty middleware list does not enter the pipeline book. */
+   pointers, and it calls those books. Routing does not allocate per
+   request. muro_http_body_take allocates one buffer, which the caller
+   frees. An empty middleware list does not enter the pipeline book. */
 
 #include "muro_http.h"
 #include "router.h"
@@ -12,6 +13,7 @@
 #include "query.h"
 #include "json.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -634,7 +636,8 @@ int muro_http_json_ok(MuroHttpSlice body) {
 int muro_http_body_copy(const MuroHttpRequest *req, uint8_t *dst, size_t cap, size_t *out_n) {
   size_t o;
   if (!req) return -1;
-  if (req->body.n > 0 && req->body.p) {
+  if (req->body.n > 0) {
+    if (!req->body.p) return -1;
     if (req->body.n > cap) return -2;
     if (dst && req->body.n) memcpy(dst, req->body.p, req->body.n);
     if (out_n) *out_n = req->body.n;
@@ -665,5 +668,97 @@ int muro_http_body_copy(const MuroHttpRequest *req, uint8_t *dst, size_t cap, si
     }
     if (o >= cap || !dst) return -2;
     o += (size_t)rd;
+  }
+}
+
+int muro_http_body_take(const MuroHttpRequest *req, uint8_t **out, size_t cap, size_t *out_n) {
+  uint8_t *buf = NULL;
+  size_t n = 0;
+  size_t have = 0;
+  if (out) *out = NULL;
+  if (out_n) *out_n = 0;
+  if (!req || !out) return -1;
+  if (req->body.n > 0) {
+    if (!req->body.p) return -1;
+    if (req->body.n > cap) return -2;
+    buf = malloc(req->body.n);
+    if (!buf) return -1;
+    memcpy(buf, req->body.p, req->body.n);
+    *out = buf;
+    if (out_n) *out_n = req->body.n;
+    return 1;
+  }
+  if (!req->body_in) return 1;
+  for (;;) {
+    uint8_t tmp[8192];
+    size_t room;
+    size_t got;
+    int rd;
+    /* One byte past cap tells a full buffer from a longer body.
+       body_read rejects a zero length. */
+    if (n == cap) {
+      uint8_t extra;
+      rd = muro_http_body_read(req->body_in, &extra, 1);
+      if (rd < 0) {
+        free(buf);
+        return -1;
+      }
+      if (rd == 0) break;
+      free(buf);
+      return -2;
+    }
+    room = sizeof tmp;
+    if (room > cap - n) room = cap - n;
+    rd = muro_http_body_read(req->body_in, tmp, room);
+    if (rd < 0) {
+      free(buf);
+      return -1;
+    }
+    if (rd == 0) break;
+    got = (size_t)rd;
+    if (got > cap - n || n > SIZE_MAX - got) {
+      free(buf);
+      return -1;
+    }
+    if (n + got > have) {
+      size_t nc = have ? have : 8192;
+      uint8_t *np;
+      while (nc < n + got) {
+        if (nc > SIZE_MAX / 2) {
+          free(buf);
+          return -1;
+        }
+        nc *= 2;
+      }
+      if (nc > cap) nc = cap;
+      if (nc < n + got) {
+        free(buf);
+        return -2;
+      }
+      np = realloc(buf, nc);
+      if (!np) {
+        free(buf);
+        return -1;
+      }
+      buf = np;
+      have = nc;
+    }
+    memcpy(buf + n, tmp, got);
+    n += got;
+  }
+  *out = buf;
+  if (out_n) *out_n = n;
+  return 1;
+}
+
+int muro_http_body_discard(const MuroHttpRequest *req) {
+  if (!req) return -1;
+  if (req->body.n > 0 && !req->body.p) return -1;
+  if (req->body.n > 0 || !req->body_in) return 1;
+  for (;;) {
+    uint8_t tmp[8192];
+    int rd = muro_http_body_read(req->body_in, tmp, sizeof tmp);
+    if (rd < 0) return -1;
+    if (rd == 0) return 1;
   }
 }

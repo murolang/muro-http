@@ -1741,30 +1741,14 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
       len += (size_t)n;
       muro_http_step_set_in_len(&s->step, len);
       got = 1;
-      /* A short TCP read drained the socket. Level-triggered wait
-         (epoll or kqueue) reports bytes that arrive later. A TLS
-         short read can still leave a later record in the transport
-         (read-ahead), so keep reading while pending is set; otherwise
-         the socket is drained too. A half-close can still be readable
-         as a 0-byte read, so one more read distinguishes that FIN
-         from a short read whose FIN will arrive as its own event. */
-      if ((size_t)n < want && (!s->xc || !sv->xt->pending(s->xc))) {
-        uint8_t peek;
-        uint8_t *dst = (len < cap) ? p + len : &peek;
-        size_t dn = (len < cap) ? cap - len : 1;
-        ssize_t e = slot_read(sv, s, dst, dn);
-        if (e == 0) hit_eof = 1;
-        else if (e > 0 && len < cap) {
-          len += (size_t)e;
-          muro_http_step_set_in_len(&s->step, len);
-          if ((size_t)e == dn) continue;
-        } else if (e < 0 && errno == EINTR) continue;
-        else if (e < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-          close_slot(sv, s);
-          return;
-        }
-        break;
-      }
+      /* A short nonblocking read drained the socket. Level-triggered
+         wait reports bytes that arrive later. A TLS short read can
+         still leave a later record in the transport (read-ahead), so
+         keep reading while pending is set. A half-close the wait
+         already reported is a FIN. One it has not flagged yet stays
+         readable and arrives as its own event, so this path does not
+         take another read just to tell FIN from EAGAIN. */
+      if ((size_t)n < want && (!s->xc || !sv->xt->pending(s->xc))) break;
       continue;
     }
     if (n == 0) {
