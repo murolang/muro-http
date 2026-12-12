@@ -361,6 +361,12 @@ speedups; Go was not re-run later) are in:
 - [bench/perf-2026-11-23.md](bench/perf-2026-11-23.md)
 - [bench/compare-2026-11-23.md](bench/compare-2026-11-23.md) — includes Go
 
+muro-http is also listed on [HttpArena](https://http-arena.com), an open source
+HTTP benchmarking platform that runs the same profiles across many servers.
+The [muro-http entry](https://github.com/http-arena/HttpArena/tree/main/frameworks/muro-http)
+builds `c/muro-arena`, and its results are on the
+[muro-http page on HttpArena](https://http-arena.com/frameworks/muro-http).
+
 ## What is verified
 
 The HTTP/1.1 decisions live in muro books under `priv/muro/http/`.
