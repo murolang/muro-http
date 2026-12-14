@@ -527,8 +527,49 @@ def check_delay(port):
         raise Fail("eight overlapping delays took %.3fs" % took)
 
 
+def check_absolute(port):
+    """HTTP/1.1 absolute-form. socket_req puts the path on the request line."""
+    if port.use_h2:
+        return
+
+    def one(name, path, status, body=None, host_line=None):
+        got_status, hdrs, got = port.req("GET", path, headers=[("Accept-Encoding", "")])
+        try:
+            require(got_status, hdrs, got, status, body)
+        except Fail as exc:
+            raise Fail("%s: %s" % (name, exc))
+        if host_line is not None and host_line not in got:
+            raise Fail("%s host %r" % (name, got[:240]))
+
+    one("abs-json", "http://other.example/json/1?m=1", 200)
+    status, hdrs, body = port.req(
+        "GET", "http://other.example/json/1?m=1", headers=[("Accept-Encoding", "")]
+    )
+    require(status, hdrs, body, 200)
+    if "application/json" not in hdrs.get("content-type", ""):
+        raise Fail("abs json type %r" % hdrs.get("content-type"))
+    doc = json.loads(body)
+    if doc.get("count") != 1 or len(doc.get("items", [])) != 1:
+        raise Fail("abs json %r" % body[:120])
+    one("abs-https", "https://other.example/json/1?m=1", 200)
+    one("abs-upper", "HTTP://other.example/json/1?m=1", 200)
+    one("abs-headers", "http://other.example/spec/headers", 200, host_line=b"Host: other.example\n")
+    if b"Host: " + HOST.encode() in port.req(
+        "GET", "http://other.example/spec/headers", headers=[("Accept-Encoding", "")]
+    )[2]:
+        raise Fail("absolute Host kept the header field")
+    one("abs-empty", "http://other.example", 404, b"not found\n")
+    one("abs-empty-q", "http://other.example?x=1", 404, b"not found\n")
+    one("abs-user", "http://u@other.example/json/1?m=1", 400, b"malformed")
+    one("abs-auth", "http:///json/1", 400, b"malformed")
+    one("abs-port", "http://other.example:99999/json/1", 400, b"malformed")
+    one("abs-hash", "http://other.example/json/1?m=1#f", 400, b"malformed")
+    one("abs-ftp", "ftp://other.example/json/1?m=1", 400, b"bad request\n")
+
+
 def check_port(port, dataset, plain, gz_bytes):
     tag = "%s:%d" % (port.kind, port.n)
+    check_absolute(port)
 
     def baseline_one(path, a, b, extra, want):
         q = "%s?a=%s&b=%s" % (path, a, b)

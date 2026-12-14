@@ -4,8 +4,9 @@
 -- body bytes have arrived. Views are sub-slices of that buffer.
 -- A byte or word test is match on WBool (eqi, lti, sliceEq). A byte
 -- read is match on Opt (sliceGet). Those matches allocate nothing.
--- methodView, targetView, pathView, and versionView are only
--- sliceUntil / sliceAfter / slice.
+-- methodView and versionView are sliceUntil / sliceAfter / slice.
+-- targetView, pathView, and queryView are those on the raw target,
+-- or a sub-slice of an absolute-form http(s) URI. They allocate 0.
 --
 -- The header scan carries one unboxed HSt, nine machine words passed
 -- by value. The fold rebuilds that product when a colon or a line end
@@ -115,18 +116,33 @@ def methodView : run Π (+ s : Slice) → Slice :=
   λ (+ s : Slice) →
     sliceUntil (sliceUntil s (toU8 10)) (toU8 32)
 
-def targetView : run Π (+ s : Slice) → Slice :=
+-- The request-target as it arrived. Absolute-form checks and the
+-- origin-form test read this. targetView may be a shorter slice.
+def rawTarget : run Π (+ s : Slice) → Slice :=
   λ (+ s : Slice) →
     sliceUntil (sliceAfter (sliceUntil s (toU8 10)) (toU8 32)) (toU8 32)
 
+def targetView : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) →
+    match (absGood (rawTarget s)) motive (λ _ → Slice)
+      | true => absOrigin (rawTarget s)
+      | false => rawTarget s
+
 def pathView : run Π (+ s : Slice) → Slice :=
   λ (+ s : Slice) →
-    sliceUntil (targetView s) (toU8 63)
+    match (absGood (rawTarget s)) motive (λ _ → Slice)
+      | true => absPath (rawTarget s)
+      | false => sliceUntil (rawTarget s) (toU8 63)
 
 -- Bytes after `?`. Empty when the target has no query.
+-- An absolute-form URI with an empty path yields the query bytes.
+-- The joined "/?query" target is not a sub-slice. targetView is
+-- then "?query", and the host prefixes '/'.
 def queryView : run Π (+ s : Slice) → Slice :=
   λ (+ s : Slice) →
-    sliceAfter (targetView s) (toU8 63)
+    match (absGood (rawTarget s)) motive (λ _ → Slice)
+      | true => absQuery (rawTarget s)
+      | false => sliceAfter (rawTarget s) (toU8 63)
 
 def versionView : run Π (+ s : Slice) → Slice :=
   λ (+ s : Slice) →
@@ -511,17 +527,18 @@ def parseCL : run Π (+ s : Slice) → U64 :=
 def missingSpace : run Π (+ s : Slice) → Bool :=
   λ (+ s : Slice) →
     or (u64eq (sliceLen (methodView s)) (sliceLen (sliceUntil s (toU8 10))))
-      (u64eq (sliceLen (targetView s)) (sliceLen (sliceAfter (sliceUntil s (toU8 10)) (toU8 32))))
+      (u64eq (sliceLen (rawTarget s)) (sliceLen (sliceAfter (sliceUntil s (toU8 10)) (toU8 32))))
 
 def versionOk : run Π (+ s : Slice) → Bool :=
   λ (+ s : Slice) →
     or (spanEq (versionTok s) b"HTTP/1.1") (spanEq (versionTok s) b"HTTP/1.0")
 
 -- The request-target is not optional. OPTIONS * is a target. A second
--- space, as in `GET  HTTP/1.1`, leaves the target empty.
+-- space, as in `GET  HTTP/1.1`, leaves the target empty. Emptiness is
+-- the raw target: an absolute-form URI with no path still has one.
 def lineOk : run Π (+ s : Slice) → Bool :=
   λ (+ s : Slice) →
-    and (not (isEmpty (targetView s))) (and (not (missingSpace s)) (versionOk s))
+    and (not (isEmpty (rawTarget s))) (and (not (missingSpace s)) (versionOk s))
 
 def keepDefault : run Π (+ s : Slice) → Keep :=
   λ (+ s : Slice) →
@@ -1127,9 +1144,236 @@ def hostClass : run Π (+ s : Slice) → U64 :=
             (λ (b : U8) → λ (_r : Slice) → λ (st : Ho) → hoByte st b)
             s)
 
+-- Absolute-form is an http or https absolute-URI (RFC 9112 3.2.2,
+-- RFC 9110 4.2). The scheme compare is ASCII case-insensitive.
+-- Only "scheme://authority" is accepted. RFC 3986 also allows
+-- "http:foo" and "http:/foo". Those have no authority, and an origin
+-- server cannot take a host from them, so they are malformed.
+-- An unknown scheme, including "ftp://", is not absolute-form.
+-- The first byte is checked before any of this, so an origin-form
+-- target does not run the host grammar.
+-- 'h' is byte 104.
+def absLead : run Π (+ t : Slice) → Bool :=
+  λ (+ t : Slice) →
+    match (sliceGet t (toU64 0)) motive (λ _ → Bool)
+      | wsome b => u8eq (lower b) (toU8 104)
+      | wnone => false
+
+def absHttp : run Π (+ t : Slice) → Bool :=
+  λ (+ t : Slice) →
+    match (u64lt (sliceLen t) (toU64 5)) motive (λ _ → Bool)
+      | true => false
+      | false =>
+          (match (u8eq (byteAt t (toU64 4)) (toU8 58)) motive (λ _ → Bool)
+            | true => nameEq (slice t (toU64 0) (toU64 4)) b"http"
+            | false => false)
+
+def absHttps : run Π (+ t : Slice) → Bool :=
+  λ (+ t : Slice) →
+    match (u64lt (sliceLen t) (toU64 6)) motive (λ _ → Bool)
+      | true => false
+      | false =>
+          (match (u8eq (byteAt t (toU64 5)) (toU8 58)) motive (λ _ → Bool)
+            | true => nameEq (slice t (toU64 0) (toU64 5)) b"https"
+            | false => false)
+
+-- 0 when this target is not an http(s) scheme. 4 or 5 is the colon.
+def absColon : run Π (+ t : Slice) → U64 :=
+  λ (+ t : Slice) →
+    match (absLead t) motive (λ _ → U64)
+      | true =>
+          (match (absHttp t) motive (λ _ → U64)
+            | true => toU64 4
+            | false =>
+                (match (absHttps t) motive (λ _ → U64)
+                  | true => toU64 5
+                  | false => toU64 0))
+      | false => toU64 0
+
+def absSlashed : run Π (+ t : Slice) → Π (+ colon : U64) → Bool :=
+  λ (+ t : Slice) → λ (+ colon : U64) →
+    and (u8eq (byteAt t (addi colon (toU64 1))) (toU8 47))
+      (u8eq (byteAt t (addi colon (toU64 2))) (toU8 47))
+
+def absFrom : run Π (+ t : Slice) → Π (+ colon : U64) → Π (+ add : U64) → Slice :=
+  λ (+ t : Slice) → λ (+ colon : U64) → λ (+ add : U64) →
+    slice t (addi colon add) (subi (sliceLen t) (addi colon add))
+
+-- Bytes after "scheme:". The first byte is the first '/' of "//".
+def absMark : run Π (+ t : Slice) → Π (+ colon : U64) → Slice :=
+  λ (+ t : Slice) → λ (+ colon : U64) → absFrom t colon (toU64 1)
+
+def absRest : run Π (+ t : Slice) → Π (+ colon : U64) → Slice :=
+  λ (+ t : Slice) → λ (+ colon : U64) → absFrom t colon (toU64 3)
+
+-- The '/' in "://". An empty path is this byte, which is inside
+-- the request buffer.
+def absSlash : run Π (+ t : Slice) → Π (+ colon : U64) → Slice :=
+  λ (+ t : Slice) → λ (+ colon : U64) →
+    slice (absMark t colon) (toU64 0) (toU64 1)
+
+-- Authority ends at the first '/', '?', or '#'. sliceUntil of a
+-- missing byte is the whole slice, so the chain is the shortest cut.
+def absCut : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) →
+    sliceUntil (sliceUntil (sliceUntil s (toU8 47)) (toU8 63)) (toU8 35)
+
+def absAuthAt : run Π (+ t : Slice) → Π (+ colon : U64) → Slice :=
+  λ (+ t : Slice) → λ (+ colon : U64) → absCut (absRest t colon)
+
+def absTailAt : run Π (+ t : Slice) → Π (+ colon : U64) → Slice :=
+  λ (+ t : Slice) → λ (+ colon : U64) →
+    slice (absRest t colon) (sliceLen (absAuthAt t colon))
+      (subi (sliceLen (absRest t colon)) (sliceLen (absAuthAt t colon)))
+
+-- Bit 63 marks a byte that was seen. The scan still walks the tail.
+def sawStep : run Π (+ want : U8) → Π (+ b : U8) → Π (+ acc : U64) → U64 :=
+  λ (+ want : U8) → λ (+ b : U8) → λ (+ acc : U64) →
+    match (u64nil (andi acc leadStop)) motive (λ _ → U64)
+      | true =>
+          (match (u8eq b want) motive (λ _ → U64)
+            | true => withBit acc leadStop
+            | false => acc)
+      | false => acc
+
+def hasByte : run Π (+ s : Slice) → Π (+ b : U8) → Bool :=
+  λ (+ s : Slice) → λ (+ b : U8) →
+    has (sliceFold U64 (toU64 0)
+      (λ (c : U8) → λ (_r : Slice) → λ (acc : U64) → sawStep b c acc)
+      s) leadStop
+
+-- Port after ']' for an IP-literal, otherwise after the first ':'.
+-- No colon is an empty slice, which means the URI has no port.
+-- hostClass already rejects an empty port ("host:").
+def absPort : run Π (+ a : Slice) → Slice :=
+  λ (+ a : Slice) →
+    match (sliceGet a (toU64 0)) motive (λ _ → Slice)
+      | wsome b =>
+          (match (u8eq b (toU8 91)) motive (λ _ → Slice)
+            | true =>
+                (match (sliceGet (sliceAfter a (toU8 93)) (toU64 0)) motive (λ _ → Slice)
+                  | wsome c =>
+                      (match (u8eq c (toU8 58)) motive (λ _ → Slice)
+                        | true => sliceAfter (sliceAfter a (toU8 93)) (toU8 58)
+                        | false => slice a (toU64 0) (toU64 0))
+                  | wnone => slice a (toU64 0) (toU64 0))
+            | false => sliceAfter a (toU8 58))
+      | wnone => slice a (toU64 0) (toU64 0)
+
+-- Another digit would pass 65535. 6553 is floor(65535/10).
+-- Digit '5' is byte 53. A leading zero stays, and port 0 is legal.
+-- The Host header does not use this bound.
+def portStep : run Π (+ b : U8) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ acc : U64) →
+    match (u64nil (andi acc leadStop)) motive (λ _ → U64)
+      | true =>
+          (match (isDigit b) motive (λ _ → U64)
+            | true =>
+                (match (u64lt (toU64 6553) acc) motive (λ _ → U64)
+                  | true => withBit acc leadStop
+                  | false =>
+                      (match (and (u64eq acc (toU64 6553)) (u8lt (toU8 53) b)) motive (λ _ → U64)
+                        | true => withBit acc leadStop
+                        | false => addi (muli acc (toU64 10)) (asU64 (subi b (toU8 48)))))
+            | false => withBit acc leadStop)
+      | false => acc
+
+def portOk : run Π (+ s : Slice) → Bool :=
+  λ (+ s : Slice) →
+    match (isEmpty s) motive (λ _ → Bool)
+      | true => true
+      | false =>
+          not (has (sliceFold U64 (toU64 0)
+            (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → portStep b acc)
+            s) leadStop)
+
+-- '@' is userinfo (RFC 9110 4.2.1). hostClass also rejects it.
+-- The explicit test does not depend on that.
+def absAuthOk : run Π (+ a : Slice) → Bool :=
+  λ (+ a : Slice) →
+    match (isEmpty a) motive (λ _ → Bool)
+      | true => false
+      | false =>
+          (match (hasByte a (toU8 64)) motive (λ _ → Bool)
+            | true => false
+            | false =>
+                (match (u64eq (hostClass a) (toU64 0)) motive (λ _ → Bool)
+                  | true => portOk (absPort a)
+                  | false => false))
+
+-- '/' is byte 47. '?' is byte 63. The byte from sliceGet is affine.
+def absPathMark : run Π (+ b : U8) → Bool :=
+  λ (+ b : U8) → or (u8eq b (toU8 47)) (u8eq b (toU8 63))
+
+-- The tail is the path and query. It is empty, or it starts with
+-- '/' or '?'. '#' is a fragment and is not part of absolute-URI.
+-- Other bytes stay as lenient as origin-form. No dot-segment rewrite.
+def absTailOk : run Π (+ suf : Slice) → Bool :=
+  λ (+ suf : Slice) →
+    match (isEmpty suf) motive (λ _ → Bool)
+      | true => true
+      | false =>
+          (match (sliceGet suf (toU64 0)) motive (λ _ → Bool)
+            | wsome b => absPathMark b
+            | wnone => false)
+
+def absGoodAt : run Π (+ t : Slice) → Π (+ colon : U64) → Bool :=
+  λ (+ t : Slice) → λ (+ colon : U64) →
+    match (absSlashed t colon) motive (λ _ → Bool)
+      | true =>
+          (match (hasByte t (toU8 35)) motive (λ _ → Bool)
+            | true => false
+            | false =>
+                (match (absAuthOk (absAuthAt t colon)) motive (λ _ → Bool)
+                  | true => absTailOk (absTailAt t colon)
+                  | false => false))
+      | false => false
+
+def absGood : run Π (+ t : Slice) → Bool :=
+  λ (+ t : Slice) →
+    match (u64nil (absColon t)) motive (λ _ → Bool)
+      | true => false
+      | false => absGoodAt t (absColon t)
+
+-- http(s) that is not a usable absolute-form target. "ftp://" is
+-- not in this set. Checked only after the leading 'h', from reqBad.
+def absBad : run Π (+ t : Slice) → Bool :=
+  λ (+ t : Slice) →
+    match (u64nil (absColon t)) motive (λ _ → Bool)
+      | true => false
+      | false => not (absGoodAt t (absColon t))
+
+def absAuth : run Π (+ t : Slice) → Slice :=
+  λ (+ t : Slice) →
+    match (u64nil (absColon t)) motive (λ _ → Slice)
+      | true => slice t (toU64 0) (toU64 0)
+      | false => absAuthAt t (absColon t)
+
+def absPath : run Π (+ t : Slice) → Slice :=
+  λ (+ t : Slice) →
+    match (sliceGet (absTailAt t (absColon t)) (toU64 0)) motive (λ _ → Slice)
+      | wsome b =>
+          (match (u8eq b (toU8 47)) motive (λ _ → Slice)
+            | true => sliceUntil (absTailAt t (absColon t)) (toU8 63)
+            | false => absSlash t (absColon t))
+      | wnone => absSlash t (absColon t)
+
+def absQuery : run Π (+ t : Slice) → Slice :=
+  λ (+ t : Slice) → sliceAfter (absTailAt t (absColon t)) (toU8 63)
+
+-- Contiguous origin-form. An empty path with no query is the '/'
+-- of "://". An empty path with a query is "?query", and the host
+-- prefixes '/'. A path that is already present is the tail, including
+-- a trailing '?' when the query is empty.
+def absOrigin : run Π (+ t : Slice) → Slice :=
+  λ (+ t : Slice) →
+    match (isEmpty (absTailAt t (absColon t))) motive (λ _ → Slice)
+      | true => absSlash t (absColon t)
+      | false => absTailAt t (absColon t)
+
 def originForm : run Π (+ s : Slice) → Bool :=
   λ (+ s : Slice) →
-    match (sliceGet (targetView s) (toU64 0)) motive (λ _ → Bool)
+    match (sliceGet (rawTarget s) (toU64 0)) motive (λ _ → Bool)
       | wsome b => u8eq b (toU8 47)
       | wnone => false
 
@@ -1537,7 +1781,7 @@ def methodCode : run Π (+ s : Slice) → U64 :=
     match (u64eq (methFold (methodView s)) (toU64 2)) motive (λ _ → U64)
       | true => toU64 2
       | false =>
-          (match (and (spanEq (targetView s) b"*") (not (spanEq (methodView s) b"OPTIONS"))) motive (λ _ → U64)
+          (match (and (spanEq (rawTarget s) b"*") (not (spanEq (methodView s) b"OPTIONS"))) motive (λ _ → U64)
             | true => toU64 2
             | false =>
                 (match (knownMethod (methodView s)) motive (λ _ → U64)
@@ -1546,6 +1790,14 @@ def methodCode : run Π (+ s : Slice) → U64 :=
 
 def methodBad : run Π (+ s : Slice) → Bool :=
   λ (+ s : Slice) → u64eq (methodCode s) (toU64 2)
+
+-- Absolute-form validation runs only when the target starts with
+-- 'h' or 'H'. Origin-form and asterisk-form skip it.
+def reqBad : run Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
+  λ (+ st : HSt) → λ (+ s : Slice) →
+    match (absLead (rawTarget s)) motive (λ _ → Bool)
+      | true => or (methodBad s) (or (teBadSt st) (or (hostBadSt st s) (absBad (rawTarget s))))
+      | false => or (methodBad s) (or (teBadSt st) (hostBadSt st s))
 
 -- 0 none, 1 chunked, 2 unknown coding, 3 bad framing.
 def teBadSt : run Π (+ st : HSt) → Bool :=
@@ -2310,7 +2562,7 @@ def statusOfAt : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) 
                         | true =>
                             (match (and (headersOkSt st) (headOk s)) motive (λ _ → Status)
                               | true =>
-                                  (match (or (methodBad s) (or (teBadSt st) (hostBadSt st s))) motive (λ _ → Status)
+                                  (match (reqBad st s) motive (λ _ → Status)
                                     | true => status-malformed
                                     | false =>
                                         (match (teUnkSt st) motive (λ _ → Status)
@@ -2455,7 +2707,7 @@ def statusOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Status :=
                         | true =>
                             (match (and (headersOkSt st) (headOk s)) motive (λ _ → Status)
                               | true =>
-                                  (match (or (methodBad s) (or (teBadSt st) (hostBadSt st s))) motive (λ _ → Status)
+                                  (match (reqBad st s) motive (λ _ → Status)
                                     | true => status-malformed
                                     | false =>
                                         (match (teUnkSt st) motive (λ _ → Status)
@@ -2706,13 +2958,29 @@ def headerName : run Π (+ buf : Slice) → Π (+ index : U64) → Slice :=
   λ (+ buf : Slice) → λ (+ index : U64) →
     spanOrMiss buf (headerWalk buf (toU64 2) b"" index)
 
+-- On absolute-form, the effective host is the URI authority
+-- (RFC 9112 3.2.2). The Host field is still counted and still
+-- checked by hostClass. A class-2 Host value is still malformed.
+-- headerValue replaces the value of a Host field that is present.
+-- It does not insert a row. findHeader of "host" returns the
+-- authority even when that field is absent.
 def headerValue : run Π (+ buf : Slice) → Π (+ index : U64) → Slice :=
   λ (+ buf : Slice) → λ (+ index : U64) →
-    spanOrMiss buf (headerWalk buf (toU64 3) b"" index)
+    match (absGood (rawTarget buf)) motive (λ _ → Slice)
+      | true =>
+          (match (nameEq (headerName buf index) b"host") motive (λ _ → Slice)
+            | true => absAuth (rawTarget buf)
+            | false => spanOrMiss buf (headerWalk buf (toU64 3) b"" index))
+      | false => spanOrMiss buf (headerWalk buf (toU64 3) b"" index)
 
 def findHeader : run Π (+ buf : Slice) → Π (+ name : Slice) → Slice :=
   λ (+ buf : Slice) → λ (+ name : Slice) →
-    spanOrMiss buf (headerWalk buf (toU64 1) name (toU64 0))
+    match (nameEq name b"host") motive (λ _ → Slice)
+      | true =>
+          (match (absGood (rawTarget buf)) motive (λ _ → Slice)
+            | true => absAuth (rawTarget buf)
+            | false => spanOrMiss buf (headerWalk buf (toU64 1) name (toU64 0)))
+      | false => spanOrMiss buf (headerWalk buf (toU64 1) name (toU64 0))
 
 def method-get : evidence {methodView b"GET /health HTTP/1.1\r\n" ≡ b"GET" : Slice} := refl
 
@@ -3338,4 +3606,40 @@ def frame-at-post : evidence {frameEndAt (headerEnd postLone) (toU64 0) (toU64 1
 def frame-at-wrong-cl : evidence {frameEndAt (headerEnd postPipe) (toU64 0) (toU64 1) (toU64 0) postPipe ≡ sliceLen postPipe : U64} := refl
 
 def frame-at-short : evidence {frameEndAt (headerEnd postPart) (toU64 0) (toU64 1) (toU64 4) postPart ≡ sliceLen postPart : U64} := refl
+
+def origin-slash : evidence {originForm b"GET / HTTP/1.1\r\n" ≡ true : Bool} := refl
+
+def abs-not-origin : evidence {originForm b"GET http://t/ HTTP/1.1\r\n" ≡ false : Bool} := refl
+
+def abs-https-ok : evidence {statusOf b"GET https://h/a?x=1 HTTP/1.1\r\nHost: other\r\n\r\n" ≡ status-ok : Status} := refl
+
+def abs-ftp-ok : evidence {statusOf b"GET ftp://h/a HTTP/1.1\r\nHost: t\r\n\r\n" ≡ status-ok : Status} := refl
+
+def abs-user-bad : evidence {statusOf b"GET http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def abs-empty-auth : evidence {statusOf b"GET http:///a HTTP/1.1\r\nHost: t\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def abs-port-bad : evidence {statusOf b"GET http://h:99999/a HTTP/1.1\r\nHost: t\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def abs-hash-bad : evidence {statusOf b"GET http://h/a#b HTTP/1.1\r\nHost: t\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def abs-scheme-bad : evidence {statusOf b"GET http:h HTTP/1.1\r\nHost: t\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def abs-path : evidence {pathView b"GET http://t/a?x=1 HTTP/1.1\r\n" ≡ b"/a" : Slice} := refl
+
+def abs-query : evidence {queryView b"GET http://t/a?x=1 HTTP/1.1\r\n" ≡ b"x=1" : Slice} := refl
+
+def abs-target : evidence {targetView b"GET http://t/a?x=1 HTTP/1.1\r\n" ≡ b"/a?x=1" : Slice} := refl
+
+def abs-empty-path : evidence {pathView b"GET HTTP://t HTTP/1.1\r\n" ≡ b"/" : Slice} := refl
+
+def abs-q-path : evidence {pathView b"GET http://t?x=1 HTTP/1.1\r\n" ≡ b"/" : Slice} := refl
+
+def abs-q-query : evidence {queryView b"GET http://t?x=1 HTTP/1.1\r\n" ≡ b"x=1" : Slice} := refl
+
+def abs-q-target : evidence {targetView b"GET http://t?x=1 HTTP/1.1\r\n" ≡ b"?x=1" : Slice} := refl
+
+def abs-ftp-path : evidence {pathView b"GET ftp://t/a HTTP/1.1\r\n" ≡ b"ftp://t/a" : Slice} := refl
+
+def abs-find-host : evidence {findHeader b"GET http://other:9/a HTTP/1.1\r\nHost: t\r\n\r\n" b"host" ≡ b"other:9" : Slice} := refl
 

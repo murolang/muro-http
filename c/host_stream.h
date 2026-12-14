@@ -36,6 +36,9 @@ struct HostIn {
   size_t mem_off;
   uint8_t *nextq;
   size_t nextq_len;
+  /* "/?query" when an absolute-form URI had an empty path and a query.
+     Freed by host_in_reset. Other request slices stay in the recv buffer. */
+  uint8_t *abs_buf;
   uint8_t scratch[2048];
   size_t scratch_len;
   size_t scratch_off;

@@ -52,6 +52,7 @@ void host_in_reset(struct HostIn *in) {
   free(in->hold);
   free(in->decoded);
   free(in->nextq);
+  free(in->abs_buf);
   memset(in, 0, sizeof *in);
   in->fd = fd;
   in->max_body = max_body;
@@ -264,6 +265,26 @@ static MuroHttpSlice to_pub(muro__slice s) {
   return v;
 }
 
+/* The book leaves target as "?query" when the absolute URI had no
+   path. "/" and "?query" are not one slice. Join them here. */
+static int bind_abs_target(struct HostIn *in, MuroHttpRequest *req) {
+  size_t n;
+  uint8_t *p;
+  if (!req->target.p || req->target.n == 0 || req->target.p[0] != '?') return 0;
+  if (!req->path.p || req->path.n != 1 || req->path.p[0] != '/') return 0;
+  if (req->target.n > SIZE_MAX - 1) return 400;
+  n = req->target.n + 1;
+  p = malloc(n);
+  if (!p) return 400;
+  p[0] = '/';
+  memcpy(p + 1, req->target.p, req->target.n);
+  free(in->abs_buf);
+  in->abs_buf = p;
+  req->target.p = p;
+  req->target.n = n;
+  return 0;
+}
+
 int host_in_bind(struct HostIn *in, const uint8_t *buf, size_t n, MuroHttpRequest *req) {
   muro__slice sl;
   uint64_t te;
@@ -282,6 +303,11 @@ int host_in_bind(struct HostIn *in, const uint8_t *buf, size_t n, MuroHttpReques
   if (in->err) {
     muro_http_reset();
     return in->err;
+  }
+  if (bind_abs_target(in, req) != 0) {
+    muro_http_reset();
+    in->err = 400;
+    return 400;
   }
   te = teCode(sl);
   if (te == 1 && in->captured) {

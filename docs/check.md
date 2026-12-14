@@ -148,8 +148,11 @@ See `GAPS.md`. `bodyClass`, `textOff`, and `textLen` allocate 0,
 including on a 1024-byte body. Those counts are the bump arena on
 this pin. The host copies the rendered slice and resets the arena.
 Method, path, query, and body views still point at the original
-buffer. A missing header is the out-of-range empty. An empty header
-value points inside the buffer and has length 0.
+buffer, including the path and query of an absolute-form target.
+The host, not the book, allocates the one target that joins `/`
+with `?query` when that URI has an empty path. A missing header is
+the out-of-range empty. An empty header value points inside the
+buffer and has length 0.
 
 `c/test_conn` drives the HTTP image. Protocol moves go through
 `c/proto.c`, which applies `admitChoice` from `c/generated/admit.c`

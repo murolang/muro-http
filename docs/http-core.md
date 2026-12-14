@@ -17,9 +17,13 @@ It returns a `Classified` value:
 `methodView`, `targetView`, `pathView`, `queryView`, `versionView`,
 and `bodyView` are zero-copy views. `pathView` strips the query at
 `?`. `queryView` is the bytes after `?`, or empty when there is no
-`?`. `headerCount`, `headerName`, `headerValue`, and `findHeader`
-walk the header block. `findHeader` is the first match, ASCII
-case-insensitive, value trimmed. A missing header is the
+`?`. For an absolute-form `http` or `https` target those three views
+are the path and query, not the `scheme://authority` prefix. An empty
+path is `/`, the first slash of `://`. An empty path with a query is
+not one contiguous slice: the book `targetView` is `?query`, and the
+host prefixes `/`. `headerCount`, `headerName`, `headerValue`, and
+`findHeader` walk the header block. `findHeader` is the first match,
+ASCII case-insensitive, value trimmed. A missing header is the
 out-of-range empty. An empty value is a zero-length slice inside
 the buffer. `contentLength` is the parsed length when the header
 is well-formed.
@@ -92,9 +96,27 @@ A `Host` value is one host: userinfo, a path, a raw comma, or any
 other byte outside the host grammar is `status-malformed`. An empty
 `Host` on an HTTP/1.1 origin-form request is `status-malformed`.
 An empty `Host` on asterisk-form, absolute-form, or HTTP/1.0 is
-not. The request line rejects bytes at or above 128. A
+not. HTTP/1.1 still requires exactly one `Host` field on
+absolute-form. The request line rejects bytes at or above 128. A
 percent-encoded octet in the target stays, including `%C0%AF`.
-`GET  HTTP/1.1` is not. HTTP/1.1 with the headers finished and not
+`GET  HTTP/1.1` is not.
+
+An absolute-form target whose scheme is `http` or `https` (ASCII
+case ignored) must be `scheme://authority` with an optional path and
+query (RFC 9112 3.2.2, RFC 9110 4.2). The authority uses the same
+host grammar as `Host`, plus a port in `0..65535`. Userinfo (`@`),
+an empty authority (`http:///a`), a fragment (`#`), and `http:foo`
+or `http:/foo` are `status-malformed`. A scheme other than `http`
+or `https`, including `ftp://`, is left as the raw target. The
+`Host` header grammar is unchanged, so `Host: h:99999` on an
+origin-form request stays legal. When absolute-form is accepted,
+`findHeader` of `host` and `headerValue` of a `Host` field return
+the authority, including when the `Host` field is empty or, for
+`findHeader`, absent. A `Host` field that fails the host grammar
+is still `status-malformed`. `headerValue` does not invent a row.
+Origin-form, asterisk-form, and HTTP/2 are unchanged.
+
+HTTP/1.1 with the headers finished and not
 exactly one `Host` is `status-malformed` (RFC 9112). HTTP/1.0 may
 omit `Host`. A second `Host` is malformed for both. The previous
 challenge server accepted an HTTP/1.1 request that omitted `Host`.

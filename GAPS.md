@@ -22,9 +22,12 @@ marked unused.
 `-Wno-unused-function`.
 
 Word comparisons and byte reads allocate nothing. `methodView`,
-`targetView`, `pathView`, `queryView`, and `versionView` are only
-`sliceUntil`, `sliceAfter`, and `slice`. `queryView` is the bytes
-after `?`, or empty when the target has no `?`.
+`targetView`, `pathView`, `queryView`, and `versionView` allocate 0.
+Origin-form views are `sliceUntil`, `sliceAfter`, and `slice`.
+An absolute-form `http` or `https` target selects a sub-slice of the
+path and query instead. `queryView` is the bytes after `?`, or empty
+when the target has no `?`. The joined `/?query` buffer is allocated
+by the host, not by these views.
 
 ## What classify allocates
 

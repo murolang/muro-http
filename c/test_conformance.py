@@ -713,7 +713,7 @@ def run_exchange(srv):
     )
     case(
         "host-absolute-mismatch",
-        "200 keep-alive (authority is not compared)",
+        "200 keep-alive (hello does not route on Host)",
         b"GET http://other.example/index HTTP/1.1\r\nHost: t\r\n\r\n",
         200,
         HELLO,
@@ -747,6 +747,78 @@ def run_exchange(srv):
         "host-empty-abs",
         "200 keep-alive",
         b"GET http://t/ HTTP/1.1\r\nHost: \r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "abs-https-query",
+        "200 keep-alive",
+        b"GET https://other.example/index?q=1 HTTP/1.1\r\nHost: t\r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "abs-empty-path",
+        "200 keep-alive",
+        b"GET HTTP://other.example HTTP/1.1\r\nHost: t\r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "abs-empty-query",
+        "200 keep-alive",
+        b"GET http://other.example?q=1 HTTP/1.1\r\nHost: t\r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "abs-userinfo",
+        "400 close",
+        b"GET http://u@other.example/index HTTP/1.1\r\nHost: t\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "abs-empty-auth",
+        "400 close",
+        b"GET http:///index HTTP/1.1\r\nHost: t\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "abs-port",
+        "400 close",
+        b"GET http://other.example:99999/index HTTP/1.1\r\nHost: t\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "abs-fragment",
+        "400 close",
+        b"GET http://other.example/index#f HTTP/1.1\r\nHost: t\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "abs-opaque",
+        "400 close",
+        b"GET http:other.example HTTP/1.1\r\nHost: t\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "abs-ftp",
+        "200 keep-alive",
+        b"GET ftp://other.example/index HTTP/1.1\r\nHost: t\r\n\r\n",
         200,
         HELLO,
         False,
@@ -1160,6 +1232,47 @@ def run_pipeline(srv):
         finally:
             c.close()
 
+    def abs_then_origin():
+        c = Conn(srv.port)
+        try:
+            c.send(
+                b"GET http://other.example/index?q=1 HTTP/1.1\r\nHost: t\r\n\r\n"
+                b"GET / HTTP/1.1\r\nHost: t\r\n\r\n"
+            )
+            a = c.read_response()
+            b = c.read_response()
+            expect_status(a, 200, HELLO, False)
+            expect_status(b, 200, HELLO, False)
+        finally:
+            c.close()
+
+    def origin_then_abs():
+        c = Conn(srv.port)
+        try:
+            c.send(
+                b"GET / HTTP/1.1\r\nHost: t\r\n\r\n"
+                b"GET https://other.example HTTP/1.1\r\nHost: t\r\n\r\n"
+            )
+            a = c.read_response()
+            b = c.read_response()
+            expect_status(a, 200, HELLO, False)
+            expect_status(b, 200, HELLO, False)
+        finally:
+            c.close()
+
+    def abs_bad_closes():
+        c = Conn(srv.port)
+        try:
+            c.send(
+                b"GET http://u@other.example/index HTTP/1.1\r\nHost: t\r\n\r\n"
+                b"GET / HTTP/1.1\r\nHost: t\r\n\r\n"
+            )
+            a = c.read_response()
+            expect_status(a, 400, b"malformed", True)
+            c.expect_eof()
+        finally:
+            c.close()
+
     def post_then_get():
         c = Conn(srv.port)
         try:
@@ -1217,6 +1330,9 @@ def run_pipeline(srv):
             c.close()
 
     fails += check("pipeline-two-get", "200 then 200, bodies in order", two_get)
+    fails += check("pipeline-abs-origin", "absolute then origin, both 200", abs_then_origin)
+    fails += check("pipeline-origin-abs", "origin then absolute, both 200", origin_then_abs)
+    fails += check("pipeline-abs-bad", "malformed absolute closes", abs_bad_closes)
     fails += check("pipeline-post-get", "200 abc then 200 hello", post_then_get)
     fails += check("pipeline-post-slash-get", "200 hello then 200 hello", post_slash_then_get)
     fails += check("pipeline-three", "three 200s in order", three)

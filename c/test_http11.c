@@ -612,6 +612,50 @@ static void expect_cl(int port, const char *name, const char *req, int want_stat
   close_conn(&c);
 }
 
+static void take_one(const char *name, Conn *c, int want_status, const char *want_body,
+                     int want_close) {
+  Head h;
+  char body[256];
+  size_t body_n = 0;
+  size_t want_n = strlen(want_body);
+  if (next_head(c, &h) < 0) {
+    fail(name, "headers");
+    return;
+  }
+  if (!h.date_ok) fail(name, "date");
+  if (h.status != want_status) {
+    fprintf(stderr, "FAIL %s: status %d\n", name, h.status);
+    failures += 1;
+  }
+  if (h.close != want_close) fail(name, want_close ? "wanted close" : "wanted keep-alive");
+  if (h.chunked) fail(name, "unexpected chunked");
+  if (!h.has_cl || take_cl(c, &h, body, sizeof body, &body_n) < 0) {
+    fail(name, "body");
+    return;
+  }
+  if (body_n != want_n || memcmp(body, want_body, want_n) != 0) {
+    fprintf(stderr, "FAIL %s: body '%s'\n", name, body);
+    failures += 1;
+  }
+}
+
+static void expect_pair(int port, const char *name, const char *req, int st1, const char *b1,
+                        int close1, int st2, const char *b2, int close2) {
+  Conn c;
+  if (open_conn(port, &c) < 0) {
+    fail(name, "connect");
+    return;
+  }
+  if (send_str(c.fd, req) < 0) {
+    fail(name, "send");
+    close_conn(&c);
+    return;
+  }
+  take_one(name, &c, st1, b1, close1);
+  take_one(name, &c, st2, b2, close2);
+  close_conn(&c);
+}
+
 static void expect_head_cl(int port, const char *name, const char *req, long want_cl) {
   Conn c;
   Head h;
@@ -1874,6 +1918,34 @@ int main(int argc, char **argv) {
   expect_cl(port, "options", "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n", 204, "", 0);
   expect_cl(port, "options-slash", "OPTIONS / HTTP/1.1\r\nHost: h\r\n\r\n", 200, "", 0);
   expect_cl(port, "options-empty-host", "OPTIONS * HTTP/1.1\r\nHost: \r\n\r\n", 204, "", 0);
+  expect_cl(port, "abs-root", "GET http://h/ HTTP/1.1\r\nHost: other\r\n\r\n", 200, "ok\n", 0);
+  expect_cl(port, "abs-empty", "GET http://h HTTP/1.1\r\nHost: other\r\n\r\n", 200, "ok\n", 0);
+  expect_cl(port, "abs-query", "GET http://h/?q=1 HTTP/1.1\r\nHost: other\r\n\r\n", 200, "ok\n", 0);
+  expect_cl(port, "abs-empty-query", "GET http://h?z=1 HTTP/1.1\r\nHost: other\r\n\r\n", 200, "ok\n",
+            0);
+  expect_cl(port, "abs-https", "GET https://h/nope HTTP/1.1\r\nHost: h\r\n\r\n", 404, "missing\n",
+            1);
+  expect_cl(port, "abs-upper", "GET HTTP://h/ HTTP/1.1\r\nHost: h\r\n\r\n", 200, "ok\n", 0);
+  expect_head_cl(port, "abs-head-blob", "HEAD https://h/blob HTTP/1.1\r\nHost: other\r\n\r\n", BLOB);
+  expect_cl(port, "abs-post",
+            "POST http://h/echo HTTP/1.1\r\nHost: other\r\nContent-Length: 2\r\n\r\nab", 200, "ab",
+            0);
+  expect_cl(port, "abs-options", "OPTIONS http://h/ HTTP/1.1\r\nHost: h\r\n\r\n", 200, "", 0);
+  expect_cl(port, "abs-user", "GET http://u@h/ HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "abs-empty-auth", "GET http:/// HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "abs-port", "GET http://h:99999/ HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed",
+            1);
+  expect_cl(port, "abs-hash", "GET http://h/#x HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "abs-opaque", "GET http:h HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "abs-ftp", "GET ftp://h/a HTTP/1.1\r\nHost: h\r\n\r\n", 404, "missing\n", 1);
+  expect_pair(port, "abs-pipe",
+              "GET http://h/ HTTP/1.1\r\nHost: other\r\n\r\n"
+              "GET https://h/ HTTP/1.1\r\nHost: h\r\n\r\n",
+              200, "ok\n", 0, 200, "ok\n", 0);
+  expect_pair(port, "abs-pipe-origin",
+              "GET / HTTP/1.1\r\nHost: h\r\n\r\n"
+              "GET http://h/?q=1 HTTP/1.1\r\nHost: other\r\n\r\n",
+              200, "ok\n", 0, 200, "ok\n", 0);
   expect_cl(port, "host-userinfo", "GET / HTTP/1.1\r\nHost: user@h\r\n\r\n", 400, "malformed", 1);
   expect_cl(port, "host-path", "GET / HTTP/1.1\r\nHost: h/x\r\n\r\n", 400, "malformed", 1);
   expect_cl(port, "host-empty", "GET / HTTP/1.1\r\nHost: \r\n\r\n", 400, "malformed", 1);
