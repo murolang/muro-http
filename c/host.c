@@ -542,6 +542,24 @@ static void sync_watch(Server *sv, Slot *s) {
   }
 }
 
+/* Release the HTTP/1.1 step session, body reader state, and its
+   recv/send buffers. Safe to call more than once: called when a
+   connection enters HTTP/2 (which uses s->h2 exclusively) and again
+   from close_slot. */
+static void release_h1_step(Slot *s) {
+  muro_http_step_shutdown(&s->step);
+  host_in_close(&s->hin);
+  free(s->step.in);
+  free(s->step.out);
+  s->step.in = NULL;
+  s->step.in_len = 0;
+  s->step.in_cap = 0;
+  s->step.out = NULL;
+  s->step.out_cap = 0;
+  s->step.out_len = 0;
+  s->step.out_off = 0;
+}
+
 static void close_slot(Server *sv, Slot *s) {
   if (!s->used) return;
   /* The forced failure has done its job once this slot closes.
@@ -571,10 +589,7 @@ static void close_slot(Server *sv, Slot *s) {
   s->ws = NULL;
   free(s->ws_hold);
   s->ws_hold = NULL;
-  muro_http_step_shutdown(&s->step);
-  host_in_close(&s->hin);
-  free(s->step.in);
-  free(s->step.out);
+  release_h1_step(s);
   slot_reset(s);
   if (sv->nconn > 0) sv->nconn -= 1;
   (void)sync_listen(sv);
@@ -1352,6 +1367,7 @@ static int ensure_app(Server *sv, Slot *s) {
     s->h2 = host_h2_new(h2_handler, sv, sv->max_body, sv->h2_streams);
     if (!s->h2) return -1;
     s->app = 2;
+    release_h1_step(s);
     s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
     s->want_read = 1;
     return 2;
@@ -1716,7 +1732,8 @@ static void promote_h2c(Server *sv, Slot *s, const uint8_t *buf, size_t len, int
   s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
   s->want_read = 1;
   if (len > 0 && host_h2_input(s->h2, buf, len) < 0) s->want_read = 0;
-  muro_http_step_set_in_len(&s->step, 0);
+  /* host_h2_input copied buf into its own buffer; drop the HTTP/1.1 buffers. */
+  release_h1_step(s);
   if (hit_eof || hangup) {
     host_h2_peer_closed(s->h2);
     if (got && !host_h2_closing(s->h2))
