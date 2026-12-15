@@ -119,9 +119,9 @@ the socket had not taken yet still go out first, and `idle_ms` still
 bounds those unsent bytes. The deadline is one
 millisecond past the handler's clock sample plus `delay_ms`, because
 that sample is truncated to the millisecond, so no response leaves
-early. Each worker keeps the deadlines in one min-heap whose capacity
-is `max_conn`, and a connection holds at most one, so the timer count
-per worker is bounded by its connection cap. The earliest deadline
+early. Each worker keeps the deadlines in one min-heap whose backing arrays
+grow on demand up to `max_conn`, and a connection holds at most one,
+so the timer count per worker is bounded by its connection cap. The earliest deadline
 feeds the wait timeout (epoll, kqueue, or poll), so a held
 connection costs no wakeups until it is due. The socket is watched
 only for the peer going away: `EPOLLRDHUP` on epoll, `EVFILT_READ`
@@ -240,7 +240,10 @@ The default is one worker. That path does not fork and does not
 set `SO_REUSEPORT`. The books, the shim arena, and this loop are
 single-threaded, so extra workers are processes, not threads.
 Each has its own event loop, connection table, and arena.
-`max_conn` is per worker. On Linux each worker binds the same
+`max_conn` is per worker. Connection slots are allocated on demand in
+fixed-address chunks of 32 slots (preferring the lowest free index) up
+to `max_conn` and freed at shutdown, so an idle worker does not hold
+the full table. On Linux each worker binds the same
 address with `SO_REUSEPORT` and accepts on it. macOS
 `SO_REUSEPORT` does not spread accepted TCP connections, so there
 the parent binds once, accepts with `poll(2)`, and passes each
@@ -386,7 +389,8 @@ The same pin does not prove three properties of the poll loop.
   the flag and in the environment. The same program runs
   `host_test_skipped_tick` for a skipped fd in read and in idle.
   That check is the host `body_idle` flag, not this cap.
-  `c/test_e2e` fills the table.
+  `c/test_e2e` fills the table at `max_conn` 1 and across multiple
+  chunks at `max_conn` 200, checks the cap, and reuses the slots.
 - An accepted connection is eventually closed. `reply-opens` is the
   script above. A keep-alive connection stays open. The hold rule
   does not make the host resolve.
