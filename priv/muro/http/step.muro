@@ -633,10 +633,13 @@ def keepV10 : run Π (+ v10 : Bool) → Π (+ st : HSt) → Keep :=
 
 -- reqBad with the method code and the HTTP/1.0 test already bound.
 -- Absolute-form runs only when the target starts with 'h' or 'H'.
+-- formBad is that check: a bad "http://" / "https://" URI, any
+-- absolute-form CONNECT, or "http:" / "https:" without "//" on a
+-- method other than CONNECT.
 def heBad : run Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
   λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ st : HSt) → λ (+ s : Slice) →
     match (absLead (rawTarget s)) motive (λ _ → Bool)
-      | true => or (u64eq m (toU64 2)) (or (teBadSt st) (or (hostBadV10 v10 st) (absBad (rawTarget s))))
+      | true => or (u64eq m (toU64 2)) (or (teBadSt st) (or (hostBadV10 v10 st) (formBad s)))
       | false => or (u64eq m (toU64 2)) (or (teBadSt st) (hostBadV10 v10 st))
 
 -- statusOfAt from request.muro, arm for arm, with he, m, and v10

@@ -816,6 +816,62 @@ def run_exchange(srv):
         True,
     )
     case(
+        "abs-empty-port",
+        "200 keep-alive",
+        b"GET http://t:/ HTTP/1.1\r\nHost: other\r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "abs-empty-port-v6",
+        "200 keep-alive",
+        b"GET http://[::1]:/ HTTP/1.1\r\nHost: other\r\n\r\n",
+        200,
+        HELLO,
+        False,
+    )
+    case(
+        "connect-http",
+        "501 close",
+        b"CONNECT http:80 HTTP/1.1\r\nHost: http:80\r\n\r\n",
+        501,
+        b"unimplemented",
+        True,
+    )
+    case(
+        "connect-https",
+        "501 close",
+        b"CONNECT https:443 HTTP/1.1\r\nHost: https:443\r\n\r\n",
+        501,
+        b"unimplemented",
+        True,
+    )
+    case(
+        "connect-http-upper",
+        "501 close",
+        b"CONNECT HTTP:80 HTTP/1.1\r\nHost: HTTP:80\r\n\r\n",
+        501,
+        b"unimplemented",
+        True,
+    )
+    case(
+        "connect-h",
+        "501 close",
+        b"CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n",
+        501,
+        b"unimplemented",
+        True,
+    )
+    case(
+        "connect-absolute",
+        "400 close",
+        b"CONNECT http://h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
         "abs-ftp",
         "200 keep-alive",
         b"GET ftp://other.example/index HTTP/1.1\r\nHost: t\r\n\r\n",

@@ -102,18 +102,26 @@ percent-encoded octet in the target stays, including `%C0%AF`.
 `GET  HTTP/1.1` is not.
 
 An absolute-form target whose scheme is `http` or `https` (ASCII
-case ignored) must be `scheme://authority` with an optional path and
-query (RFC 9112 3.2.2, RFC 9110 4.2). The authority uses the same
-host grammar as `Host`, plus a port in `0..65535`. Userinfo (`@`),
-an empty authority (`http:///a`), a fragment (`#`), and `http:foo`
-or `http:/foo` are `status-malformed`. A scheme other than `http`
-or `https`, including `ftp://`, is left as the raw target. The
-`Host` header grammar is unchanged, so `Host: h:99999` on an
-origin-form request stays legal. When absolute-form is accepted,
-`findHeader` of `host` and `headerValue` of a `Host` field return
-the authority, including when the `Host` field is empty or, for
-`findHeader`, absent. A `Host` field that fails the host grammar
-is still `status-malformed`. `headerValue` does not invent a row.
+case ignored) is the full `http://` or `https://` prefix, then an
+authority, with an optional path and query (RFC 9112 3.2.2, RFC 9110
+4.2). A target without `//` is not absolute-form. The authority uses
+the same host grammar as `Host`, plus a port in `0..65535`. An empty
+port is the same as no port (RFC 3986 6.2.3, RFC 9110 4.2.3): the
+effective host drops the trailing colon, so `http://h:/a` is `h` and
+`http://[::1]:/a` is `[::1]`. Userinfo (`@`), an empty authority
+(`http:///a`), a fragment (`#`), and `http:foo` or `http:/foo` on a
+method other than `CONNECT` are `status-malformed`. `CONNECT` uses
+authority-form only (RFC 9112 3.2.3). `CONNECT http:80`,
+`CONNECT https:443`, and `CONNECT HTTP:80` are `status-ok` and the
+target stays raw. `CONNECT http://h:443` is `status-malformed`. A
+scheme other than `http` or `https`, including `ftp://`, is left as
+the raw target. The `Host` header grammar is unchanged, so
+`Host: h:99999` on an origin-form request stays legal. When
+absolute-form is accepted, `findHeader` of `host` and `headerValue`
+of a `Host` field return the authority, including when the `Host`
+field is empty, disagrees, or, for `findHeader`, absent. That
+includes HTTP/1.0. A `Host` field that fails the host grammar is
+still `status-malformed`. `headerValue` does not invent a row.
 Origin-form, asterisk-form, and HTTP/2 are unchanged.
 
 HTTP/1.1 with the headers finished and not

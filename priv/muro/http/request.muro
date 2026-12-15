@@ -1146,20 +1146,31 @@ def hostClass : run Π (+ s : Slice) → U64 :=
 
 -- Absolute-form is an http or https absolute-URI (RFC 9112 3.2.2,
 -- RFC 9110 4.2). The scheme compare is ASCII case-insensitive.
--- Only "scheme://authority" is accepted. RFC 3986 also allows
--- "http:foo" and "http:/foo". Those have no authority, and an origin
--- server cannot take a host from them, so they are malformed.
+-- Detection requires the full "http://" or "https://" prefix:
+-- the scheme, the colon, and two slashes. A target without "//"
+-- is not absolute-form. "CONNECT http:80" is authority-form
+-- (RFC 9112 3.2.3): the host is the reg-name "http".
+-- "http:foo" and "http:/foo" are not that form. On a method other
+-- than CONNECT they have no authority, so they are malformed.
 -- An unknown scheme, including "ftp://", is not absolute-form.
 -- The first byte is checked before any of this, so an origin-form
 -- target does not run the host grammar.
--- 'h' is byte 104.
+-- 'h' is byte 104. ':' is byte 58. '/' is byte 47.
 def absLead : run Π (+ t : Slice) → Bool :=
   λ (+ t : Slice) →
     match (sliceGet t (toU64 0)) motive (λ _ → Bool)
       | wsome b => u8eq (lower b) (toU8 104)
       | wnone => false
 
-def absHttp : run Π (+ t : Slice) → Bool :=
+-- Two '/' bytes starting at `at`. A short slice reads 0, which is
+-- not '/'.
+def absSlash2 : run Π (+ t : Slice) → Π (+ at : U64) → Bool :=
+  λ (+ t : Slice) → λ (+ at : U64) →
+    and (u8eq (byteAt t at) (toU8 47))
+      (u8eq (byteAt t (addi at (toU64 1))) (toU8 47))
+
+-- "http:" at the start. This is not absolute-form by itself.
+def absHttpColon : run Π (+ t : Slice) → Bool :=
   λ (+ t : Slice) →
     match (u64lt (sliceLen t) (toU64 5)) motive (λ _ → Bool)
       | true => false
@@ -1168,7 +1179,7 @@ def absHttp : run Π (+ t : Slice) → Bool :=
             | true => nameEq (slice t (toU64 0) (toU64 4)) b"http"
             | false => false)
 
-def absHttps : run Π (+ t : Slice) → Bool :=
+def absHttpsColon : run Π (+ t : Slice) → Bool :=
   λ (+ t : Slice) →
     match (u64lt (sliceLen t) (toU64 6)) motive (λ _ → Bool)
       | true => false
@@ -1176,6 +1187,12 @@ def absHttps : run Π (+ t : Slice) → Bool :=
           (match (u8eq (byteAt t (toU64 5)) (toU8 58)) motive (λ _ → Bool)
             | true => nameEq (slice t (toU64 0) (toU64 5)) b"https"
             | false => false)
+
+def absHttp : run Π (+ t : Slice) → Bool :=
+  λ (+ t : Slice) → and (absHttpColon t) (absSlash2 t (toU64 5))
+
+def absHttps : run Π (+ t : Slice) → Bool :=
+  λ (+ t : Slice) → and (absHttpsColon t) (absSlash2 t (toU64 6))
 
 -- 0 when this target is not an http(s) scheme. 4 or 5 is the colon.
 def absColon : run Π (+ t : Slice) → U64 :=
@@ -1191,9 +1208,7 @@ def absColon : run Π (+ t : Slice) → U64 :=
       | false => toU64 0
 
 def absSlashed : run Π (+ t : Slice) → Π (+ colon : U64) → Bool :=
-  λ (+ t : Slice) → λ (+ colon : U64) →
-    and (u8eq (byteAt t (addi colon (toU64 1))) (toU8 47))
-      (u8eq (byteAt t (addi colon (toU64 2))) (toU8 47))
+  λ (+ t : Slice) → λ (+ colon : U64) → absSlash2 t (addi colon (toU64 1))
 
 def absFrom : run Π (+ t : Slice) → Π (+ colon : U64) → Π (+ add : U64) → Slice :=
   λ (+ t : Slice) → λ (+ colon : U64) → λ (+ add : U64) →
@@ -1244,7 +1259,8 @@ def hasByte : run Π (+ s : Slice) → Π (+ b : U8) → Bool :=
 
 -- Port after ']' for an IP-literal, otherwise after the first ':'.
 -- No colon is an empty slice, which means the URI has no port.
--- hostClass already rejects an empty port ("host:").
+-- An empty port ("h:" or "[::1]:") is an empty slice too.
+-- hostClass accepts that colon. absHost drops it.
 def absPort : run Π (+ a : Slice) → Slice :=
   λ (+ a : Slice) →
     match (sliceGet a (toU64 0)) motive (λ _ → Slice)
@@ -1336,18 +1352,43 @@ def absGood : run Π (+ t : Slice) → Bool :=
       | false => absGoodAt t (absColon t)
 
 -- http(s) that is not a usable absolute-form target. "ftp://" is
--- not in this set. Checked only after the leading 'h', from reqBad.
+-- not in this set. A target without "//" is not in it either:
+-- that target is not absolute-form. Checked only after the
+-- leading 'h', from reqBad.
 def absBad : run Π (+ t : Slice) → Bool :=
   λ (+ t : Slice) →
     match (u64nil (absColon t)) motive (λ _ → Bool)
       | true => false
       | false => not (absGoodAt t (absColon t))
 
+-- "http:" or "https:" with no "//". Not absolute-form.
+def absNoAuth : run Π (+ t : Slice) → Bool :=
+  λ (+ t : Slice) →
+    match (absHttpColon t) motive (λ _ → Bool)
+      | true => not (absSlash2 t (toU64 5))
+      | false =>
+          (match (absHttpsColon t) motive (λ _ → Bool)
+            | true => not (absSlash2 t (toU64 6))
+            | false => false)
+
+-- An empty port is the same as omitting the port (RFC 3986 6.2.3,
+-- RFC 9110 4.2.3). The effective host drops a trailing colon.
+-- "h:80" and "[::1]:80" keep the port. The slice stays in the
+-- request buffer.
+def absHost : run Π (+ a : Slice) → Slice :=
+  λ (+ a : Slice) →
+    match (isEmpty a) motive (λ _ → Slice)
+      | true => a
+      | false =>
+          (match (and (isEmpty (absPort a)) (u8eq (byteAt a (subi (sliceLen a) (toU64 1))) (toU8 58))) motive (λ _ → Slice)
+            | true => slice a (toU64 0) (subi (sliceLen a) (toU64 1))
+            | false => a)
+
 def absAuth : run Π (+ t : Slice) → Slice :=
   λ (+ t : Slice) →
     match (u64nil (absColon t)) motive (λ _ → Slice)
       | true => slice t (toU64 0) (toU64 0)
-      | false => absAuthAt t (absColon t)
+      | false => absHost (absAuthAt t (absColon t))
 
 def absPath : run Π (+ t : Slice) → Slice :=
   λ (+ t : Slice) →
@@ -1791,12 +1832,24 @@ def methodCode : run Π (+ s : Slice) → U64 :=
 def methodBad : run Π (+ s : Slice) → Bool :=
   λ (+ s : Slice) → u64eq (methodCode s) (toU64 2)
 
+-- CONNECT takes authority-form only (RFC 9112 3.2.3). Any
+-- absolute-form target on CONNECT is malformed, including a
+-- well-formed "http://host:port". A target without "//" is not
+-- absolute-form, so "CONNECT http:80" stays raw. On any other
+-- method, "http:foo" and "http:/foo" have no authority and are
+-- malformed.
+def formBad : run Π (+ s : Slice) → Bool :=
+  λ (+ s : Slice) →
+    match (spanEq (methodView s) b"CONNECT") motive (λ _ → Bool)
+      | true => not (u64nil (absColon (rawTarget s)))
+      | false => or (absBad (rawTarget s)) (absNoAuth (rawTarget s))
+
 -- Absolute-form validation runs only when the target starts with
 -- 'h' or 'H'. Origin-form and asterisk-form skip it.
 def reqBad : run Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
   λ (+ st : HSt) → λ (+ s : Slice) →
     match (absLead (rawTarget s)) motive (λ _ → Bool)
-      | true => or (methodBad s) (or (teBadSt st) (or (hostBadSt st s) (absBad (rawTarget s))))
+      | true => or (methodBad s) (or (teBadSt st) (or (hostBadSt st s) (formBad s)))
       | false => or (methodBad s) (or (teBadSt st) (hostBadSt st s))
 
 -- 0 none, 1 chunked, 2 unknown coding, 3 bad framing.
@@ -3642,4 +3695,34 @@ def abs-q-target : evidence {targetView b"GET http://t?x=1 HTTP/1.1\r\n" ≡ b"?
 def abs-ftp-path : evidence {pathView b"GET ftp://t/a HTTP/1.1\r\n" ≡ b"ftp://t/a" : Slice} := refl
 
 def abs-find-host : evidence {findHeader b"GET http://other:9/a HTTP/1.1\r\nHost: t\r\n\r\n" b"host" ≡ b"other:9" : Slice} := refl
+
+def abs-empty-port : evidence {findHeader b"GET http://h:/a HTTP/1.1\r\nHost: t\r\n\r\n" b"host" ≡ b"h" : Slice} := refl
+
+def abs-empty-port-ok : evidence {statusOf b"GET http://h:/a HTTP/1.1\r\nHost: t\r\n\r\n" ≡ status-ok : Status} := refl
+
+def abs-empty-port-v6 : evidence {findHeader b"GET http://[::1]:/a HTTP/1.1\r\nHost: t\r\n\r\n" b"host" ≡ b"[::1]" : Slice} := refl
+
+def abs-empty-port-v6-ok : evidence {statusOf b"GET http://[::1]:/a HTTP/1.1\r\nHost: t\r\n\r\n" ≡ status-ok : Status} := refl
+
+def connect-http : evidence {statusOf b"CONNECT http:80 HTTP/1.1\r\nHost: http:80\r\n\r\n" ≡ status-ok : Status} := refl
+
+def connect-http-target : evidence {targetView b"CONNECT http:80 HTTP/1.1\r\nHost: http:80\r\n\r\n" ≡ b"http:80" : Slice} := refl
+
+def connect-https : evidence {statusOf b"CONNECT https:443 HTTP/1.1\r\nHost: https:443\r\n\r\n" ≡ status-ok : Status} := refl
+
+def connect-https-target : evidence {targetView b"CONNECT https:443 HTTP/1.1\r\nHost: https:443\r\n\r\n" ≡ b"https:443" : Slice} := refl
+
+def connect-http-upper : evidence {statusOf b"CONNECT HTTP:80 HTTP/1.1\r\nHost: HTTP:80\r\n\r\n" ≡ status-ok : Status} := refl
+
+def connect-http-upper-target : evidence {targetView b"CONNECT HTTP:80 HTTP/1.1\r\nHost: HTTP:80\r\n\r\n" ≡ b"HTTP:80" : Slice} := refl
+
+def connect-h : evidence {statusOf b"CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n" ≡ status-ok : Status} := refl
+
+def connect-h-target : evidence {targetView b"CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n" ≡ b"h:443" : Slice} := refl
+
+def connect-abs : evidence {statusOf b"CONNECT http://h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def opt-star-target : evidence {targetView b"OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n" ≡ b"*" : Slice} := refl
+
+def abs-10-host : evidence {findHeader b"GET http://h/a HTTP/1.0\r\nHost: other\r\n\r\n" b"host" ≡ b"h" : Slice} := refl
 

@@ -192,6 +192,10 @@ int main(void) {
   classify_of("abs-ftp", "GET ftp://h/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
   classify_of("abs-httpx", "GET httpx://h/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
   classify_of("abs-10", "GET http://h/a HTTP/1.0\r\n\r\n", ST_OK, 1, K_NO);
+  classify_of("abs-10-disagree", "GET http://h/a HTTP/1.0\r\nHost: other\r\n\r\n", ST_OK, 1, K_NO);
+  classify_of("abs-empty-port", "GET http://h:/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-empty-port-v6", "GET http://[::1]:/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1,
+              K_YES);
   classify_of("abs-user", "GET http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
   classify_of("abs-empty-auth", "GET http:///a HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
   classify_of("abs-noscheme-auth", "GET http:/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
@@ -206,6 +210,11 @@ int main(void) {
   classify_of("origin-hash", "GET /a#b HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
   classify_of("host-port-wide", "GET / HTTP/1.1\r\nHost: h:99999\r\n\r\n", ST_OK, 1, K_YES);
   classify_of("connect-auth", "CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("connect-http", "CONNECT http:80 HTTP/1.1\r\nHost: http:80\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("connect-https", "CONNECT https:443 HTTP/1.1\r\nHost: https:443\r\n\r\n", ST_OK, 1,
+              K_YES);
+  classify_of("connect-HTTP", "CONNECT HTTP:80 HTTP/1.1\r\nHost: HTTP:80\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("connect-abs", "CONNECT http://h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n", ST_BAD, 0, 0);
   expect_abs("abs-views", "GET http://other:9/a?x=1 HTTP/1.1\r\nHost: t\r\n\r\n", "/a", "x=1",
              "/a?x=1", "other:9", 1);
   expect_abs("abs-empty-views", "GET HTTP://h HTTP/1.1\r\nHost: t\r\n\r\n", "/", "", "/", "h", 1);
@@ -215,6 +224,32 @@ int main(void) {
   expect_abs("abs-v6-views", "GET http://[::1]/a HTTP/1.1\r\nHost: t\r\n\r\n", "/a", "", "/a",
              "[::1]", 1);
   expect_abs("abs-10-views", "GET http://h/a HTTP/1.0\r\n\r\n", "/a", "", "/a", "h", 0);
+  expect_abs("abs-10-disagree", "GET http://h/a HTTP/1.0\r\nHost: other\r\n\r\n", "/a", "", "/a",
+             "h", 1);
+  expect_abs("abs-empty-port", "GET http://h:/a HTTP/1.1\r\nHost: t\r\n\r\n", "/a", "", "/a", "h",
+             1);
+  expect_abs("abs-empty-port-v6", "GET http://[::1]:/a HTTP/1.1\r\nHost: t\r\n\r\n", "/a", "", "/a",
+             "[::1]", 1);
+  {
+    const char *raws[] = {
+        "CONNECT http:80 HTTP/1.1\r\nHost: http:80\r\n\r\n",
+        "CONNECT https:443 HTTP/1.1\r\nHost: https:443\r\n\r\n",
+        "CONNECT HTTP:80 HTTP/1.1\r\nHost: HTTP:80\r\n\r\n",
+        "CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n",
+        "OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n",
+    };
+    const char *targets[] = {"http:80", "https:443", "HTTP:80", "h:443", "*"};
+    const char *names[] = {"connect-http", "connect-https", "connect-HTTP", "connect-h",
+                           "opt-star"};
+    int i;
+    for (i = 0; i < 5; i++) {
+      muro__slice s = of(raws[i]);
+      muro__slice v;
+      muro_http_reset();
+      v = targetView(s);
+      if (!same(v, targets[i]) || !inside(v, s) || muro_http_allocs() != 0) bad(names[i], "target");
+    }
+  }
   {
     muro__slice ftp = of("GET ftp://t/a HTTP/1.1\r\nHost: t\r\n\r\n");
     muro_http_reset();

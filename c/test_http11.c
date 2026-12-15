@@ -1937,6 +1937,20 @@ int main(int argc, char **argv) {
             1);
   expect_cl(port, "abs-hash", "GET http://h/#x HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed", 1);
   expect_cl(port, "abs-opaque", "GET http:h HTTP/1.1\r\nHost: h\r\n\r\n", 400, "malformed", 1);
+  expect_cl(port, "abs-empty-port", "GET http://h:/ HTTP/1.1\r\nHost: other\r\n\r\n", 200, "ok\n",
+            0);
+  expect_cl(port, "abs-empty-port-v6", "GET http://[::1]:/ HTTP/1.1\r\nHost: other\r\n\r\n", 200,
+            "ok\n", 0);
+  expect_cl(port, "connect-http", "CONNECT http:80 HTTP/1.1\r\nHost: http:80\r\n\r\n", 501,
+            "unimplemented", 1);
+  expect_cl(port, "connect-https", "CONNECT https:443 HTTP/1.1\r\nHost: https:443\r\n\r\n", 501,
+            "unimplemented", 1);
+  expect_cl(port, "connect-HTTP", "CONNECT HTTP:80 HTTP/1.1\r\nHost: HTTP:80\r\n\r\n", 501,
+            "unimplemented", 1);
+  expect_cl(port, "connect-h", "CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n", 501,
+            "unimplemented", 1);
+  expect_cl(port, "connect-abs", "CONNECT http://h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n", 400,
+            "malformed", 1);
   expect_cl(port, "abs-ftp", "GET ftp://h/a HTTP/1.1\r\nHost: h\r\n\r\n", 404, "missing\n", 1);
   expect_pair(port, "abs-pipe",
               "GET http://h/ HTTP/1.1\r\nHost: other\r\n\r\n"

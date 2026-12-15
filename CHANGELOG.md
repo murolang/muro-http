@@ -5,16 +5,21 @@
 No breaking changes.
 
 - HTTP/1.0 and HTTP/1.1 accept an absolute-form request-target whose
-  scheme is `http` or `https`. Handlers, the router, and
-  `req->target`, `req->path`, and `req->query` see that URI's path
-  and query. An empty path is `/`. The URI authority is the
-  effective host: `muro_http_header_find` of `Host`, and the value
-  `muro_http_header_at` returns for a `Host` field, are that
-  authority. A `Host` field that fails the host grammar is still
-  400. Userinfo, an empty authority, a port above 65535, a fragment,
-  and an `http` or `https` target that is not `scheme://authority`
-  are 400. Other schemes stay raw request-targets. Origin-form,
-  asterisk-form, and HTTP/2 are unchanged.
+  scheme is `http` or `https`, written as `http://` or `https://`.
+  Handlers, the router, and `req->target`, `req->path`, and
+  `req->query` see that URI's path and query. An empty path is `/`.
+  The URI authority is the effective host: `muro_http_header_find`
+  of `Host`, and the value `muro_http_header_at` returns for a `Host`
+  field, are that authority. An empty port is omitted, so
+  `http://h:/a` and `http://[::1]:/a` yield `h` and `[::1]`. A `Host`
+  field that fails the host grammar is still 400. Userinfo, an empty
+  authority, a port above 65535, a fragment, and an `http` or `https`
+  target that is not `scheme://authority` are 400, except an
+  authority-form `CONNECT` whose host is named `http` or `https`
+  (`CONNECT http:80`, `CONNECT https:443`, `CONNECT HTTP:80`). That
+  target stays raw. `CONNECT` with an absolute-form target is 400.
+  Other schemes stay raw request-targets. Origin-form, asterisk-form,
+  and HTTP/2 are unchanged.
 
 ## 0.3.2 - 2026-12-12
 
