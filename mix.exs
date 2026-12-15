@@ -4,7 +4,7 @@ defmodule MuroHttp.MixProject do
   def project do
     [
       app: :muro_http,
-      version: "0.3.4",
+      version: "0.3.5",
       elixir: "~> 1.15",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -22,7 +22,7 @@ defmodule MuroHttp.MixProject do
 
   defp deps do
     [
-      {:muro, "~> 0.26.11"}
+      {:muro, "~> 0.28.7"}
     ]
   end
 
