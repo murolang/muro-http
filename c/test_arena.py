@@ -113,12 +113,12 @@ def curl_h2_reason():
     return None
 
 
-def run_fail(binary, args, timeout=3):
+def run_fail(binary, args, timeout=3, env=None):
     proc = subprocess.Popen(
         [binary] + args,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=clean_env(),
+        env=clean_env(env),
     )
     try:
         out, err = proc.communicate(timeout=timeout)
@@ -152,7 +152,8 @@ def child_pids(pid):
 
 
 class Srv:
-    def __init__(self, binary, ports, cert, key, dataset, static_dir, workers=1):
+    def __init__(self, binary, ports, cert, key, dataset, static_dir, workers=1,
+                 extra_args=None, env=None):
         self.ports = ports
         self.cert = cert
         self.err_path = os.path.join(os.path.dirname(cert), "srv-%s.err" % ports[0])
@@ -160,6 +161,8 @@ class Srv:
         args = [binary, "--bind", HOST]
         if workers is not None:
             args.extend(["--workers", str(workers)])
+        if extra_args:
+            args.extend(extra_args)
         args.extend([
             "--drain-ms", "200",
             "--cert", cert, "--key", key, "--dataset", dataset,
@@ -168,7 +171,7 @@ class Srv:
             "--port-h2c", str(ports[2]), "--port-h2", str(ports[3]),
         ])
         self.proc = subprocess.Popen(
-            args, stdout=subprocess.PIPE, stderr=self.err, env=clean_env(),
+            args, stdout=subprocess.PIPE, stderr=self.err, env=clean_env(env),
             start_new_session=True,
         )
         self._wait_ready()
@@ -720,7 +723,14 @@ def main():
     def help_ok():
         code, out, err = run_fail(binary, ["--help"])
         text = out.decode("utf-8", "replace")
-        if code != 0 or "muro-arena" not in text or "--port-h2" not in text or "--dataset" not in text:
+        if (
+            code != 0
+            or "muro-arena" not in text
+            or "--port-h2" not in text
+            or "--workers-h1" not in text
+            or "MURO_HTTP_WORKERS_H1" not in text
+            or "--dataset" not in text
+        ):
             raise Fail("exit %s out %r err %r" % (code, text[:200], err[:200]))
 
     def bad_ports():
@@ -733,8 +743,26 @@ def main():
         if b"listening" in out:
             raise Fail("listened %r" % out)
 
+    def bad_workers():
+        for name in (
+            "MURO_HTTP_WORKERS_H1",
+            "MURO_HTTP_WORKERS_TLS",
+            "MURO_HTTP_WORKERS_H2C",
+            "MURO_HTTP_WORKERS_H2",
+        ):
+            for val in ("0", "65", "-1", "abc", ""):
+                code, out, err = run_fail(binary, [], env={name: val})
+                if code != 2 or name.encode() not in err or b"listening" in out:
+                    raise Fail("env %s=%r exit %s err %r" % (name, val, code, err[:200]))
+        for flag in ("--workers-h1", "--workers-tls", "--workers-h2c", "--workers-h2"):
+            for args in ([flag], [flag, "0"], [flag, "65"], [flag, "-1"], [flag, "abc"], [flag, ""]):
+                code, out, err = run_fail(binary, args)
+                if code != 2 or flag.encode() not in err or b"listening" in out:
+                    raise Fail("flag %r exit %s err %r" % (args, code, err[:200]))
+
     check("help", help_ok)
     check("distinct ports", bad_ports)
+    check("bad per-listener workers", bad_workers)
 
     parent = tempfile.mkdtemp(prefix="arena-")
     try:
@@ -839,6 +867,67 @@ def main():
                 raise
 
         check("default workers", workers_default)
+
+        def workers_per_listener():
+            cases = [
+                (
+                    "env",
+                    None,
+                    None,
+                    {
+                        "MURO_HTTP_WORKERS": "1",
+                        "MURO_HTTP_WORKERS_H1": "2",
+                        "MURO_HTTP_WORKERS_H2": "3",
+                    },
+                    [0, 0, 2, 3],
+                ),
+                (
+                    "flags",
+                    1,
+                    ["--workers-tls", "2", "--workers-h2c", "3"],
+                    None,
+                    [0, 0, 2, 3],
+                ),
+                (
+                    "cli overrides env",
+                    1,
+                    None,
+                    {"MURO_HTTP_WORKERS_H1": "3"},
+                    [0, 0, 0, 0],
+                ),
+            ]
+            for label, w, extra, env, want_sorted in cases:
+                ports_w = [free_port() for _ in range(4)]
+                srv_w = Srv(
+                    binary, ports_w, cert, key, dataset_path, static_dir,
+                    workers=w, extra_args=extra, env=env,
+                )
+                try:
+                    deadline = time.time() + 5
+                    counts = []
+                    listeners = []
+                    while time.time() < deadline:
+                        listeners = child_pids(srv_w.proc.pid)
+                        counts = sorted(len(child_pids(lid)) for lid in listeners)
+                        if len(listeners) == 4 and counts == want_sorted:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        raise Fail(
+                            "%s: listeners %s worker children %s want %s"
+                            % (label, listeners, counts, want_sorted)
+                        )
+                    port = Port(ports_w[0], "h1", cert, use_h2=False)
+                    status, hdrs, body = port.req("GET", "/pipeline")
+                    require(status, hdrs, body, 200, b"ok")
+                    rc = srv_w.stop()
+                    if rc != 0:
+                        raise Fail("%s: SIGTERM exit %s" % (label, rc))
+                except Exception:
+                    srv_w.stop()
+                    raise
+
+        check("per-listener workers", workers_per_listener)
 
         def pid1():
             unshare = shutil.which("unshare")

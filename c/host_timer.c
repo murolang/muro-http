@@ -11,8 +11,9 @@ typedef struct Ent {
 
 struct HostTimers {
   Ent *h;
-  int *pos; /* heap index of each id, or -1 */
+  int *pos; /* heap index of each id in 0..alloc-1, or -1 */
   int n;
+  int alloc; /* allocated entries in h and pos, in 0..cap */
   int cap;
 };
 
@@ -54,19 +55,34 @@ static void sift_down(HostTimers *t, int i) {
 
 HostTimers *host_timers_open(int cap) {
   HostTimers *t;
-  int i;
   if (cap < 1) return NULL;
   t = calloc(1, sizeof *t);
   if (!t) return NULL;
-  t->h = calloc((size_t)cap, sizeof *t->h);
-  t->pos = calloc((size_t)cap, sizeof *t->pos);
-  if (!t->h || !t->pos) {
-    host_timers_close(t);
-    return NULL;
-  }
-  for (i = 0; i < cap; i++) t->pos[i] = -1;
   t->cap = cap;
   return t;
+}
+
+static int grow(HostTimers *t, int need) {
+  int ncap;
+  int i;
+  Ent *nh;
+  int *np;
+  if (need <= t->alloc) return 0;
+  ncap = t->alloc ? t->alloc : 32;
+  while (ncap < need) {
+    if (ncap > t->cap / 2) ncap = t->cap;
+    else ncap *= 2;
+  }
+  if (ncap > t->cap) ncap = t->cap;
+  nh = realloc(t->h, (size_t)ncap * sizeof *nh);
+  if (!nh) return -1;
+  t->h = nh;
+  np = realloc(t->pos, (size_t)ncap * sizeof *np);
+  if (!np) return -1;
+  t->pos = np;
+  for (i = t->alloc; i < ncap; i++) t->pos[i] = -1;
+  t->alloc = ncap;
+  return 0;
 }
 
 void host_timers_close(HostTimers *t) {
@@ -96,6 +112,7 @@ static void remove_at(HostTimers *t, int i) {
 int host_timers_push(HostTimers *t, int id, uint64_t at) {
   Ent e;
   if (!t || id < 0 || id >= t->cap || at == 0) return -1;
+  if (id >= t->alloc && grow(t, id + 1) < 0) return -1;
   if (t->pos[id] >= 0) remove_at(t, t->pos[id]);
   e.at = at;
   e.id = id;
@@ -106,12 +123,12 @@ int host_timers_push(HostTimers *t, int id, uint64_t at) {
 }
 
 void host_timers_drop(HostTimers *t, int id) {
-  if (!t || id < 0 || id >= t->cap || t->pos[id] < 0) return;
+  if (!t || id < 0 || id >= t->alloc || t->pos[id] < 0) return;
   remove_at(t, t->pos[id]);
 }
 
 int host_timers_has(const HostTimers *t, int id, uint64_t *at) {
-  if (!t || id < 0 || id >= t->cap || t->pos[id] < 0) return 0;
+  if (!t || id < 0 || id >= t->alloc || t->pos[id] < 0) return 0;
   if (at) *at = t->h[t->pos[id]].at;
   return 1;
 }

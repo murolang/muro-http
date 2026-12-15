@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.4 - 2026-12-15
+
+No breaking changes.
+
+- Connection slots in `c/host.c` are allocated on demand in
+  fixed-address chunks of 32 slots instead of upfront to `max_conn`,
+  so a worker's idle memory no longer scales with `max_conn`. Slots
+  are allocated from the lowest free index, `max_conn` remains the
+  hard limit, and chunks are freed at shutdown. The deferred-response
+  timer heap (`c/host_timer.c`) also allocates and grows its backing
+  arrays on demand up to `max_conn` on push.
+- HTTP/2 connections (TLS ALPN `h2` and cleartext prior-knowledge
+  `h2c`) free the HTTP/1.1 step session and its 64 KiB receive and
+  68 KiB send buffers once the connection switches to HTTP/2.
+- The arena example (`examples/arena/arena.c`) adds per-listener
+  worker count overrides: `MURO_HTTP_WORKERS_H1`,
+  `MURO_HTTP_WORKERS_TLS`, `MURO_HTTP_WORKERS_H2C`, and
+  `MURO_HTTP_WORKERS_H2`, and matching flags `--workers-h1`,
+  `--workers-tls`, `--workers-h2c`, and `--workers-h2` (range 1..64).
+  The default stays one worker per CPU in the affinity mask,
+  overridden for all listeners by `MURO_HTTP_WORKERS` or `--workers`.
+
 ## 0.3.3 - 2026-12-14
 
 No breaking changes.

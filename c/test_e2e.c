@@ -758,6 +758,110 @@ static void check_max_conn(void) {
   if (stop_server(pid) < 0) return;
 }
 
+/* Open more concurrent keep-alive connections than one slot chunk holds
+   (max_conn = 200), confirm connection 201 waits until a slot frees,
+   then close all 200 and reopen 200 to cover chunk growth, the cap, and
+   slot reuse. */
+static void check_slot_growth(void) {
+  enum { N = 200 };
+  pid_t pid;
+  int port = -1;
+  int fds[N];
+  int extra = -1;
+  int i;
+  struct pollfd pfd;
+  char buf[4096];
+  char body[64];
+  size_t body_n = 0;
+  size_t used = 0;
+  int status = 0;
+  int conn_close = 0;
+  int pr;
+  for (i = 0; i < N; i++) fds[i] = -1;
+  pid = start_server(20000, N, &port, NULL, NULL, NULL);
+  if (pid < 0) return;
+  for (i = 0; i < N; i++) {
+    fds[i] = dial(port);
+    used = 0;
+    body_n = 0;
+    status = 0;
+    conn_close = 0;
+    if (fds[i] < 0 || send_all(fds[i], "GET /health HTTP/1.1\r\nHost: t\r\n\r\n") < 0 ||
+        read_response(fds[i], buf, sizeof buf, 0, &used, &status, &conn_close, body, sizeof body - 1,
+                      &body_n) < 0 ||
+        status != 200 || strcmp(body, "ok") != 0 || conn_close) {
+      fail("slot-growth", "fill");
+      goto out;
+    }
+  }
+  extra = dial(port);
+  if (extra < 0 || send_all(extra, "GET /health HTTP/1.1\r\nHost: t\r\n\r\n") < 0) {
+    fail("slot-growth", "extra connect");
+    goto out;
+  }
+  pfd.fd = extra;
+  pfd.events = POLLIN;
+  pr = poll(&pfd, 1, 800);
+  if (pr < 0) fail("slot-growth", "poll");
+  if (pr > 0) fail("slot-growth", "served past cap");
+  close(fds[0]);
+  fds[0] = -1;
+  if (pr == 0) {
+    used = 0;
+    body_n = 0;
+    status = 0;
+    conn_close = 0;
+    if (read_response(extra, buf, sizeof buf, 0, &used, &status, &conn_close, body, sizeof body - 1,
+                      &body_n) < 0 ||
+        status != 200 || strcmp(body, "ok") != 0 || conn_close) {
+      fail("slot-growth", "after one close");
+      goto out;
+    }
+  }
+  close(extra);
+  extra = -1;
+  for (i = 0; i < N; i++) {
+    if (fds[i] >= 0) {
+      close(fds[i]);
+      fds[i] = -1;
+    }
+  }
+  for (i = 0; i < N; i++) {
+    fds[i] = dial(port);
+    used = 0;
+    body_n = 0;
+    status = 0;
+    conn_close = 0;
+    if (fds[i] < 0 || send_all(fds[i], "GET /health HTTP/1.1\r\nHost: t\r\n\r\n") < 0 ||
+        read_response(fds[i], buf, sizeof buf, 0, &used, &status, &conn_close, body, sizeof body - 1,
+                      &body_n) < 0 ||
+        status != 200 || strcmp(body, "ok") != 0 || conn_close) {
+      fail("slot-growth", "reopen");
+      goto out;
+    }
+  }
+  for (i = 0; i < 2; i++) {
+    int fd = i == 0 ? fds[0] : fds[N - 1];
+    used = 0;
+    body_n = 0;
+    status = 0;
+    conn_close = 0;
+    if (send_all(fd, "GET /health HTTP/1.1\r\nHost: t\r\n\r\n") < 0 ||
+        read_response(fd, buf, sizeof buf, 0, &used, &status, &conn_close, body, sizeof body - 1,
+                      &body_n) < 0 ||
+        status != 200 || strcmp(body, "ok") != 0 || conn_close) {
+      fail("slot-growth", "reuse keepalive");
+      goto out;
+    }
+  }
+out:
+  if (extra >= 0) close(extra);
+  for (i = 0; i < N; i++) {
+    if (fds[i] >= 0) close(fds[i]);
+  }
+  (void)stop_server(pid);
+}
+
 static const char health_keep[] =
     "HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
     "Connection: keep-alive\r\nContent-Length: 2\r\n"
@@ -1769,6 +1873,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   check_max_conn();
+  check_slot_growth();
   check_partial_send();
   check_interleaved();
   check_abort_write();

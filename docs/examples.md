@@ -222,14 +222,20 @@ and a `POST` adds an integer body), `GET /pipeline`, `POST /echo`,
 HTTP/1.1 client on that port is unchanged.
 
 Flags are `--base-port` (N through N+3), `--port-h1`, `--port-tls`,
-`--port-h2c`, `--port-h2`, `--cert`, `--key`, `--dataset`, and
+`--port-h2c`, `--port-h2`, `--workers-h1`, `--workers-tls`,
+`--workers-h2c`, `--workers-h2`, `--cert`, `--key`, `--dataset`, and
 `--static-dir`, plus the usual host flags. Defaults are those ports,
 `/certs/server.crt`, `/certs/server.key`, `/data/dataset.json`,
 `/data/static`, and bind `0.0.0.0`. The same values are
 `MURO_HTTP_BASE_PORT`, `MURO_HTTP_PORT_H1`, `MURO_HTTP_PORT_TLS`,
-`MURO_HTTP_PORT_H2C`, `MURO_HTTP_PORT_H2`, `MURO_HTTP_TLS_CERT`,
-`MURO_HTTP_TLS_KEY`, `MURO_HTTP_DATASET`, and `MURO_HTTP_STATIC_DIR`.
-Workers default to one per CPU in the affinity mask, capped at 64.
+`MURO_HTTP_PORT_H2C`, `MURO_HTTP_PORT_H2`, `MURO_HTTP_WORKERS_H1`,
+`MURO_HTTP_WORKERS_TLS`, `MURO_HTTP_WORKERS_H2C`,
+`MURO_HTTP_WORKERS_H2`, `MURO_HTTP_TLS_CERT`, `MURO_HTTP_TLS_KEY`,
+`MURO_HTTP_DATASET`, and `MURO_HTTP_STATIC_DIR`.
+Workers default to one per CPU in the affinity mask, capped at 64,
+overridden for all listeners by `MURO_HTTP_WORKERS` or `--workers`,
+and per listener by `MURO_HTTP_WORKERS_{H1,TLS,H2C,H2}` or
+`--workers-{h1,tls,h2c,h2}` (range 1..64).
 `max-connections` defaults to 1024 per worker. `--gzip` does not
 turn gzip on for the HTTP/1.1 TLS port. Gzip encodes a buffered
 `/json` body when the client sends `Accept-Encoding: gzip`. A
