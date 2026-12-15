@@ -3657,12 +3657,6 @@ def le-step : evidence Π (a : Nat) → Π (b : Nat) → Π (ab : Le a b) → Le
             | 0 => λ (ab : Empty) → matchEmpty ab motive (λ _ → Le a1 0)
             | suc b1 => λ (ab : Le a1 b1) → le-step a1 b1 ab
 
-def le-plus-left : evidence Π (n : Nat) → Π (k : Nat) → Le k (plus n k) :=
-  λ (n : Nat) →
-    match n motive (λ (x : Nat) → Π (k : Nat) → Le k (plus x k))
-      | 0 => λ (k : Nat) → le-refl k
-      | suc n1 => λ (k : Nat) → le-step k (plus n1 k) (le-plus-left n1 k)
-
 -- §4.1 on Nat: name, value, and the overhead.
 def entryOctetsNat : spec Π (n : Nat) → Π (v : Nat) → Nat :=
   λ (n : Nat) → λ (v : Nat) → plus n (plus v 32)
@@ -3671,7 +3665,7 @@ def entryOctetsNat : spec Π (n : Nat) → Π (v : Nat) → Nat :=
 -- octets never holds more than ringSlots cap entries.
 def entry-overhead : evidence Π (n : Nat) → Π (v : Nat) → Le 32 (entryOctetsNat n v) :=
   λ (n : Nat) → λ (v : Nat) →
-    le-trans 32 (plus v 32) (plus n (plus v 32)) (le-plus-left v 32) (le-plus-left n (plus v 32))
+    le-trans 32 (plus v 32) (plus n (plus v 32)) (le-plus-right v 32) (le-plus-right n (plus v 32))
 
 -- Evicting never grows the table.
 def evict-shrinks : evidence Π (used : Nat) → Π (e : Nat) → Le (minus used e) used :=
