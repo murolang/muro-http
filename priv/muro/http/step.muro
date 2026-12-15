@@ -631,6 +631,17 @@ def keepV10 : run Π (+ v10 : Bool) → Π (+ st : HSt) → Keep :=
             | true => keep-no
             | false => keep-yes)
 
+-- reqBad with the method code and the HTTP/1.0 test already bound.
+-- Absolute-form runs only when the target starts with 'h' or 'H'.
+-- formBad is that check: a bad "http://" / "https://" URI, any
+-- absolute-form CONNECT, or "http:" / "https:" without "//" on a
+-- method other than CONNECT.
+def heBad : run Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
+  λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ st : HSt) → λ (+ s : Slice) →
+    match (absLead (rawTarget s)) motive (λ _ → Bool)
+      | true => or (u64eq m (toU64 2)) (or (teBadSt st) (or (hostBadV10 v10 st) (formBad s)))
+      | false => or (u64eq m (toU64 2)) (or (teBadSt st) (hostBadV10 v10 st))
+
 -- statusOfAt from request.muro, arm for arm, with he, m, and v10
 -- passed in. status-he-* below check it against statusOfAt.
 def statusHe : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Status :=
@@ -647,7 +658,7 @@ def statusHe : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v10 : Bool) → 
                         | true =>
                             (match (and (headersOkSt st) (headOkHe he s)) motive (λ _ → Status)
                               | true =>
-                                  (match (or (u64eq m (toU64 2)) (or (teBadSt st) (hostBadV10 v10 st))) motive (λ _ → Status)
+                                  (match (heBad m v10 st s) motive (λ _ → Status)
                                     | true => status-malformed
                                     | false =>
                                         (match (teUnkSt st) motive (λ _ → Status)
@@ -2021,6 +2032,10 @@ def status-he-drip-full-at : evidence {statusHe (headerEnd dripFull) (methodCode
 def status-he-name-space : evidence {statusHe (headerEnd b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (methodCode b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (spanEq (versionTok b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"HTTP/1.0") (toU64 0) (scan b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n" ≡ statusOfAt (toU64 0) (scan b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n" : Status} := refl
 
 def status-he-name-space-at : evidence {statusHe (headerEnd b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (methodCode b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (spanEq (versionTok b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"HTTP/1.0") (rememberEnd (toU64 0) b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (scan b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n" ≡ statusOfAt (rememberEnd (toU64 0) b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") (scan b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n") b"GET / HTTP/1.1\r\nHo st: h\r\n\r\n" : Status} := refl
+
+def status-he-abs : evidence {statusHe (headerEnd b"GET http://h/a HTTP/1.1\r\nHost: t\r\n\r\n") (methodCode b"GET http://h/a HTTP/1.1\r\nHost: t\r\n\r\n") (spanEq (versionTok b"GET http://h/a HTTP/1.1\r\nHost: t\r\n\r\n") b"HTTP/1.0") (toU64 0) (scan b"GET http://h/a HTTP/1.1\r\nHost: t\r\n\r\n") b"GET http://h/a HTTP/1.1\r\nHost: t\r\n\r\n" ≡ statusOfAt (toU64 0) (scan b"GET http://h/a HTTP/1.1\r\nHost: t\r\n\r\n") b"GET http://h/a HTTP/1.1\r\nHost: t\r\n\r\n" : Status} := refl
+
+def status-he-abs-bad : evidence {statusHe (headerEnd b"GET http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n") (methodCode b"GET http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n") (spanEq (versionTok b"GET http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n") b"HTTP/1.0") (toU64 0) (scan b"GET http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n") b"GET http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n" ≡ statusOfAt (toU64 0) (scan b"GET http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n") b"GET http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n" : Status} := refl
 
 -- onBufV runs on the mark clock. stamp puts the adapter clock back.
 -- A read that waits arms now+idle, or keeps a carried deadline. A

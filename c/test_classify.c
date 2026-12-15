@@ -126,6 +126,34 @@ static void expect_header(const char *name, const char *raw) {
   if (miss.n != 0 || points_at(miss.p, s)) bad(name, "missing header");
 }
 
+static void expect_abs(const char *name, const char *raw, const char *path, const char *query,
+                       const char *target, const char *host, int host_field) {
+  muro__slice s = of(raw);
+  muro__slice v;
+  muro_http_reset();
+  v = pathView(s);
+  if (!same(v, path) || !inside(v, s) || muro_http_allocs() != 0) bad(name, "path");
+  muro_http_reset();
+  v = queryView(s);
+  if (query[0] == 0) {
+    if (v.n != 0) bad(name, "query");
+  } else if (!same(v, query) || !inside(v, s)) {
+    bad(name, "query");
+  }
+  muro_http_reset();
+  v = targetView(s);
+  if (!same(v, target) || !inside(v, s) || muro_http_allocs() != 0) bad(name, "target");
+  muro_http_reset();
+  v = findHeader(s, of("host"));
+  if (!same(v, host) || !inside(v, s) || muro_http_allocs() != 0) bad(name, "find host");
+  if (!host_field) return;
+  muro_http_reset();
+  v = headerValue(s, 0);
+  if (!same(v, host) || !inside(v, s)) bad(name, "header value");
+  muro_http_reset();
+  if (!same(headerName(s, 0), "Host")) bad(name, "header name");
+}
+
 int main(void) {
   unsigned long health_allocs;
   unsigned long post_allocs;
@@ -151,6 +179,84 @@ int main(void) {
   classify_of("host-empty-10", "GET / HTTP/1.0\r\nHost: \r\n\r\n", ST_OK, 1, K_NO);
   classify_of("host-empty-abs", "GET http://t/ HTTP/1.1\r\nHost: \r\n\r\n", ST_OK, 1, K_YES);
   classify_of("host-empty-star", "OPTIONS * HTTP/1.1\r\nHost: \r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-https", "GET https://h/a?x=1 HTTP/1.1\r\nHost: other\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-upper", "GET HTTP://h/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-empty", "GET http://h HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-q", "GET http://h?x=1 HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-v6", "GET http://[::1]:80/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-port0", "GET http://h:0/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-port-max", "GET http://h:65535/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-port-lead", "GET http://h:00080/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-pct-at", "GET http://h%40x/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-at-path", "GET http://h/a@b HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-ftp", "GET ftp://h/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-httpx", "GET httpx://h/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-10", "GET http://h/a HTTP/1.0\r\n\r\n", ST_OK, 1, K_NO);
+  classify_of("abs-10-disagree", "GET http://h/a HTTP/1.0\r\nHost: other\r\n\r\n", ST_OK, 1, K_NO);
+  classify_of("abs-empty-port", "GET http://h:/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-empty-port-v6", "GET http://[::1]:/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1,
+              K_YES);
+  classify_of("abs-user", "GET http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("abs-empty-auth", "GET http:///a HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("abs-noscheme-auth", "GET http:/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("abs-opaque", "GET http:h HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("abs-bare", "GET http:// HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("abs-port-hi", "GET http://h:65536/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("abs-port-wide", "GET http://h:99999/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("abs-hash", "GET http://h/a#b HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("abs-bad-byte", "GET http://h|x/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("abs-trace", "TRACE http://h/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("abs-trace-bad", "TRACE http://u@h/a HTTP/1.1\r\nHost: t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("origin-hash", "GET /a#b HTTP/1.1\r\nHost: t\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("host-port-wide", "GET / HTTP/1.1\r\nHost: h:99999\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("connect-auth", "CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("connect-http", "CONNECT http:80 HTTP/1.1\r\nHost: http:80\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("connect-https", "CONNECT https:443 HTTP/1.1\r\nHost: https:443\r\n\r\n", ST_OK, 1,
+              K_YES);
+  classify_of("connect-HTTP", "CONNECT HTTP:80 HTTP/1.1\r\nHost: HTTP:80\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("connect-abs", "CONNECT http://h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n", ST_BAD, 0, 0);
+  expect_abs("abs-views", "GET http://other:9/a?x=1 HTTP/1.1\r\nHost: t\r\n\r\n", "/a", "x=1",
+             "/a?x=1", "other:9", 1);
+  expect_abs("abs-empty-views", "GET HTTP://h HTTP/1.1\r\nHost: t\r\n\r\n", "/", "", "/", "h", 1);
+  expect_abs("abs-q-views", "GET http://h?x=1 HTTP/1.1\r\nHost: t\r\n\r\n", "/", "x=1", "?x=1", "h",
+             1);
+  expect_abs("abs-trail-q", "GET http://h/a? HTTP/1.1\r\nHost: t\r\n\r\n", "/a", "", "/a?", "h", 1);
+  expect_abs("abs-v6-views", "GET http://[::1]/a HTTP/1.1\r\nHost: t\r\n\r\n", "/a", "", "/a",
+             "[::1]", 1);
+  expect_abs("abs-10-views", "GET http://h/a HTTP/1.0\r\n\r\n", "/a", "", "/a", "h", 0);
+  expect_abs("abs-10-disagree", "GET http://h/a HTTP/1.0\r\nHost: other\r\n\r\n", "/a", "", "/a",
+             "h", 1);
+  expect_abs("abs-empty-port", "GET http://h:/a HTTP/1.1\r\nHost: t\r\n\r\n", "/a", "", "/a", "h",
+             1);
+  expect_abs("abs-empty-port-v6", "GET http://[::1]:/a HTTP/1.1\r\nHost: t\r\n\r\n", "/a", "", "/a",
+             "[::1]", 1);
+  {
+    const char *raws[] = {
+        "CONNECT http:80 HTTP/1.1\r\nHost: http:80\r\n\r\n",
+        "CONNECT https:443 HTTP/1.1\r\nHost: https:443\r\n\r\n",
+        "CONNECT HTTP:80 HTTP/1.1\r\nHost: HTTP:80\r\n\r\n",
+        "CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n",
+        "OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n",
+    };
+    const char *targets[] = {"http:80", "https:443", "HTTP:80", "h:443", "*"};
+    const char *names[] = {"connect-http", "connect-https", "connect-HTTP", "connect-h",
+                           "opt-star"};
+    int i;
+    for (i = 0; i < 5; i++) {
+      muro__slice s = of(raws[i]);
+      muro__slice v;
+      muro_http_reset();
+      v = targetView(s);
+      if (!same(v, targets[i]) || !inside(v, s) || muro_http_allocs() != 0) bad(names[i], "target");
+    }
+  }
+  {
+    muro__slice ftp = of("GET ftp://t/a HTTP/1.1\r\nHost: t\r\n\r\n");
+    muro_http_reset();
+    if (!same(pathView(ftp), "ftp://t/a") || !inside(pathView(ftp), ftp)) bad("abs-ftp", "path");
+    muro_http_reset();
+    if (!same(findHeader(ftp, of("host")), "t")) bad("abs-ftp", "host");
+  }
   classify_of("host-comma", "GET / HTTP/1.1\r\nHost: t, u\r\n\r\n", ST_BAD, 0, 0);
   classify_of("host-port", "GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n", ST_OK, 1, K_YES);
   classify_of("host-v6", "GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n", ST_OK, 1, K_YES);

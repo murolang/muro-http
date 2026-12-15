@@ -559,6 +559,9 @@ static int build_router(void) {
 
 static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   (void)user;
+  /* Absolute-form is already path and query. A target that still
+     does not start with '/' is not a route. OPTIONS * is answered
+     before this handler. */
   if (!req->target.p || req->target.n == 0 || req->target.p[0] != '/')
     return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
   return muro_http_router_serve(req, resp, g_router);

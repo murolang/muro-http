@@ -36,13 +36,17 @@ typedef struct MuroHttpMatch {
 } MuroHttpMatch;
 
 /* Request slices point at the connection receive buffer, except a
-   decoded chunked body: that body is a side buffer, freed when the
-   connection finishes the response. The receive buffer stays live
-   while the host frames the response, which is after the handler
-   returns. A slice into the handler's own stack does not. buf is
-   the request span the image accepted. A streamed body leaves
-   body.n at 0 and sets body_in. match is appended so a handler that
-   does not use the router still sees NULL after a zeroed request. */
+   decoded chunked body and one absolute-form target. The chunked
+   body is a side buffer, freed when the connection finishes the
+   response. An absolute-form URI with an empty path and a query is
+   not one contiguous slice: the host joins '/' and that query into
+   abs_buf, freed on the next reset. Other slices stay in the
+   receive buffer. The receive buffer stays live while the host
+   frames the response, which is after the handler returns. A slice
+   into the handler's own stack does not. buf is the request span
+   the image accepted. A streamed body leaves body.n at 0 and sets
+   body_in. match is appended so a handler that does not use the
+   router still sees NULL after a zeroed request. */
 typedef struct MuroHttpBody MuroHttpBody;
 
 typedef struct MuroHttpRequest {
@@ -70,7 +74,11 @@ int muro_http_body_read(MuroHttpBody *body, uint8_t *dst, size_t cap);
 
 /* header_at and header_find return 1 when the header is present.
    An empty value is present and has n == 0. A missing header returns
-   0. Names are compared without regard to ASCII case. */
+   0. Names are compared without regard to ASCII case. On absolute-form,
+   the value of a Host field, and header_find of Host, are the URI
+   authority. header_find of Host returns that authority even when the
+   field is absent. header_at does not invent a Host row. A malformed
+   absolute-form request does not replace Host. */
 size_t muro_http_header_count(const MuroHttpRequest *req);
 int muro_http_header_at(const MuroHttpRequest *req, size_t index, MuroHttpSlice *name,
                         MuroHttpSlice *value);
