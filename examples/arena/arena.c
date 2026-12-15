@@ -4,6 +4,9 @@
    8082 is cleartext HTTP/2 prior knowledge only, with gzip.
    8081 is TLS with ALPN http/1.1 only and gzip off.
    8443 is TLS with ALPN h2 then http/1.1 and gzip on.
+   Workers default to one per CPU in the affinity mask, overridden
+   globally by MURO_HTTP_WORKERS / --workers and per listener by
+   MURO_HTTP_WORKERS_{H1,TLS,H2C,H2} / --workers-{h1,tls,h2c,h2}.
    Every route is registered on the router. No middleware is
    registered. A request still enters muro_http_router_serve.
    GET /delay/{ms} defers its response with MuroHttpResponse.delay_ms,
@@ -81,6 +84,7 @@ typedef struct EchoSlot {
 static EchoSlot g_echo[ECHO_SLOTS];
 
 static int g_ports[4];
+static int g_workers[4];
 static const int g_gzip[4] = {1, 0, 1, 1};
 static const int g_tls[4] = {0, 1, 0, 2};
 static int g_child_index;
@@ -109,6 +113,10 @@ static void usage(FILE *out) {
         "  --max-body N           body cap in bytes. default 8388608\n"
         "  --drain-ms N           SIGINT/SIGTERM drain. default 1000\n"
         "  --workers N            processes per listener. default one per CPU, max 64\n"
+        "  --workers-h1 N         processes for --port-h1 (1..64)\n"
+        "  --workers-tls N        processes for --port-tls (1..64)\n"
+        "  --workers-h2c N        processes for --port-h2c (1..64)\n"
+        "  --workers-h2 N         processes for --port-h2 (1..64)\n"
         "  --h2-max-streams N     HTTP/2 concurrent streams. default 100, max 256\n"
         "  --wait NAME            poll, kqueue, or epoll. default is native\n"
         "  --tls-cert PEM         same as --cert\n"
@@ -118,14 +126,17 @@ static void usage(FILE *out) {
         "\n"
         "The same names work as MURO_HTTP_BASE_PORT, MURO_HTTP_PORT_H1,\n"
         "MURO_HTTP_PORT_TLS, MURO_HTTP_PORT_H2C, MURO_HTTP_PORT_H2,\n"
-        "MURO_HTTP_DATASET, MURO_HTTP_STATIC_DIR, MURO_HTTP_TLS_CERT, and\n"
-        "MURO_HTTP_TLS_KEY. --port is not used.\n"
+        "MURO_HTTP_WORKERS_H1, MURO_HTTP_WORKERS_TLS, MURO_HTTP_WORKERS_H2C,\n"
+        "MURO_HTTP_WORKERS_H2, MURO_HTTP_DATASET, MURO_HTTP_STATIC_DIR,\n"
+        "MURO_HTTP_TLS_CERT, and MURO_HTTP_TLS_KEY. --port is not used.\n"
         "Gzip is on for the plaintext ports and the HTTP/2 TLS port, and\n"
         "off for the HTTP/1.1 TLS port. --gzip does not change that.\n"
         "The level is a libdeflate level when the binary is built with\n"
         "libdeflate, and a zlib level otherwise.\n"
-        "Workers default to the CPU count in the affinity mask, then\n"
-        "MURO_HTTP_WORKERS or --workers, and never above 64.\n"
+        "Workers default to the CPU count in the affinity mask, overridden\n"
+        "for all listeners by MURO_HTTP_WORKERS or --workers, and per\n"
+        "listener by MURO_HTTP_WORKERS_{H1,TLS,H2C,H2} or\n"
+        "--workers-{h1,tls,h2c,h2}, in 1..64.\n"
         "Each port is its own process group. SIGINT and SIGTERM stop every\n"
         "group. If one listener exits on its own, the others are stopped\n"
         "and this process exits non-zero.\n"
@@ -607,6 +618,27 @@ static int env_port(const char *name, int *slot) {
   return 0;
 }
 
+static int parse_workers(const char *s, int *out) {
+  char *end = NULL;
+  long v;
+  if (!s || !s[0]) return -1;
+  errno = 0;
+  v = strtol(s, &end, 10);
+  if (errno || !end || *end || v < 1 || v > WORKER_CAP) return -1;
+  *out = (int)v;
+  return 0;
+}
+
+static int env_workers(const char *name, int *slot) {
+  const char *v = getenv(name);
+  if (!v) return 0;
+  if (parse_workers(v, slot) < 0) {
+    fprintf(stderr, "%s: bad %s\n", NAME, name);
+    return -1;
+  }
+  return 0;
+}
+
 static int take_path(int *index, int argc, char **argv, const char *flag, const char **dst) {
   if (*index + 1 >= argc || !argv[*index + 1] || !argv[*index + 1][0]) {
     fprintf(stderr, "%s: %s needs a value\n", NAME, flag);
@@ -697,6 +729,7 @@ static void child_cleanup(void) {
 static int run_listener(MuroHttpConfig cfg, int index) {
   int rc;
   cfg.port = g_ports[index];
+  cfg.workers = g_workers[index];
   cfg.gzip = g_gzip[index];
   cfg.name = NAME;
   cfg.transport = NULL;
@@ -778,7 +811,6 @@ int main(int argc, char **argv) {
   struct sigaction sa;
   int i;
   int rc;
-  int saw_workers = 0;
 
   for (i = 1; i < argc; i++) {
     if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -791,13 +823,23 @@ int main(int argc, char **argv) {
   g_ports[1] = PORT_TLS_DEFAULT;
   g_ports[2] = PORT_H2C_DEFAULT;
   g_ports[3] = PORT_H2_DEFAULT;
+  {
+    int def_w = cpu_count();
+    for (i = 0; i < 4; i++) g_workers[i] = def_w;
+  }
 
   muro_http_config_init(&cfg);
   cfg.name = NAME;
   cfg.workers = 0;
   cfg.max_conn = 1024;
   if (muro_http_config_env(&cfg) < 0) return 2;
-  if (cfg.workers != 0) saw_workers = 1;
+  if (cfg.workers != 0) {
+    for (i = 0; i < 4; i++) g_workers[i] = cfg.workers;
+  }
+  if (env_workers("MURO_HTTP_WORKERS_H1", &g_workers[0]) < 0) return 2;
+  if (env_workers("MURO_HTTP_WORKERS_TLS", &g_workers[1]) < 0) return 2;
+  if (env_workers("MURO_HTTP_WORKERS_H2C", &g_workers[2]) < 0) return 2;
+  if (env_workers("MURO_HTTP_WORKERS_H2", &g_workers[3]) < 0) return 2;
 
   env = getenv("MURO_HTTP_BASE_PORT");
   if (env) {
@@ -869,6 +911,21 @@ int main(int argc, char **argv) {
       i++;
       continue;
     }
+    if (strcmp(a, "--workers-h1") == 0 || strcmp(a, "--workers-tls") == 0 ||
+        strcmp(a, "--workers-h2c") == 0 || strcmp(a, "--workers-h2") == 0) {
+      int slot = 3;
+      int w = 0;
+      if (strcmp(a, "--workers-h1") == 0) slot = 0;
+      else if (strcmp(a, "--workers-tls") == 0) slot = 1;
+      else if (strcmp(a, "--workers-h2c") == 0) slot = 2;
+      if (i + 1 >= argc || parse_workers(argv[i + 1], &w) < 0) {
+        fprintf(stderr, "%s: bad %s\n", NAME, a);
+        return 2;
+      }
+      g_workers[slot] = w;
+      i++;
+      continue;
+    }
     rc = muro_http_config_arg(&cfg, &i, argc, argv);
     if (rc == 2) {
       usage(stdout);
@@ -876,7 +933,10 @@ int main(int argc, char **argv) {
     }
     if (rc < 0) return 2;
     if (rc == 1) {
-      if (strcmp(a, "--workers") == 0) saw_workers = 1;
+      if (strcmp(a, "--workers") == 0) {
+        int j;
+        for (j = 0; j < 4; j++) g_workers[j] = cfg.workers;
+      }
       continue;
     }
     fprintf(stderr, "%s: unknown argument %s\n", NAME, a);
@@ -884,9 +944,10 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  if (!saw_workers) cfg.workers = cpu_count();
-  if (cfg.workers < 1) cfg.workers = 1;
-  if (cfg.workers > WORKER_CAP) cfg.workers = WORKER_CAP;
+  for (i = 0; i < 4; i++) {
+    if (g_workers[i] < 1) g_workers[i] = 1;
+    if (g_workers[i] > WORKER_CAP) g_workers[i] = WORKER_CAP;
+  }
   if (!cfg.bind_host) cfg.bind_host = "0.0.0.0";
   if (!cfg.tls_cert) cfg.tls_cert = CERT_DEFAULT;
   if (!cfg.tls_key) cfg.tls_key = KEY_DEFAULT;
