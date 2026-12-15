@@ -51,6 +51,8 @@
 enum {
   IN_CAP = 65536,
   OUT_CAP = 69632,
+  /* Connection slots grow on demand in fixed-address chunks. */
+  SLOT_CHUNK = 32,
   /* Cleartext connection: the preface is not decided yet. */
   APP_PROBE = 3,
   /* Plain TCP, after the upgrade request left the HTTP/1.1 step. */
@@ -129,6 +131,7 @@ static const char *cfg_name(const MuroHttpConfig *cfg) {
 
 typedef struct Slot {
   int fd;
+  int idx; /* stable index in 0..max_conn-1; preserved across resets */
   int used;
   int want_read;
   int want_write;
@@ -187,7 +190,9 @@ typedef struct Slot {
 
 typedef struct Server {
   HostPoll *pq;
-  Slot *slots;
+  Slot **slot_chunks;
+  int nchunks;  /* ceil(max_conn / SLOT_CHUNK) */
+  int slot_cap; /* allocated slots, in 0..max_conn */
   int max_conn;
   int nconn;
   int listen_fd;
@@ -358,6 +363,47 @@ static int set_int(int fd, int level, int opt, int value) {
   return setsockopt(fd, level, opt, &value, sizeof value);
 }
 
+/* Fixed-address slot lookup. Chunks are allocated sequentially on
+   demand and never moved, so pointers held by the step, body reader,
+   and handlers stay valid for the life of the worker. */
+static Slot *slot_at(const Server *sv, int i) {
+  assert(i >= 0 && i < sv->slot_cap);
+  return &sv->slot_chunks[i / SLOT_CHUNK][i % SLOT_CHUNK];
+}
+
+static void slot_reset(Slot *s) {
+  int idx = s->idx;
+  memset(s, 0, sizeof *s);
+  s->fd = -1;
+  s->idx = idx;
+}
+
+/* Append the next chunk when every allocated slot is in use.
+   Returns the first slot of the new chunk, or NULL at the cap or OOM. */
+static Slot *slot_grow(Server *sv) {
+  int c;
+  int base;
+  int len;
+  int j;
+  Slot *chunk;
+  if (sv->slot_cap >= sv->max_conn) return NULL;
+  assert(sv->slot_cap % SLOT_CHUNK == 0);
+  c = sv->slot_cap / SLOT_CHUNK;
+  assert(c >= 0 && c < sv->nchunks && sv->slot_chunks[c] == NULL);
+  base = sv->slot_cap;
+  len = sv->max_conn - base;
+  if (len > SLOT_CHUNK) len = SLOT_CHUNK;
+  chunk = calloc((size_t)len, sizeof(Slot));
+  if (!chunk) return NULL;
+  for (j = 0; j < len; j++) {
+    chunk[j].fd = -1;
+    chunk[j].idx = base + j;
+  }
+  sv->slot_chunks[c] = chunk;
+  sv->slot_cap = base + len;
+  return &chunk[0];
+}
+
 /* Plain TCP is read(2) and write(2) on the fd. A transport (TLS)
    maps its own retries to EAGAIN. */
 static ssize_t slot_read(const Server *sv, Slot *s, uint8_t *p, size_t n) {
@@ -503,7 +549,7 @@ static void close_slot(Server *sv, Slot *s) {
   if (sv->write_fail_after > 0 && sv->writes_ok >= sv->write_fail_after) sv->write_fail_after = 0;
   /* A held response must not leave before its time, so a held slot
      closes without a status. Its deadline is dropped. */
-  if (s->hold_at) host_timers_drop(sv->holds, (int)(s - sv->slots));
+  if (s->hold_at) host_timers_drop(sv->holds, s->idx);
   /* An HTTP/2 or WebSocket socket must not receive an HTTP/1.1 status line. */
   if (s->app != 2 && s->app != APP_WS && !s->hold_at) status_before_close(sv, s);
   free(s->hold_close);
@@ -529,8 +575,7 @@ static void close_slot(Server *sv, Slot *s) {
   host_in_close(&s->hin);
   free(s->step.in);
   free(s->step.out);
-  memset(s, 0, sizeof *s);
-  s->fd = -1;
+  slot_reset(s);
   if (sv->nconn > 0) sv->nconn -= 1;
   (void)sync_listen(sv);
 }
@@ -1263,7 +1308,7 @@ static int h1_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *
     if (now > UINT64_MAX - 1 - d) at = UINT64_MAX;
     else at = now + d + 1;
   }
-  if (host_timers_push(sv->holds, (int)(s - sv->slots), at) < 0) {
+  if (host_timers_push(sv->holds, s->idx, at) < 0) {
     fprintf(stderr, "%s: hold failed\n", sv->name);
     return -1;
   }
@@ -1907,7 +1952,9 @@ static void release_hold(Server *sv, Slot *s) {
 static void release_due(Server *sv, uint64_t now) {
   int id;
   while ((id = host_timers_pop_due(sv->holds, now)) >= 0) {
-    Slot *s = &sv->slots[id];
+    Slot *s;
+    if (id >= sv->slot_cap) continue;
+    s = slot_at(sv, id);
     if (!s->used || !s->hold_at) continue;
     release_hold(sv, s);
   }
@@ -2078,24 +2125,32 @@ static int adopt_fd(Server *sv, int fd) {
     return 1;
   }
 #endif
-  for (i = 0; i < sv->max_conn; i++) {
-    if (!sv->slots[i].used) {
-      s = &sv->slots[i];
+  for (i = 0; i < sv->slot_cap; i++) {
+    Slot *cand = slot_at(sv, i);
+    if (!cand->used) {
+      s = cand;
       break;
     }
   }
   if (!s) {
-    close(fd);
-    return -1;
+    if (sv->slot_cap >= sv->max_conn) {
+      close(fd);
+      return -1;
+    }
+    s = slot_grow(sv);
+    if (!s) {
+      close(fd);
+      fprintf(stderr, "%s: connection setup failed\n", sv->name);
+      return -1;
+    }
   }
-  memset(s, 0, sizeof *s);
+  slot_reset(s);
   s->fd = fd;
   if (sv->xt) {
     s->xc = sv->xt->open(sv->xt, fd);
     if (!s->xc) {
       close(fd);
-      memset(s, 0, sizeof *s);
-      s->fd = -1;
+      slot_reset(s);
       fprintf(stderr, "%s: transport setup failed\n", sv->name);
       return 1;
     }
@@ -2107,8 +2162,7 @@ static int adopt_fd(Server *sv, int fd) {
     free(outb);
     if (s->xc) sv->xt->close(s->xc);
     close(fd);
-    memset(s, 0, sizeof *s);
-    s->fd = -1;
+    slot_reset(s);
     fprintf(stderr, "%s: connection setup failed\n", sv->name);
     return -1;
   }
@@ -2263,8 +2317,9 @@ static void accept_some(Server *sv) {
 static Slot *find_slot(Server *sv, int fd) {
   int i;
   if (fd < 0) return NULL;
-  for (i = 0; i < sv->max_conn; i++) {
-    if (sv->slots[i].used && sv->slots[i].fd == fd) return &sv->slots[i];
+  for (i = 0; i < sv->slot_cap; i++) {
+    Slot *s = slot_at(sv, i);
+    if (s->used && s->fd == fd) return s;
   }
   return NULL;
 }
@@ -2275,8 +2330,8 @@ static void arm_soonest(Server *sv) {
   unsigned ms;
   int i;
   int any = 0;
-  for (i = 0; i < sv->max_conn; i++) {
-    Slot *s = &sv->slots[i];
+  for (i = 0; i < sv->slot_cap; i++) {
+    Slot *s = slot_at(sv, i);
     if (!s->used || s->deadline == 0) continue;
     if (s->hold_at && !tail_owed(s)) continue;
     if (!any || s->deadline < soon) {
@@ -2741,8 +2796,10 @@ static int slot_idle(Slot *s) {
 
 static void close_idles(Server *sv) {
   int i;
-  for (i = 0; i < sv->max_conn; i++) {
-    if (slot_idle(&sv->slots[i])) close_slot(sv, &sv->slots[i]);
+  int cap = sv->slot_cap;
+  for (i = 0; i < cap; i++) {
+    Slot *s = slot_at(sv, i);
+    if (slot_idle(s)) close_slot(sv, s);
   }
 }
 
@@ -2787,9 +2844,10 @@ static int fd_skipped(int fd) {
 static void read_pending(Server *sv) {
   for (;;) {
     int again = 0;
+    int cap = sv->slot_cap;
     int i;
-    for (i = 0; i < sv->max_conn && !sv->fatal; i++) {
-      Slot *s = &sv->slots[i];
+    for (i = 0; i < cap && !sv->fatal; i++) {
+      Slot *s = slot_at(sv, i);
       if (!s->used || !s->xc || !s->want_read || s->hold_at || fd_skipped(s->fd)) continue;
       /* A WANT_WRITE read must wait for the socket. Skipping it
          here is defense if pending is wrong and would otherwise
@@ -2801,6 +2859,7 @@ static void read_pending(Server *sv) {
           !sv->xt->read_wants_write(s->xc) && sv->xt->pending(s->xc))
         again = 1;
     }
+    if (!sv->fatal && sv->slot_cap > cap) again = 1;
     if (!again) return;
   }
 }
@@ -2929,10 +2988,13 @@ int host_io_once(int watch_fd) {
       saw_body = 1;
     if (evs[i].timer) {
       uint64_t now = host_poll_now_ms();
+      int cap;
       int k;
       sv->armed_deadline = 0;
       release_due(sv, now);
-      for (k = 0; k < sv->max_conn; k++) on_tick(sv, &sv->slots[k], now);
+      /* Any slot added during on_tick has a fresh deadline past now. */
+      cap = sv->slot_cap;
+      for (k = 0; k < cap; k++) on_tick(sv, slot_at(sv, k), now);
       continue;
     }
     if (fd_skipped(evs[i].fd)) continue;
@@ -3037,14 +3099,12 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
       return -2;
     }
   }
-  sv.slots = calloc((size_t)cfg->max_conn, sizeof(Slot));
+  sv.nchunks = (cfg->max_conn + SLOT_CHUNK - 1) / SLOT_CHUNK;
+  sv.slot_chunks = calloc((size_t)sv.nchunks, sizeof(Slot *));
+  sv.slot_cap = 0;
   sv.holds = host_timers_open(cfg->max_conn);
   sv.pq = host_poll_open();
-  if (sv.slots) {
-    int i;
-    for (i = 0; i < sv.max_conn; i++) sv.slots[i].fd = -1;
-  }
-  if (!sv.slots || !sv.pq || !sv.holds) {
+  if (!sv.slot_chunks || !sv.pq || !sv.holds) {
     fprintf(stderr, "%s: setup failed\n", sv.name);
     rc = -1;
     goto out;
@@ -3138,10 +3198,13 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
       if (sv.fatal) break;
       if (evs[i].timer) {
         uint64_t now = host_poll_now_ms();
+        int cap;
         int k;
         sv.armed_deadline = 0;
         release_due(&sv, now);
-        for (k = 0; k < sv.max_conn; k++) on_tick(&sv, &sv.slots[k], now);
+        /* Any slot added during on_tick has a fresh deadline past now. */
+        cap = sv.slot_cap;
+        for (k = 0; k < cap; k++) on_tick(&sv, slot_at(&sv, k), now);
         continue;
       }
       if (evs[i].fd == sv.wake_r) {
@@ -3192,15 +3255,20 @@ out:
     if (sv.pq) (void)host_poll_watch(sv.pq, lfd, 0, 0);
     close(lfd);
   }
-  if (sv.slots) {
+  if (sv.slot_chunks) {
     int i;
-    for (i = 0; i < sv.max_conn; i++) {
-      if (sv.slots[i].used) close_slot(&sv, &sv.slots[i]);
+    for (i = 0; i < sv.slot_cap; i++) {
+      Slot *s = slot_at(&sv, i);
+      if (s->used) close_slot(&sv, s);
     }
   }
   host_poll_close(sv.pq);
   host_timers_close(sv.holds);
-  free(sv.slots);
+  if (sv.slot_chunks) {
+    int c;
+    for (c = 0; c < sv.nchunks; c++) free(sv.slot_chunks[c]);
+    free(sv.slot_chunks);
+  }
   return rc;
 }
 

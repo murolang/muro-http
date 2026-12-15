@@ -152,10 +152,61 @@ static void check_random(void) {
   free(ref);
 }
 
+/* Empty-heap operations before any allocation, then growth across
+   several doublings and sparse high ids up to cap. */
+static void check_grow(void) {
+  HostTimers *t = host_timers_open(1024);
+  uint64_t at = 0;
+  int i;
+  if (!t) {
+    fail("grow", "open");
+    return;
+  }
+  if (host_timers_cap(t) != 1024 || host_timers_count(t) != 0) fail("grow", "empty meta");
+  if (host_timers_min(t) != 0 || host_timers_pop_due(t, 100) != -1) fail("grow", "empty pop");
+  if (host_timers_has(t, 0, NULL) || host_timers_has(t, 500, NULL)) fail("grow", "empty has");
+  host_timers_drop(t, 0);
+  host_timers_drop(t, 500);
+  /* Push id 0 (first alloc), then jump across several doublings, then cap - 1. */
+  if (host_timers_push(t, 0, 500) < 0) fail("grow", "push 0");
+  if (host_timers_has(t, 50, NULL)) fail("grow", "unalloc has");
+  host_timers_drop(t, 50);
+  if (host_timers_push(t, 50, 200) < 0) fail("grow", "push 50");
+  if (host_timers_push(t, 300, 100) < 0) fail("grow", "push 300");
+  if (host_timers_push(t, 1023, 300) < 0) fail("grow", "push 1023");
+  if (host_timers_push(t, 1024, 50) == 0) fail("grow", "past cap");
+  if (host_timers_count(t) != 4) fail("grow", "count");
+  if (!host_timers_has(t, 1023, &at) || at != 300) fail("grow", "has 1023");
+  if (host_timers_pop_due(t, 1000) != 300) fail("grow", "pop 1");
+  if (host_timers_pop_due(t, 1000) != 50) fail("grow", "pop 2");
+  if (host_timers_pop_due(t, 1000) != 1023) fail("grow", "pop 3");
+  if (host_timers_pop_due(t, 1000) != 0) fail("grow", "pop 4");
+  if (host_timers_pop_due(t, 1000) != -1) fail("grow", "pop empty");
+  /* Sequential growth from 0 to cap - 1. */
+  host_timers_close(t);
+  t = host_timers_open(300);
+  if (!t) {
+    fail("grow", "open 300");
+    return;
+  }
+  for (i = 0; i < 300; i++) {
+    if (host_timers_push(t, i, (uint64_t)(300 - i)) < 0) fail("grow", "seq push");
+  }
+  if (host_timers_count(t) != 300) fail("grow", "seq count");
+  for (i = 299; i >= 0; i--) {
+    if (host_timers_pop_due(t, 1000) != i) {
+      fail("grow", "seq pop");
+      break;
+    }
+  }
+  host_timers_close(t);
+}
+
 int main(void) {
   check_order();
   check_move_drop();
   check_bound();
+  check_grow();
   check_random();
   if (failures) {
     fprintf(stderr, "%d failures\n", failures);
