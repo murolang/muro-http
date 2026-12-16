@@ -16,17 +16,26 @@ defmodule MuroHttp.FamilyTest do
   # family.muro: key `a` is accept, then reply, then reply, and key
   # `b` is accept. reply-order, accept-free, and reply-opens share
   # that graph. 10521 is the successor table, not a breadth-first
-  # parent map. drained is the one-reply meeting, 3 states and 3
+  # parent map. Since muro 0.28.8 the checker may prove a formula on
+  # a smaller model: reply-order reports 42 reachable states of its
+  # smaller model and 71 transitions, and accept-free reports 40 and
+  # 65. reply-opens still reports the full 3721 states and 10521
+  # transitions. drained is the one-reply meeting, 3 states and 3
   # transitions. A different count means the script, the meeting, the
   # hold rule, or the checker explored a different graph. The pin is
   # not a bound on live connections and it is not the Agda proof.
   test "mix muro.check accepts reply order, a free accept, and one drained turn" do
     assert {:ok, text, ""} = Muro.CLI.Check.run(["priv/muro/http/family.muro"])
-    assert text =~ "Muro v0.28.7\n"
+    assert text =~ "Muro v0.28.9\n"
     assert text =~ "family conns: turn per key of Act\n"
     assert text =~ "temporal drained: holds in 3 reachable states, 3 transitions\n"
-    assert text =~ "temporal reply-order: holds in 3721 reachable states, 10521 transitions\n"
-    assert text =~ "temporal accept-free: holds in 3721 reachable states, 10521 transitions\n"
+
+    assert text =~
+             "temporal reply-order: holds in 42 reachable states of its smaller model, 71 transitions\n"
+
+    assert text =~
+             "temporal accept-free: holds in 40 reachable states of its smaller model, 65 transitions\n"
+
     assert text =~ "temporal reply-opens: holds in 3721 reachable states, 10521 transitions\n"
     assert text =~ "All terms check. Design rule: evidence never becomes a run.\n"
   end
