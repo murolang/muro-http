@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.5 - 2026-12-15
+
+No breaking changes.
+
+- Move to muro 0.28.9 or later (`{:muro, "~> 0.28.9"}` in `mix.exs`,
+  `muro: "0.28.9"` in `muro.exs`; `mix.lock` names Hex `0.28.9`)
+  and regenerate every book target. The header stamp is 0.28.9.
+- `priv/muro/http2/hpack.muro` drops its own `le-plus-left`, whose
+  name muro 0.27.14 added to `std:le.muro` with a different
+  statement. `entry-overhead` now uses the standard `le-plus-right`,
+  which proves the same `Le k (plus n k)`.
+- In the C output, muro folds `headerLimit` and `bodyLimit` from
+  `limits.muro` into their callers, so the default 16384 appears as a
+  literal instead of a call. A host that replaces `limits.muro`
+  before emit still gets its own values.
+
 ## 0.3.4 - 2026-12-15
 
 No breaking changes.
