@@ -573,10 +573,6 @@ def whichOf : run Π (+ name : Slice) → U64 :=
                               | true => toU64 6
                               | false => toU64 5))))
 
-def valueSlice : run Π (+ buf : Slice) → Π (+ mark : U64) → Π (endI : U64) → Slice :=
-  λ (+ buf : Slice) → λ (+ mark : U64) → λ (endI : U64) →
-    trimmed (slice buf mark (subi endI mark))
-
 -- A second Content-Length rejects. Content-Length after
 -- Transfer-Encoding is the same request twice (bit 128).
 def clFlags : run Π (+ fl : U64) → Π (+ raw : Slice) → U64 :=
@@ -640,20 +636,43 @@ def nextLine : run Π (+ i : U64) → Π (fl : U64) → Π (cl : U64) → Π (aS
   λ (+ i : U64) → λ (fl : U64) → λ (cl : U64) → λ (aS : U64) → λ (aL : U64) →
     hst (addi i (toU64 1)) (addi i (toU64 1)) (toU64 0) (noBit fl (toU64 1)) cl aS aL (toU64 0) (toU64 0)
 
+-- Bit 8 records a header-validation fault (non-req byte on the
+-- request line, empty or non-tchar field name, bad byte in a field
+-- value, or a non-blank header line with no colon). Kept separate
+-- from bit 32 so headOkSt agrees with headSlow even on a malformed
+-- Content-Length or Host value.
+def reqLineFl : run Π (+ sp : Slice) → Π (+ fl : U64) → U64 :=
+  λ (+ sp : Slice) → λ (+ fl : U64) →
+    match (spanAll (skipReq sp) sp) motive (λ _ → U64)
+      | true => fl
+      | false => withBit fl (toU64 8)
+
+def valFl : run Π (+ raw : Slice) → Π (+ fl : U64) → U64 :=
+  λ (+ raw : Slice) → λ (+ fl : U64) →
+    match (has fl (toU64 8)) motive (λ _ → U64)
+      | true => fl
+      | false =>
+          (match (spanAll (skipVal raw) raw) motive (λ _ → U64)
+            | true => fl
+            | false => withBit fl (toU64 8))
+
+def finishLineAt : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ ls : U64) → Π (+ ph : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ wh : U64) → Π (+ mark : U64) → Π (+ endI : U64) → HSt :=
+  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ ls : U64) → λ (+ ph : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ wh : U64) → λ (+ mark : U64) → λ (+ endI : U64) →
+    match (u64eq ph (toU64 4)) motive (λ _ → HSt)
+      | true => nextLine i (reqLineFl (slice buf ls (subi endI ls)) fl) cl aS aL
+      | false =>
+          (match (u64eq endI ls) motive (λ _ → HSt)
+            | true => hst (addi i (toU64 1)) (addi i (toU64 1)) (toU64 2) fl cl aS aL (toU64 0) (toU64 0)
+            | false =>
+                (match (has fl (toU64 1)) motive (λ _ → HSt)
+                  | true => finishVal buf i (slice buf mark (subi endI mark)) fl cl aS aL wh
+                  | false => hst i ls (toU64 3) (withBit (withBit fl (toU64 32)) (toU64 8)) cl aS aL wh mark))
+
 def finishLine : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ ls : U64) → Π (+ ph : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (wh : U64) → Π (mark : U64) → HSt :=
   λ (+ buf : Slice) → λ (+ i : U64) → λ (+ ls : U64) → λ (+ ph : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (wh : U64) → λ (mark : U64) →
-    match (u64eq ph (toU64 4)) motive (λ _ → HSt)
-      | true => nextLine i fl cl aS aL
-      | false =>
-          (match (or (u64eq ph (toU64 2)) (u64eq ph (toU64 3))) motive (λ _ → HSt)
-            | true => hst i ls ph fl cl aS aL wh mark
-            | false =>
-                (match (u64eq (contentEnd buf i ls) ls) motive (λ _ → HSt)
-                  | true => hst (addi i (toU64 1)) (addi i (toU64 1)) (toU64 2) fl cl aS aL (toU64 0) (toU64 0)
-                  | false =>
-                      (match (has fl (toU64 1)) motive (λ _ → HSt)
-                        | true => finishKnown buf i ls fl cl aS aL wh mark
-                        | false => hst i ls (toU64 3) (withBit fl (toU64 32)) cl aS aL wh mark)))
+    match (or (u64eq ph (toU64 2)) (u64eq ph (toU64 3))) motive (λ _ → HSt)
+      | true => hst i ls ph fl cl aS aL wh mark
+      | false => finishLineAt buf i ls ph fl cl aS aL wh mark (contentEnd buf i ls)
 -- Transfer-Encoding token class.
 -- ph 0 before a token, 1 inside, 2 after it.
 -- A ';' is bad. RFC 9112 7.1 says chunked defines no parameters and
@@ -1438,42 +1457,48 @@ def hostFlags : run Π (+ buf : Slice) → Π (+ fl : U64) → Π (+ raw : Slice
   λ (+ buf : Slice) → λ (+ fl : U64) → λ (+ raw : Slice) →
     hostFlagsOf buf fl (hostClass raw)
 
-def finishKnown : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ ls : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ wh : U64) → Π (+ mark : U64) → HSt :=
-  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ ls : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ wh : U64) → λ (+ mark : U64) →
-    match (u64eq wh (toU64 1)) motive (λ _ → HSt)
-      | true => nextLine i (clFlags fl (valueSlice buf mark (contentEnd buf i ls))) (clValue fl cl (valueSlice buf mark (contentEnd buf i ls))) aS aL
+def finishKnownRaw : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ raw : Slice) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ wh : U64) → HSt :=
+  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ raw : Slice) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ wh : U64) →
+    match (u64eq wh (toU64 5)) motive (λ _ → HSt)
+      | true => nextLine i fl cl aS aL
       | false =>
-          (match (u64eq wh (toU64 2)) motive (λ _ → HSt)
-            | true => nextLine i (hostFlags buf fl (valueSlice buf mark (contentEnd buf i ls))) cl (hostBump aS) (toU64 0)
+          (match (u64eq wh (toU64 1)) motive (λ _ → HSt)
+            | true => nextLine i (clFlags fl (trimmed raw)) (clValue fl cl (trimmed raw)) aS aL
             | false =>
-                (match (u64eq wh (toU64 3)) motive (λ _ → HSt)
-                  | true => nextLine i (finishConn (slice buf mark (subi (contentEnd buf i ls) mark)) fl) cl aS aL
+                (match (u64eq wh (toU64 2)) motive (λ _ → HSt)
+                  | true => nextLine i (hostFlags buf fl (trimmed raw)) cl (hostBump aS) (toU64 0)
                   | false =>
-                      (match (u64eq wh (toU64 4)) motive (λ _ → HSt)
-                        | true => nextLine i (teApply buf fl (valueSlice buf mark (contentEnd buf i ls))) cl aS aL
+                      (match (u64eq wh (toU64 3)) motive (λ _ → HSt)
+                        | true => nextLine i (finishConn raw fl) cl aS aL
                         | false =>
-                            (match (u64eq wh (toU64 6)) motive (λ _ → HSt)
-                              | true => nextLine i (expApply fl (valueSlice buf mark (contentEnd buf i ls))) cl aS aL
-                              | false => nextLine i fl cl aS aL))))
+                            (match (u64eq wh (toU64 4)) motive (λ _ → HSt)
+                              | true => nextLine i (teApply buf fl (trimmed raw)) cl aS aL
+                              | false =>
+                                  (match (u64eq wh (toU64 6)) motive (λ _ → HSt)
+                                    | true => nextLine i (expApply fl (trimmed raw)) cl aS aL
+                                    | false => nextLine i fl cl aS aL)))))
 
--- RFC 9112 5.1: no whitespace between the field name and the colon,
--- and the name is not empty. A space or tab there must not be a
--- Content-Length for one path and a different length for the other.
--- Bit 32 rejects the request. The name is not classified, so the
--- length is not recorded. A non-empty name that is not a tchar
--- token is rejected by headOk, once the header block has ended.
-def nameBare : run Π (+ buf : Slice) → Π (+ ls : U64) → Π (+ i : U64) → Bool :=
-  λ (+ buf : Slice) → λ (+ ls : U64) → λ (+ i : U64) →
-    match (u64nil (subi i ls)) motive (λ _ → Bool)
-      | true => false
-      | false =>
-          and (not (leadWS (byteAt buf ls))) (not (trailWS (byteAt buf (subi i (toU64 1)))))
+def finishVal : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ raw : Slice) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ wh : U64) → HSt :=
+  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ raw : Slice) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ wh : U64) →
+    finishKnownRaw buf i raw (valFl raw fl) cl aS aL wh
+
+-- RFC 9110 5.6.2 / RFC 9112 5.1: a field name is a non-empty tchar
+-- token (so no whitespace before the colon either). A bad name sets
+-- bits 8 and 32 and is not classified as a framing header, so a space
+-- or tab before the colon never records Content-Length or Host.
+def nameTokOk : run Π (+ nm : Slice) → Bool :=
+  λ (+ nm : Slice) →
+    and (not (u64nil (sliceLen nm))) (spanAll (skipName nm) nm)
+
+def onColonName : run Π (+ nm : Slice) → Π (+ i : U64) → Π (+ ls : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → HSt :=
+  λ (+ nm : Slice) → λ (+ i : U64) → λ (+ ls : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) →
+    match (nameTokOk nm) motive (λ _ → HSt)
+      | true => hst (addi i (toU64 1)) ls (toU64 1) (withBit fl (toU64 1)) cl aS aL (whichOf nm) (addi i (toU64 1))
+      | false => hst (addi i (toU64 1)) ls (toU64 1) (withBit (withBit (withBit fl (toU64 1)) (toU64 8)) (toU64 32)) cl aS aL (toU64 5) (addi i (toU64 1))
 
 def onColon : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ ls : U64) → Π (fl : U64) → Π (cl : U64) → Π (aS : U64) → Π (aL : U64) → HSt :=
   λ (+ buf : Slice) → λ (+ i : U64) → λ (+ ls : U64) → λ (fl : U64) → λ (cl : U64) → λ (aS : U64) → λ (aL : U64) →
-    match (nameBare buf ls i) motive (λ _ → HSt)
-      | true => hst (addi i (toU64 1)) ls (toU64 1) (withBit fl (toU64 1)) cl aS aL (whichOf (slice buf ls (subi i ls))) (addi i (toU64 1))
-      | false => hst (addi i (toU64 1)) ls (toU64 1) (withBit (withBit fl (toU64 1)) (toU64 32)) cl aS aL (toU64 5) (addi i (toU64 1))
+    onColonName (slice buf ls (subi i ls)) i ls fl cl aS aL
 
 -- A line feed that is not preceded by CR is a bare LF. Index 0 has
 -- no predecessor. RFC 9112 2.2 requires CRLF in the request line and
@@ -2390,9 +2415,10 @@ def chunkStatusAt : run Π (+ hend : U64) → Π (+ s : Slice) → Status :=
 -- Phase 0 is the request line, 1 a field name, 2 a field value, and
 -- 3 the bytes after the blank line. Bit 4 is a pending CR. Bit 8
 -- rejects. The name length sits above those four bits.
--- hdByte is the per-byte oracle. headOk runs hdScan: the step is the
--- identity off LF and colon, and each of those bytes checks the span
--- since the mark with one class scan.
+-- hdByte is the per-byte oracle. scan validates each span (request
+-- line, field name, field value) with skipReq/skipName/skipVal during
+-- the single framing pass and sets bit 8 of fl on any fault. headOkSt
+-- reads that bit and the bare-LF bit (8192) once the blank line is seen.
 def isCtl : run Π (+ b : U8) → Bool :=
   λ (+ b : U8) →
     or (u8eq b (toU8 127)) (u8lt b (toU8 32))
@@ -2523,82 +2549,18 @@ def spanAll : run Π (+ n : U64) → Π (+ s : Slice) → Bool :=
   λ (+ n : U64) → λ (+ s : Slice) →
     u64eq (andi n (noti leadStop)) (sliceLen s)
 
-def hdMark : run Π (a : U64) → U64 :=
-  λ (a : U64) → wordQ a (toU64 65536)
-
-def hdPack : run Π (ph : U64) → Π (mark : U64) → U64 :=
-  λ (ph : U64) → λ (mark : U64) →
-    ori ph (muli mark (toU64 65536))
-
-def hdSpan : run Π (+ buf : Slice) → Π (+ mark : U64) → Π (endI : U64) → Slice :=
-  λ (+ buf : Slice) → λ (+ mark : U64) → λ (endI : U64) →
-    slice buf mark (subi endI mark)
-
-def hdOnColon : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ a : U64) → U64 :=
-  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ a : U64) →
-    match (or (has a (toU64 8)) (u64eq (hdPh a) (toU64 3))) motive (λ _ → U64)
-      | true => a
-      | false =>
-          (match (u64eq (hdPh a) (toU64 1)) motive (λ _ → U64)
-            | true =>
-                (match (and (not (u64nil (sliceLen (hdSpan buf (hdMark a) i)))) (spanAll (skipName (hdSpan buf (hdMark a) i)) (hdSpan buf (hdMark a) i))) motive (λ _ → U64)
-                  | true => hdPack (toU64 2) (addi i (toU64 1))
-                  | false => withBit a (toU64 8))
-            | false => a)
-
-def hdLine : run Π (+ i : U64) → Π (+ a : U64) → Π (+ sp : Slice) → U64 :=
-  λ (+ i : U64) → λ (+ a : U64) → λ (+ sp : Slice) →
-    match (u64eq (hdPh a) (toU64 0)) motive (λ _ → U64)
-      | true =>
-          (match (spanAll (skipReq sp) sp) motive (λ _ → U64)
-            | true => hdPack (toU64 1) (addi i (toU64 1))
-            | false => withBit a (toU64 8))
-      | false =>
-          (match (u64eq (hdPh a) (toU64 1)) motive (λ _ → U64)
-            | true =>
-                (match (u64nil (sliceLen sp)) motive (λ _ → U64)
-                  | true => hdPack (toU64 3) (addi i (toU64 1))
-                  | false => withBit a (toU64 8))
-            | false =>
-                (match (u64eq (hdPh a) (toU64 2)) motive (λ _ → U64)
-                  | true =>
-                      (match (spanAll (skipVal sp) sp) motive (λ _ → U64)
-                        | true => hdPack (toU64 1) (addi i (toU64 1))
-                        | false => withBit a (toU64 8))
-                  | false => withBit a (toU64 8)))
-
-def hdOnLf : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ a : U64) → U64 :=
-  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ a : U64) →
-    match (or (has a (toU64 8)) (u64eq (hdPh a) (toU64 3))) motive (λ _ → U64)
-      | true => a
-      | false =>
-          (match (crBefore buf i) motive (λ _ → U64)
-            | true => hdLine i a (hdSpan buf (hdMark a) (subi i (toU64 1)))
-            | false => withBit a (toU64 8))
-
-def hdStep : run Π (+ buf : Slice) → Π (+ b : U8) → Π (+ i : U64) → Π (+ a : U64) → U64 :=
-  λ (+ buf : Slice) → λ (+ b : U8) → λ (+ i : U64) → λ (+ a : U64) →
-    match (u8eq b (toU8 10)) motive (λ _ → U64)
-      | true => hdOnLf buf i a
-      | false =>
-          (match (u8eq b (toU8 58)) motive (λ _ → U64)
-            | true => hdOnColon buf i a
-            | false => a)
-
-def hdScan : run Π (+ s : Slice) → U64 :=
-  λ (+ s : Slice) →
-    sliceFold U64 (toU64 0)
-      (λ (b : U8) → λ (r : Slice) → λ (a : U64) → hdStep s b (byteIndex s r) a)
-      s
-
 def headSlow : run Π (+ s : Slice) → Bool :=
   λ (+ s : Slice) →
     not (has (hdFinish (hdFold (slice s (toU64 0) (headerEnd s)))) (toU64 8))
 
+def headOkSt : run Π (+ st : HSt) → Bool :=
+  λ (+ st : HSt) →
+    and (not (has (scanFl st) (toU64 8))) (not (has (scanFl st) (toU64 8192)))
+
 def headOk : run Π (+ s : Slice) → Bool :=
   λ (+ s : Slice) →
     match (headersDone s) motive (λ _ → Bool)
-      | true => not (has (hdFinish (hdScan (slice s (toU64 0) (headerEnd s)))) (toU64 8))
+      | true => headOkSt (scan s)
       | false => true
 
 def statusOfAt : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Status :=
@@ -2613,7 +2575,7 @@ def statusOfAt : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) 
                   | false =>
                       (match (lineOk s) motive (λ _ → Status)
                         | true =>
-                            (match (and (headersOkSt st) (headOk s)) motive (λ _ → Status)
+                            (match (and (headersOkSt st) (headOkSt st)) motive (λ _ → Status)
                               | true =>
                                   (match (reqBad st s) motive (λ _ → Status)
                                     | true => status-malformed
@@ -2758,7 +2720,7 @@ def statusOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Status :=
                   | false =>
                       (match (lineOk s) motive (λ _ → Status)
                         | true =>
-                            (match (and (headersOkSt st) (headOk s)) motive (λ _ → Status)
+                            (match (and (headersOkSt st) (headOkSt st)) motive (λ _ → Status)
                               | true =>
                                   (match (reqBad st s) motive (λ _ → Status)
                                     | true => status-malformed
@@ -3363,6 +3325,62 @@ def head-agree-target : evidence {headOk badTargetNul ≡ headSlow badTargetNul 
 def head-agree-obs : evidence {headOk okValObs ≡ headSlow okValObs : Bool} := refl
 
 def head-open : evidence {headOk dripPre ≡ true : Bool} := refl
+
+def badNoColon : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: t\r\nNoColon\r\n\r\n"
+
+def badBareLf : run Slice :=
+  b"GET / HTTP/1.1\nHost: t\r\n\r\n"
+
+def badReqCr : run Slice :=
+  b"GET /\r HTTP/1.1\r\nHost: t\r\n\r\n"
+
+def badNameCr : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: t\r\nX\rA: b\r\n\r\n"
+
+def okValColon : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: t:8080\r\nX-Time: 12:34:56\r\n\r\n"
+
+def okSyntaxBadCL : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: t\r\nContent-Length: abc\r\n\r\n"
+
+def dripBadValPre : run Slice :=
+  b"GET / HTTP/1.1\r\nX-A: b\x00\r\nHos"
+
+def dripBadValFull : run Slice :=
+  b"GET / HTTP/1.1\r\nX-A: b\x00\r\nHost: t\r\n\r\n"
+
+def dripBadNamePre : run Slice :=
+  b"GET / HTTP/1.1\r\nX "
+
+def dripBadNameFull : run Slice :=
+  b"GET / HTTP/1.1\r\nX A: b\r\nHost: t\r\n\r\n"
+
+def dripBadReqPre : run Slice :=
+  b"GET /a\x00"
+
+def dripBadReqFull : run Slice :=
+  b"GET /a\x00 HTTP/1.1\r\nHost: t\r\n\r\n"
+
+def head-agree-nocolon : evidence {headOk badNoColon ≡ headSlow badNoColon : Bool} := refl
+
+def head-agree-bare-lf : evidence {headOk badBareLf ≡ headSlow badBareLf : Bool} := refl
+
+def head-agree-req-cr : evidence {headOk badReqCr ≡ headSlow badReqCr : Bool} := refl
+
+def head-agree-name-cr : evidence {headOk badNameCr ≡ headSlow badNameCr : Bool} := refl
+
+def head-agree-val-colon : evidence {headOk okValColon ≡ headSlow okValColon : Bool} := refl
+
+def head-agree-cl-bad : evidence {headOk okSyntaxBadCL ≡ headSlow okSyntaxBadCL : Bool} := refl
+
+def scan-resume-bad-val : evidence {scanAt (packCur (scan dripBadValPre) (sliceLen dripBadValPre)) (packFl (scan dripBadValPre)) (scanCL (scan dripBadValPre)) dripBadValFull ≡ scan dripBadValFull : HSt} := refl
+
+def scan-resume-bad-name : evidence {scanAt (packCur (scan dripBadNamePre) (sliceLen dripBadNamePre)) (packFl (scan dripBadNamePre)) (scanCL (scan dripBadNamePre)) dripBadNameFull ≡ scan dripBadNameFull : HSt} := refl
+
+def scan-resume-bad-req : evidence {scanAt (packCur (scan dripBadReqPre) (sliceLen dripBadReqPre)) (packFl (scan dripBadReqPre)) (scanCL (scan dripBadReqPre)) dripBadReqFull ≡ scan dripBadReqFull : HSt} := refl
+
+def status-resume-bad-val : evidence {statusOfAt (toU64 0) (scanAt (packCur (scan dripBadValPre) (sliceLen dripBadValPre)) (packFl (scan dripBadValPre)) (scanCL (scan dripBadValPre)) dripBadValFull) dripBadValFull ≡ status-malformed : Status} := refl
 
 def ckTrNulName : run Slice :=
   b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX\x00A: b\r\n\r\n"

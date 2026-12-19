@@ -605,13 +605,6 @@ def headerEndHe : run Π (+ he : U64) → Π (+ hend : U64) → Π (+ s : Slice)
       | true => hend
       | false => he
 
--- headOk with headerEnd s passed in as he.
-def headOkHe : run Π (+ he : U64) → Π (+ s : Slice) → Bool :=
-  λ (+ he : U64) → λ (+ s : Slice) →
-    match (not (u64eq he (addi (sliceLen s) (toU64 1)))) motive (λ _ → Bool)
-      | true => not (has (hdFinish (hdScan (slice s (toU64 0) he))) (toU64 8))
-      | false => true
-
 -- hostBadSt and keepOfSt with the HTTP/1.0 test passed in as v10.
 def hostBadV10 : run Π (+ v10 : Bool) → Π (+ st : HSt) → Bool :=
   λ (+ v10 : Bool) → λ (+ st : HSt) →
@@ -656,7 +649,7 @@ def statusHe : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v10 : Bool) → 
                   | false =>
                       (match (lineOk s) motive (λ _ → Status)
                         | true =>
-                            (match (and (headersOkSt st) (headOkHe he s)) motive (λ _ → Status)
+                            (match (and (headersOkSt st) (headOkSt st)) motive (λ _ → Status)
                               | true =>
                                   (match (heBad m v10 st s) motive (λ _ → Status)
                                     | true => status-malformed
@@ -1932,6 +1925,28 @@ def dripCr2 : run Out :=
 def drip-resume : evidence {drip2 ≡ dripOnce : Out} := refl
 
 def drip-split : evidence {dripCr2 ≡ dripOnce : Out} := refl
+
+def dripBadVal1 : run Out :=
+  step0 readSt factBytes dripBadValPre max10 (toU64 0) (toU64 0)
+
+def dripBadVal2 : run Out :=
+  step0 (take dripBadVal1) factBytes dripBadValFull max10 (toU64 0) (toU64 0)
+
+def dripBadValOnce : run Out :=
+  step0 readSt factBytes dripBadValFull max10 (toU64 0) (toU64 0)
+
+def dripBadName1 : run Out :=
+  step0 readSt factBytes dripBadNamePre max10 (toU64 0) (toU64 0)
+
+def dripBadName2 : run Out :=
+  step0 (take dripBadName1) factBytes dripBadNameFull max10 (toU64 0) (toU64 0)
+
+def dripBadNameOnce : run Out :=
+  step0 readSt factBytes dripBadNameFull max10 (toU64 0) (toU64 0)
+
+def drip-bad-val-resume : evidence {dripBadVal2 ≡ dripBadValOnce : Out} := refl
+
+def drip-bad-name-resume : evidence {dripBadName2 ≡ dripBadNameOnce : Out} := refl
 
 -- statusHe is statusOfAt with headerEnd, methodCode, and the HTTP/1.0
 -- test bound by the caller. Each pair below is the unknown end (0)
