@@ -591,6 +591,58 @@ int main(void) {
                 "POST /p HTTP/1.1\r\nHost: t\r\nContent-Length: "
                 "0000000000000000000000000000000000000000\r\n\r\n",
                 ST_BAD, 0, 0);
+    /* Single-pass header validation: headOk matches headSlow and
+       cursor resume preserves the validation bit across every split. */
+    {
+#define SP_CASE(name, lit, ok, st) {name, lit, sizeof(lit) - 1, ok, st}
+      static const struct {
+        const char *name;
+        const char *raw;
+        size_t len;
+        int want_head_ok;
+        uint8_t want_status;
+      } cases[] = {
+          SP_CASE("sp-ok", "GET / HTTP/1.1\r\nHost: t:8080\r\nX-Tab:\tb\r\nX-Obs: \xff\r\n\r\n", 1,
+                  ST_OK),
+          SP_CASE("sp-bad-val-nul", "GET / HTTP/1.1\r\nX-A: b\0\r\nHost: t\r\n\r\n", 0, ST_BAD),
+          SP_CASE("sp-bad-val-cr", "GET / HTTP/1.1\r\nHost: t\r\nX-A: b\rc\r\n\r\n", 0, ST_BAD),
+          SP_CASE("sp-bad-name-sp", "GET / HTTP/1.1\r\nX A: b\r\nHost: t\r\n\r\n", 0, ST_BAD),
+          SP_CASE("sp-bad-name-empty", "GET / HTTP/1.1\r\n: v\r\nHost: t\r\n\r\n", 0, ST_BAD),
+          SP_CASE("sp-bad-nocolon", "GET / HTTP/1.1\r\nHost: t\r\nNoColon\r\n\r\n", 0, ST_BAD),
+          SP_CASE("sp-bad-req-nul", "GET /a\0 HTTP/1.1\r\nHost: t\r\n\r\n", 0, ST_BAD),
+          SP_CASE("sp-bad-req-utf", "GET /caf\xc3\xa9 HTTP/1.1\r\nHost: t\r\n\r\n", 0, ST_BAD),
+          SP_CASE("sp-bad-bare-lf", "GET / HTTP/1.1\nHost: t\r\n\r\n", 0, ST_BAD),
+          SP_CASE("sp-bad-cl-syntax-ok", "GET / HTTP/1.1\r\nHost: t\r\nContent-Length: abc\r\n\r\n",
+                  1, ST_BAD),
+      };
+#undef SP_CASE
+      size_t ci;
+      for (ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+        muro__slice full = muro__slice_of((const uint8_t *)cases[ci].raw, cases[ci].len);
+        size_t cut;
+        muro_http_reset();
+        if (is_true(headOk(full)) != cases[ci].want_head_ok) bad(cases[ci].name, "headOk");
+        if (muro_http_allocs() != 0) bad(cases[ci].name, "headOk alloc");
+        muro_http_reset();
+        if (is_true(headOk(full)) != is_true(headSlow(full))) bad(cases[ci].name, "headSlow");
+        muro_http_reset();
+        if ((uint8_t)statusOf(full) != cases[ci].want_status) bad(cases[ci].name, "statusOf");
+        if (muro_http_allocs() != 0) bad(cases[ci].name, "statusOf alloc");
+        for (cut = 0; cut <= cases[ci].len; cut++) {
+          muro__slice pre = muro__slice_of((const uint8_t *)cases[ci].raw, cut);
+          HSt st_pre;
+          HSt st_res;
+          muro_http_reset();
+          st_pre = scan(pre);
+          st_res = scanAt(packCur(st_pre, (uint64_t)cut), packFl(st_pre), scanCL(st_pre), full);
+          if (is_true(headOkSt(st_res)) != cases[ci].want_head_ok)
+            bad(cases[ci].name, "resume headOkSt");
+          if ((uint8_t)statusOfAt(0, st_res, full) != cases[ci].want_status)
+            bad(cases[ci].name, "resume statusOfAt");
+          if (muro_http_allocs() != 0) bad(cases[ci].name, "resume alloc");
+        }
+      }
+    }
   }
 
   if (failures != 0) {
