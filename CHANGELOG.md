@@ -38,6 +38,13 @@ work moved into the single header pass below.
   apply: 431, 414, 400, and 501 over the first `hl` bytes, and a
   block of `hl` bytes is still legal. `hl` equal to `headerLimit`
   matches the constant step (#116).
+- The default step uses the read memo again. Since #116, the read
+  arms of `stepFact` reach the verdict through `onBufHl`, which
+  called `onBufVHl` directly and skipped the memoized `onBufV` in
+  `c/step_slice_memo.c`. `onBuf` calls `stamp (onBufV ...)` again,
+  and `onBufHl` calls `onBufV` when `hl` is `headerLimit` (16384).
+  A runtime `hl` other than 16384 still calls `onBufVHl`. Results
+  are unchanged.
 
 ## 0.3.5 - 2026-12-15
 
