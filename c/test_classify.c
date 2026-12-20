@@ -643,8 +643,9 @@ int main(void) {
         }
       }
     }
-    /* Single-slice request line: parseReqLine allocates 0 and matches
-       every standalone request-line view and check. */
+    /* Single-slice request line: parseReqLine allocates 0, its fields
+       match the standalone view functions, and its predicates match
+       independent checks computed from those standalone views. */
     {
       static const char *rl_cases[] = {
           "",
@@ -657,10 +658,14 @@ int main(void) {
           "GET /health HTTP/1.1\r\nHost: t\r\n\r\n",
           "GET /health HTTP/1.0\r\n\r\n",
           "GET /health HTTP/1.1\nHost: t\n\n",
+          "GET / HTTP/1.1",
+          "GET / HTTP/1.1\r",
+          "GET / HTTP/1.\r\n",
           "GET /health HTTP/1.1extra\r\nHost: t\r\n\r\n",
           "GET http://h:80/a?x=1 HTTP/1.1\r\nHost: t\r\n\r\n",
           "GET http:h HTTP/1.1\r\nHost: t\r\n\r\n",
           "OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n",
+          "GET * HTTP/1.1\r\nHost: t\r\n\r\n",
           "CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n",
           "CONNECT http://h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n",
           "HEAD /x HTTP/1.1\r\nHost: t\r\n\r\n",
@@ -673,17 +678,27 @@ int main(void) {
         muro__slice m;
         muro__slice t;
         muro__slice v;
-        muro__slice vv;
         muro__slice om;
         muro__slice ot;
         muro__slice ov;
         muro__slice ovv;
+        const uint8_t *lf;
+        size_t flen;
+        size_t sp_count = 0;
+        size_t k;
+        int ref_miss;
+        int ref_vok;
+        int ref_lok;
+        int ref_v11;
+        int rl_v11;
+        uint64_t ref_mcode;
+        int ref_fbad;
+        Keep ref_kdef;
         muro_http_reset();
         rl = parseReqLine(s);
         m = rlMeth(rl);
         t = rlTarget(rl);
         v = rlVer(rl);
-        vv = versionViewRl(rl);
         if (muro_http_allocs() != 0) bad("parseReqLine", "alloc");
         om = methodView(s);
         ot = rawTarget(s);
@@ -695,17 +710,36 @@ int main(void) {
           bad("parseReqLine", "target");
         if (v.n != ov.n || (v.n != 0 && memcmp(v.p, ov.p, v.n) != 0))
           bad("parseReqLine", "ver");
-        if (vv.n != ovv.n || (vv.n != 0 && memcmp(vv.p, ovv.p, vv.n) != 0))
-          bad("parseReqLine", "versionView");
         if (m.n != 0 && !inside(m, s)) bad("parseReqLine", "meth inside");
         if (t.n != 0 && !inside(t, s)) bad("parseReqLine", "target inside");
         if (v.n != 0 && !inside(v, s)) bad("parseReqLine", "ver inside");
-        if (vv.n != 0 && !inside(vv, s)) bad("parseReqLine", "vview inside");
-        if (missingSpaceRl(rl) != missingSpace(s)) bad("parseReqLine", "missingSpace");
-        if (lineOkRl(rl) != lineOk(s)) bad("parseReqLine", "lineOk");
-        if (methodCodeRl(rl) != methodCode(s)) bad("parseReqLine", "methodCode");
-        if (formBadRl(rl) != formBad(s)) bad("parseReqLine", "formBad");
-        if (keepDefaultRl(rl) != keepDefault(s)) bad("parseReqLine", "keepDefault");
+        /* Independent reference checks built from s and standalone views. */
+        lf = s.n != 0 ? (const uint8_t *)memchr(s.p, '\n', s.n) : NULL;
+        flen = lf ? (size_t)(lf - s.p) : s.n;
+        for (k = 0; k < flen; k++) {
+          if (s.p[k] == ' ') sp_count++;
+        }
+        ref_miss = sp_count < 2;
+        ref_vok = same(ov, "HTTP/1.1") || same(ov, "HTTP/1.0");
+        ref_lok = ot.n != 0 && !ref_miss && ref_vok;
+        ref_v11 = same(ovv, "HTTP/1.1");
+        rl_v11 = v.n >= 8 && memcmp(v.p, "HTTP/1.1", 8) == 0;
+        if (rl_v11 != ref_v11) bad("parseReqLine", "ver11");
+        if (is_true(missingSpaceRl(rl)) != ref_miss) bad("parseReqLine", "missingSpace");
+        if (is_true(versionOkRl(rl)) != ref_vok) bad("parseReqLine", "versionOk");
+        if (is_true(lineOkRl(rl)) != ref_lok) bad("parseReqLine", "lineOk");
+        if (methFold(om) == 2 || (same(ot, "*") && !same(om, "OPTIONS")))
+          ref_mcode = 2;
+        else if (is_true(knownMethod(om)))
+          ref_mcode = 0;
+        else
+          ref_mcode = 1;
+        if (methodCodeRl(rl) != ref_mcode) bad("parseReqLine", "methodCode");
+        ref_fbad = same(om, "CONNECT") ? (absColon(ot) != 0)
+                                       : (is_true(absBad(ot)) || is_true(absNoAuth(ot)));
+        if (is_true(formBadRl(rl)) != ref_fbad) bad("parseReqLine", "formBad");
+        ref_kdef = same(ov, "HTTP/1.0") ? muro__tag_Keep_keepzdno : muro__tag_Keep_keepzdyes;
+        if (keepDefaultRl(rl) != ref_kdef) bad("parseReqLine", "keepDefault");
       }
     }
   }

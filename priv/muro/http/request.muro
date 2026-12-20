@@ -50,10 +50,10 @@ unboxed data Hd : Type where
   hd : Π (+ ph : U64) → Π (+ n : U64) → Π (+ ls : U64) → Π (+ col : U64) → Π (+ a0 : U64) → Π (+ a1 : U64) → Π (+ hit : U64) → Hd
 
 -- The request line sliced once: method, raw target, version token
--- (trailing CR dropped), raw version tail (for versionView), and
--- miss 1 when the line had fewer than two spaces.
+-- (trailing CR dropped), and miss 1 when the line had fewer than two
+-- spaces.
 unboxed data ReqLine : Type where
-  reqLine : Π (+ meth : Slice) → Π (+ target : Slice) → Π (+ ver : Slice) → Π (+ verRaw : Slice) → Π (+ miss : U64) → ReqLine
+  reqLine : Π (+ meth : Slice) → Π (+ target : Slice) → Π (+ ver : Slice) → Π (+ miss : U64) → ReqLine
 
 -- i, lineStart, phase, flags, content-length, hostCount, unused, which, mark
 
@@ -193,45 +193,33 @@ def versionTok : run Π (+ s : Slice) → Slice :=
 
 -- Slice the first line once: three sliceUntil searches (LF, first SP,
 -- second SP) and O(1) sub-slices for the tails. Every field matches
--- methodView, rawTarget, versionTok, versionView, and missingSpace.
+-- methodView, rawTarget, versionTok, and missingSpace.
 def rlMeth : run Π (+ rl : ReqLine) → Slice :=
   λ (+ rl : ReqLine) →
     match rl motive (λ _ → Slice)
-      | reqLine m _t _v _vr _miss => m
+      | reqLine m _t _v _miss => m
 
 def rlTarget : run Π (+ rl : ReqLine) → Slice :=
   λ (+ rl : ReqLine) →
     match rl motive (λ _ → Slice)
-      | reqLine _m t _v _vr _miss => t
+      | reqLine _m t _v _miss => t
 
 def rlVer : run Π (+ rl : ReqLine) → Slice :=
   λ (+ rl : ReqLine) →
     match rl motive (λ _ → Slice)
-      | reqLine _m _t v _vr _miss => v
-
-def rlVerRaw : run Π (+ rl : ReqLine) → Slice :=
-  λ (+ rl : ReqLine) →
-    match rl motive (λ _ → Slice)
-      | reqLine _m _t _v vr _miss => vr
+      | reqLine _m _t v _miss => v
 
 def rlMiss : run Π (+ rl : ReqLine) → U64 :=
   λ (+ rl : ReqLine) →
     match rl motive (λ _ → U64)
-      | reqLine _m _t _v _vr miss => miss
-
-def versionViewRl : run Π (+ rl : ReqLine) → Slice :=
-  λ (+ rl : ReqLine) → slice (rlVerRaw rl) (toU64 0) (toU64 8)
-
-def parseReqLineV : run Π (+ m : Slice) → Π (+ t : Slice) → Π (+ afterT : Slice) → ReqLine :=
-  λ (+ m : Slice) → λ (+ t : Slice) → λ (+ afterT : Slice) →
-    reqLine m t (dropCR afterT) afterT (toU64 0)
+      | reqLine _m _t _v miss => miss
 
 def parseReqLineT : run Π (+ m : Slice) → Π (+ afterM : Slice) → Π (+ t : Slice) → ReqLine :=
   λ (+ m : Slice) → λ (+ afterM : Slice) → λ (+ t : Slice) →
     match (u64eq (sliceLen t) (sliceLen afterM)) motive (λ _ → ReqLine)
-      | true => reqLine m t b"" b"" (toU64 1)
+      | true => reqLine m t b"" (toU64 1)
       | false =>
-          parseReqLineV m t (slice afterM (addi (sliceLen t) (toU64 1)) (subi (subi (sliceLen afterM) (sliceLen t)) (toU64 1)))
+          reqLine m t (dropCR (slice afterM (addi (sliceLen t) (toU64 1)) (subi (subi (sliceLen afterM) (sliceLen t)) (toU64 1)))) (toU64 0)
 
 def parseReqLineAfterM : run Π (+ m : Slice) → Π (+ afterM : Slice) → ReqLine :=
   λ (+ m : Slice) → λ (+ afterM : Slice) →
@@ -240,7 +228,7 @@ def parseReqLineAfterM : run Π (+ m : Slice) → Π (+ afterM : Slice) → ReqL
 def parseReqLineM : run Π (+ first : Slice) → Π (+ m : Slice) → ReqLine :=
   λ (+ first : Slice) → λ (+ m : Slice) →
     match (u64eq (sliceLen m) (sliceLen first)) motive (λ _ → ReqLine)
-      | true => reqLine m b"" b"" b"" (toU64 1)
+      | true => reqLine m b"" b"" (toU64 1)
       | false =>
           parseReqLineAfterM m (slice first (addi (sliceLen m) (toU64 1)) (subi (subi (sliceLen first) (sliceLen m)) (toU64 1)))
 
@@ -630,10 +618,7 @@ def keepDefaultRl : run Π (+ rl : ReqLine) → Keep :=
       | false => keep-yes
 
 def keepDefault : run Π (+ s : Slice) → Keep :=
-  λ (+ s : Slice) →
-    match (spanEq (versionTok s) b"HTTP/1.0") motive (λ _ → Keep)
-      | true => keep-no
-      | false => keep-yes
+  λ (+ s : Slice) → keepDefaultRl (parseReqLine s)
 
 def blank : run HSt :=
   hst (toU64 0) (toU64 0) (toU64 4) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
@@ -1839,10 +1824,7 @@ def hostBadStRl : run Π (+ st : HSt) → Π (+ rl : ReqLine) → Bool :=
       | false => not (u64eq (hostCountSt st) (toU64 1))
 
 def hostBadSt : run Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
-  λ (+ st : HSt) → λ (+ s : Slice) →
-    match (spanEq (versionTok s) b"HTTP/1.0") motive (λ _ → Bool)
-      | true => u64eq (hostCountSt st) (toU64 2)
-      | false => not (u64eq (hostCountSt st) (toU64 1))
+  λ (+ st : HSt) → λ (+ s : Slice) → hostBadStRl st (parseReqLine s)
 
 def keepOfStRl : run Π (+ st : HSt) → Π (+ rl : ReqLine) → Keep :=
   λ (+ st : HSt) → λ (+ rl : ReqLine) →
@@ -1854,13 +1836,7 @@ def keepOfStRl : run Π (+ st : HSt) → Π (+ rl : ReqLine) → Keep :=
       | false => keepDefaultRl rl
 
 def keepOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Keep :=
-  λ (+ st : HSt) → λ (+ s : Slice) →
-    match (has (scanFl st) (toU64 64)) motive (λ _ → Keep)
-      | true =>
-          (match (has (scanFl st) (toU64 16)) motive (λ _ → Keep)
-            | true => keep-yes
-            | false => keep-no)
-      | false => keepDefault s
+  λ (+ st : HSt) → λ (+ s : Slice) → keepOfStRl st (parseReqLine s)
 
 def bodyShortSt : run Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
   λ (+ st : HSt) → λ (+ s : Slice) →
@@ -3917,8 +3893,6 @@ def rl-get-target : evidence {rlTarget (parseReqLine b"GET /health HTTP/1.1\r\nH
 
 def rl-get-ver : evidence {rlVer (parseReqLine b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n") ≡ versionTok b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n" : Slice} := refl
 
-def rl-get-vview : evidence {versionViewRl (parseReqLine b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n") ≡ versionView b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n" : Slice} := refl
-
 def rl-get-miss : evidence {missingSpaceRl (parseReqLine b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n") ≡ false : Bool} := refl
 
 def rl-10-ver : evidence {rlVer (parseReqLine b"GET / HTTP/1.0\r\n\r\n") ≡ versionTok b"GET / HTTP/1.0\r\n\r\n" : Slice} := refl
@@ -3950,8 +3924,6 @@ def rl-trail-sp-miss : evidence {missingSpaceRl (parseReqLine b"GET / ") ≡ fal
 def rl-trail-sp-ver : evidence {rlVer (parseReqLine b"GET / ") ≡ versionTok b"GET / " : Slice} := refl
 
 def rl-extra-ver : evidence {rlVer (parseReqLine b"GET / HTTP/1.1extra\r\n") ≡ versionTok b"GET / HTTP/1.1extra\r\n" : Slice} := refl
-
-def rl-extra-vview : evidence {versionViewRl (parseReqLine b"GET / HTTP/1.1extra\r\n") ≡ versionView b"GET / HTTP/1.1extra\r\n" : Slice} := refl
 
 def rl-empty-buf-miss : evidence {missingSpaceRl (parseReqLine b"") ≡ true : Bool} := refl
 
