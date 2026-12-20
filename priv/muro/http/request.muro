@@ -49,6 +49,12 @@ unboxed data HSt : Type where
 unboxed data Hd : Type where
   hd : Π (+ ph : U64) → Π (+ n : U64) → Π (+ ls : U64) → Π (+ col : U64) → Π (+ a0 : U64) → Π (+ a1 : U64) → Π (+ hit : U64) → Hd
 
+-- The request line sliced once: method, raw target, version token
+-- (trailing CR dropped), and miss 1 when the line had fewer than two
+-- spaces.
+unboxed data ReqLine : Type where
+  reqLine : Π (+ meth : Slice) → Π (+ target : Slice) → Π (+ ver : Slice) → Π (+ miss : U64) → ReqLine
+
 -- i, lineStart, phase, flags, content-length, hostCount, unused, which, mark
 
 def u8nil : run Π (b : U8) → Bool :=
@@ -122,27 +128,36 @@ def rawTarget : run Π (+ s : Slice) → Slice :=
   λ (+ s : Slice) →
     sliceUntil (sliceAfter (sliceUntil s (toU8 10)) (toU8 32)) (toU8 32)
 
+def targetOf : run Π (+ t : Slice) → Slice :=
+  λ (+ t : Slice) →
+    match (absGood t) motive (λ _ → Slice)
+      | true => absOrigin t
+      | false => t
+
 def targetView : run Π (+ s : Slice) → Slice :=
-  λ (+ s : Slice) →
-    match (absGood (rawTarget s)) motive (λ _ → Slice)
-      | true => absOrigin (rawTarget s)
-      | false => rawTarget s
+  λ (+ s : Slice) → targetOf (rawTarget s)
+
+def pathOf : run Π (+ t : Slice) → Slice :=
+  λ (+ t : Slice) →
+    match (absGood t) motive (λ _ → Slice)
+      | true => absPath t
+      | false => sliceUntil t (toU8 63)
 
 def pathView : run Π (+ s : Slice) → Slice :=
-  λ (+ s : Slice) →
-    match (absGood (rawTarget s)) motive (λ _ → Slice)
-      | true => absPath (rawTarget s)
-      | false => sliceUntil (rawTarget s) (toU8 63)
+  λ (+ s : Slice) → pathOf (rawTarget s)
 
 -- Bytes after `?`. Empty when the target has no query.
 -- An absolute-form URI with an empty path yields the query bytes.
 -- The joined "/?query" target is not a sub-slice. targetView is
 -- then "?query", and the host prefixes '/'.
+def queryOf : run Π (+ t : Slice) → Slice :=
+  λ (+ t : Slice) →
+    match (absGood t) motive (λ _ → Slice)
+      | true => absQuery t
+      | false => sliceAfter t (toU8 63)
+
 def queryView : run Π (+ s : Slice) → Slice :=
-  λ (+ s : Slice) →
-    match (absGood (rawTarget s)) motive (λ _ → Slice)
-      | true => absQuery (rawTarget s)
-      | false => sliceAfter (rawTarget s) (toU8 63)
+  λ (+ s : Slice) → queryOf (rawTarget s)
 
 def versionView : run Π (+ s : Slice) → Slice :=
   λ (+ s : Slice) →
@@ -175,6 +190,55 @@ def lineOf : run Π (+ s : Slice) → Slice :=
 def versionTok : run Π (+ s : Slice) → Slice :=
   λ (+ s : Slice) →
     sliceAfter (sliceAfter (lineOf s) (toU8 32)) (toU8 32)
+
+-- Slice the first line once: three sliceUntil searches (LF, first SP,
+-- second SP) and O(1) sub-slices for the tails. Every field matches
+-- methodView, rawTarget, versionTok, and missingSpace.
+def rlMeth : run Π (+ rl : ReqLine) → Slice :=
+  λ (+ rl : ReqLine) →
+    match rl motive (λ _ → Slice)
+      | reqLine m _t _v _miss => m
+
+def rlTarget : run Π (+ rl : ReqLine) → Slice :=
+  λ (+ rl : ReqLine) →
+    match rl motive (λ _ → Slice)
+      | reqLine _m t _v _miss => t
+
+def rlVer : run Π (+ rl : ReqLine) → Slice :=
+  λ (+ rl : ReqLine) →
+    match rl motive (λ _ → Slice)
+      | reqLine _m _t v _miss => v
+
+def rlMiss : run Π (+ rl : ReqLine) → U64 :=
+  λ (+ rl : ReqLine) →
+    match rl motive (λ _ → U64)
+      | reqLine _m _t _v miss => miss
+
+def parseReqLineT : run Π (+ m : Slice) → Π (+ afterM : Slice) → Π (+ t : Slice) → ReqLine :=
+  λ (+ m : Slice) → λ (+ afterM : Slice) → λ (+ t : Slice) →
+    match (u64eq (sliceLen t) (sliceLen afterM)) motive (λ _ → ReqLine)
+      | true => reqLine m t b"" (toU64 1)
+      | false =>
+          reqLine m t (dropCR (slice afterM (addi (sliceLen t) (toU64 1)) (subi (subi (sliceLen afterM) (sliceLen t)) (toU64 1)))) (toU64 0)
+
+def parseReqLineAfterM : run Π (+ m : Slice) → Π (+ afterM : Slice) → ReqLine :=
+  λ (+ m : Slice) → λ (+ afterM : Slice) →
+    parseReqLineT m afterM (sliceUntil afterM (toU8 32))
+
+def parseReqLineM : run Π (+ first : Slice) → Π (+ m : Slice) → ReqLine :=
+  λ (+ first : Slice) → λ (+ m : Slice) →
+    match (u64eq (sliceLen m) (sliceLen first)) motive (λ _ → ReqLine)
+      | true => reqLine m b"" b"" (toU64 1)
+      | false =>
+          parseReqLineAfterM m (slice first (addi (sliceLen m) (toU64 1)) (subi (subi (sliceLen first) (sliceLen m)) (toU64 1)))
+
+def parseReqLineFirst : run Π (+ first : Slice) → ReqLine :=
+  λ (+ first : Slice) →
+    parseReqLineM first (sliceUntil first (toU8 32))
+
+def parseReqLine : run Π (+ s : Slice) → ReqLine :=
+  λ (+ s : Slice) →
+    parseReqLineFirst (sliceUntil s (toU8 10))
 
 def lower : run Π (+ b : U8) → U8 :=
   λ (+ b : U8) →
@@ -524,27 +588,37 @@ def parseCL : run Π (+ s : Slice) → U64 :=
             | true => clBad
             | false => digitsOrLong s)
 
+def missingSpaceRl : run Π (+ rl : ReqLine) → Bool :=
+  λ (+ rl : ReqLine) → u64eq (rlMiss rl) (toU64 1)
+
 def missingSpace : run Π (+ s : Slice) → Bool :=
-  λ (+ s : Slice) →
-    or (u64eq (sliceLen (methodView s)) (sliceLen (sliceUntil s (toU8 10))))
-      (u64eq (sliceLen (rawTarget s)) (sliceLen (sliceAfter (sliceUntil s (toU8 10)) (toU8 32))))
+  λ (+ s : Slice) → missingSpaceRl (parseReqLine s)
+
+def versionOkRl : run Π (+ rl : ReqLine) → Bool :=
+  λ (+ rl : ReqLine) →
+    or (spanEq (rlVer rl) b"HTTP/1.1") (spanEq (rlVer rl) b"HTTP/1.0")
 
 def versionOk : run Π (+ s : Slice) → Bool :=
-  λ (+ s : Slice) →
-    or (spanEq (versionTok s) b"HTTP/1.1") (spanEq (versionTok s) b"HTTP/1.0")
+  λ (+ s : Slice) → versionOkRl (parseReqLine s)
 
 -- The request-target is not optional. OPTIONS * is a target. A second
 -- space, as in `GET  HTTP/1.1`, leaves the target empty. Emptiness is
 -- the raw target: an absolute-form URI with no path still has one.
-def lineOk : run Π (+ s : Slice) → Bool :=
-  λ (+ s : Slice) →
-    and (not (isEmpty (rawTarget s))) (and (not (missingSpace s)) (versionOk s))
+def lineOkRl : run Π (+ rl : ReqLine) → Bool :=
+  λ (+ rl : ReqLine) →
+    and (not (isEmpty (rlTarget rl))) (and (not (missingSpaceRl rl)) (versionOkRl rl))
 
-def keepDefault : run Π (+ s : Slice) → Keep :=
-  λ (+ s : Slice) →
-    match (spanEq (versionTok s) b"HTTP/1.0") motive (λ _ → Keep)
+def lineOk : run Π (+ s : Slice) → Bool :=
+  λ (+ s : Slice) → lineOkRl (parseReqLine s)
+
+def keepDefaultRl : run Π (+ rl : ReqLine) → Keep :=
+  λ (+ rl : ReqLine) →
+    match (spanEq (rlVer rl) b"HTTP/1.0") motive (λ _ → Keep)
       | true => keep-no
       | false => keep-yes
+
+def keepDefault : run Π (+ s : Slice) → Keep :=
+  λ (+ s : Slice) → keepDefaultRl (parseReqLine s)
 
 def blank : run HSt :=
   hst (toU64 0) (toU64 0) (toU64 4) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
@@ -1743,20 +1817,26 @@ def hostCountSt : run Π (st : HSt) → U64 :=
   λ (st : HSt) → scanAS st
 
 -- HTTP/1.0 may omit Host. HTTP/1.1 needs exactly one. Two is always bad.
-def hostBadSt : run Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
-  λ (+ st : HSt) → λ (+ s : Slice) →
-    match (spanEq (versionTok s) b"HTTP/1.0") motive (λ _ → Bool)
+def hostBadStRl : run Π (+ st : HSt) → Π (+ rl : ReqLine) → Bool :=
+  λ (+ st : HSt) → λ (+ rl : ReqLine) →
+    match (spanEq (rlVer rl) b"HTTP/1.0") motive (λ _ → Bool)
       | true => u64eq (hostCountSt st) (toU64 2)
       | false => not (u64eq (hostCountSt st) (toU64 1))
 
-def keepOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Keep :=
-  λ (+ st : HSt) → λ (+ s : Slice) →
+def hostBadSt : run Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
+  λ (+ st : HSt) → λ (+ s : Slice) → hostBadStRl st (parseReqLine s)
+
+def keepOfStRl : run Π (+ st : HSt) → Π (+ rl : ReqLine) → Keep :=
+  λ (+ st : HSt) → λ (+ rl : ReqLine) →
     match (has (scanFl st) (toU64 64)) motive (λ _ → Keep)
       | true =>
           (match (has (scanFl st) (toU64 16)) motive (λ _ → Keep)
             | true => keep-yes
             | false => keep-no)
-      | false => keepDefault s
+      | false => keepDefaultRl rl
+
+def keepOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Keep :=
+  λ (+ st : HSt) → λ (+ s : Slice) → keepOfStRl st (parseReqLine s)
 
 def bodyShortSt : run Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
   λ (+ st : HSt) → λ (+ s : Slice) →
@@ -1842,17 +1922,23 @@ def knownMethod : run Π (+ s : Slice) → Bool :=
               (or (spanEq s b"OPTIONS")
                 (spanEq s b"PATCH"))))))
 
-def methodCode : run Π (+ s : Slice) → U64 :=
-  λ (+ s : Slice) →
-    match (u64eq (methFold (methodView s)) (toU64 2)) motive (λ _ → U64)
+def methodCodeRl : run Π (+ rl : ReqLine) → U64 :=
+  λ (+ rl : ReqLine) →
+    match (u64eq (methFold (rlMeth rl)) (toU64 2)) motive (λ _ → U64)
       | true => toU64 2
       | false =>
-          (match (and (spanEq (rawTarget s) b"*") (not (spanEq (methodView s) b"OPTIONS"))) motive (λ _ → U64)
+          (match (and (spanEq (rlTarget rl) b"*") (not (spanEq (rlMeth rl) b"OPTIONS"))) motive (λ _ → U64)
             | true => toU64 2
             | false =>
-                (match (knownMethod (methodView s)) motive (λ _ → U64)
+                (match (knownMethod (rlMeth rl)) motive (λ _ → U64)
                   | true => toU64 0
                   | false => toU64 1))
+
+def methodCode : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) → methodCodeRl (parseReqLine s)
+
+def methodBadRl : run Π (+ rl : ReqLine) → Bool :=
+  λ (+ rl : ReqLine) → u64eq (methodCodeRl rl) (toU64 2)
 
 def methodBad : run Π (+ s : Slice) → Bool :=
   λ (+ s : Slice) → u64eq (methodCode s) (toU64 2)
@@ -1863,19 +1949,25 @@ def methodBad : run Π (+ s : Slice) → Bool :=
 -- absolute-form, so "CONNECT http:80" stays raw. On any other
 -- method, "http:foo" and "http:/foo" have no authority and are
 -- malformed.
+def formBadRl : run Π (+ rl : ReqLine) → Bool :=
+  λ (+ rl : ReqLine) →
+    match (spanEq (rlMeth rl) b"CONNECT") motive (λ _ → Bool)
+      | true => not (u64nil (absColon (rlTarget rl)))
+      | false => or (absBad (rlTarget rl)) (absNoAuth (rlTarget rl))
+
 def formBad : run Π (+ s : Slice) → Bool :=
-  λ (+ s : Slice) →
-    match (spanEq (methodView s) b"CONNECT") motive (λ _ → Bool)
-      | true => not (u64nil (absColon (rawTarget s)))
-      | false => or (absBad (rawTarget s)) (absNoAuth (rawTarget s))
+  λ (+ s : Slice) → formBadRl (parseReqLine s)
 
 -- Absolute-form validation runs only when the target starts with
 -- 'h' or 'H'. Origin-form and asterisk-form skip it.
+def reqBadRl : run Π (+ st : HSt) → Π (+ rl : ReqLine) → Bool :=
+  λ (+ st : HSt) → λ (+ rl : ReqLine) →
+    match (absLead (rlTarget rl)) motive (λ _ → Bool)
+      | true => or (methodBadRl rl) (or (teBadSt st) (or (hostBadStRl st rl) (formBadRl rl)))
+      | false => or (methodBadRl rl) (or (teBadSt st) (hostBadStRl st rl))
+
 def reqBad : run Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
-  λ (+ st : HSt) → λ (+ s : Slice) →
-    match (absLead (rawTarget s)) motive (λ _ → Bool)
-      | true => or (methodBad s) (or (teBadSt st) (or (hostBadSt st s) (formBad s)))
-      | false => or (methodBad s) (or (teBadSt st) (hostBadSt st s))
+  λ (+ st : HSt) → λ (+ s : Slice) → reqBadRl st (parseReqLine s)
 
 -- 0 none, 1 chunked, 2 unknown coding, 3 bad framing.
 def teBadSt : run Π (+ st : HSt) → Bool :=
@@ -2563,6 +2655,45 @@ def headOk : run Π (+ s : Slice) → Bool :=
       | true => headOkSt (scan s)
       | false => true
 
+def statusOfAtCheck : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ rl : ReqLine) → Π (+ s : Slice) → Status :=
+  λ (+ hend : U64) → λ (+ st : HSt) → λ (+ rl : ReqLine) → λ (+ s : Slice) →
+    match (lineOkRl rl) motive (λ _ → Status)
+      | true =>
+          (match (and (headersOkSt st) (headOkSt st)) motive (λ _ → Status)
+            | true =>
+                (match (reqBadRl st rl) motive (λ _ → Status)
+                  | true => status-malformed
+                  | false =>
+                      (match (teUnkSt st) motive (λ _ → Status)
+                        | true => status-unimplemented
+                        | false =>
+                            (match (teChunkSt st) motive (λ _ → Status)
+                              | true => chunkStatusAt hend s
+                              | false =>
+                                  (match (streamLenAt hend st s) motive (λ _ → Status)
+                                    | true => status-ok
+                                    | false =>
+                                        (match (bodyShortAt hend st s) motive (λ _ → Status)
+                                          | true => status-need-more
+                                          | false => status-ok)))))
+            | false => status-malformed)
+      | false => status-malformed
+
+def statusOfAtRl : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ rl : ReqLine) → Π (+ s : Slice) → Status :=
+  λ (+ hend : U64) → λ (+ st : HSt) → λ (+ rl : ReqLine) → λ (+ s : Slice) →
+    match (has (scanFl st) (toU64 8192)) motive (λ _ → Status)
+      | true => status-malformed
+      | false =>
+          (match (headersDoneAt hend s) motive (λ _ → Status)
+            | true =>
+                (match (u64lt headerLimit (headerEndAt hend s)) motive (λ _ → Status)
+                  | true => status-malformed
+                  | false => statusOfAtCheck hend st rl s)
+            | false =>
+                (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Status)
+                  | true => status-malformed
+                  | false => status-need-more))
+
 def statusOfAt : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Status :=
   λ (+ hend : U64) → λ (+ st : HSt) → λ (+ s : Slice) →
     match (has (scanFl st) (toU64 8192)) motive (λ _ → Status)
@@ -2572,28 +2703,7 @@ def statusOfAt : run Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) 
             | true =>
                 (match (u64lt headerLimit (headerEndAt hend s)) motive (λ _ → Status)
                   | true => status-malformed
-                  | false =>
-                      (match (lineOk s) motive (λ _ → Status)
-                        | true =>
-                            (match (and (headersOkSt st) (headOkSt st)) motive (λ _ → Status)
-                              | true =>
-                                  (match (reqBad st s) motive (λ _ → Status)
-                                    | true => status-malformed
-                                    | false =>
-                                        (match (teUnkSt st) motive (λ _ → Status)
-                                          | true => status-unimplemented
-                                          | false =>
-                                              (match (teChunkSt st) motive (λ _ → Status)
-                                                | true => chunkStatusAt hend s
-                                                | false =>
-                                                    (match (streamLenAt hend st s) motive (λ _ → Status)
-                                                      | true => status-ok
-                                                      | false =>
-                                                          (match (bodyShortAt hend st s) motive (λ _ → Status)
-                                                            | true => status-need-more
-                                                            | false => status-ok)))))
-                              | false => status-malformed)
-                        | false => status-malformed))
+                  | false => statusOfAtCheck hend st (parseReqLine s) s)
             | false =>
                 (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Status)
                   | true => status-malformed
@@ -2704,10 +2814,49 @@ def chunkStatus : run Π (+ s : Slice) → Status :=
                         | true => status-ok
                         | false => status-need-more)))
 
+def statusOfStCheck : run Π (+ st : HSt) → Π (+ rl : ReqLine) → Π (+ s : Slice) → Status :=
+  λ (+ st : HSt) → λ (+ rl : ReqLine) → λ (+ s : Slice) →
+    match (lineOkRl rl) motive (λ _ → Status)
+      | true =>
+          (match (and (headersOkSt st) (headOkSt st)) motive (λ _ → Status)
+            | true =>
+                (match (reqBadRl st rl) motive (λ _ → Status)
+                  | true => status-malformed
+                  | false =>
+                      (match (teUnkSt st) motive (λ _ → Status)
+                        | true => status-unimplemented
+                        | false =>
+                            (match (teChunkSt st) motive (λ _ → Status)
+                              | true => chunkStatus s
+                              | false =>
+                                  (match (streamLenSt st s) motive (λ _ → Status)
+                                    | true => status-ok
+                                    | false =>
+                                        (match (bodyShortSt st s) motive (λ _ → Status)
+                                          | true => status-need-more
+                                          | false => status-ok)))))
+            | false => status-malformed)
+      | false => status-malformed
+
 -- A bare LF is malformed even when the header block is unfinished.
 -- An unknown transfer coding is status-unimplemented here, so a
 -- caller that only reads classify cannot treat it as success.
 -- Chunked that is not final is teBad and stays malformed.
+def statusOfStRl : run Π (+ st : HSt) → Π (+ rl : ReqLine) → Π (+ s : Slice) → Status :=
+  λ (+ st : HSt) → λ (+ rl : ReqLine) → λ (+ s : Slice) →
+    match (has (scanFl st) (toU64 8192)) motive (λ _ → Status)
+      | true => status-malformed
+      | false =>
+          (match (headersDone s) motive (λ _ → Status)
+            | true =>
+                (match (u64lt headerLimit (headerEnd s)) motive (λ _ → Status)
+                  | true => status-malformed
+                  | false => statusOfStCheck st rl s)
+            | false =>
+                (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Status)
+                  | true => status-malformed
+                  | false => status-need-more))
+
 def statusOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Status :=
   λ (+ st : HSt) → λ (+ s : Slice) →
     match (has (scanFl st) (toU64 8192)) motive (λ _ → Status)
@@ -2717,28 +2866,7 @@ def statusOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Status :=
             | true =>
                 (match (u64lt headerLimit (headerEnd s)) motive (λ _ → Status)
                   | true => status-malformed
-                  | false =>
-                      (match (lineOk s) motive (λ _ → Status)
-                        | true =>
-                            (match (and (headersOkSt st) (headOkSt st)) motive (λ _ → Status)
-                              | true =>
-                                  (match (reqBad st s) motive (λ _ → Status)
-                                    | true => status-malformed
-                                    | false =>
-                                        (match (teUnkSt st) motive (λ _ → Status)
-                                          | true => status-unimplemented
-                                          | false =>
-                                              (match (teChunkSt st) motive (λ _ → Status)
-                                                | true => chunkStatus s
-                                                | false =>
-                                                    (match (streamLenSt st s) motive (λ _ → Status)
-                                                      | true => status-ok
-                                                      | false =>
-                                                          (match (bodyShortSt st s) motive (λ _ → Status)
-                                                            | true => status-need-more
-                                                            | false => status-ok)))))
-                              | false => status-malformed)
-                        | false => status-malformed))
+                  | false => statusOfStCheck st (parseReqLine s) s)
             | false =>
                 (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Status)
                   | true => status-malformed
@@ -2747,9 +2875,13 @@ def statusOfSt : run Π (+ st : HSt) → Π (+ s : Slice) → Status :=
 def statusOf : run Π (+ s : Slice) → Status :=
   λ (+ s : Slice) → statusOfSt (scan s) s
 
+def classifyStRl : run Π (+ st : HSt) → Π (+ rl : ReqLine) → Π (+ s : Slice) → Classified :=
+  λ (+ st : HSt) → λ (+ rl : ReqLine) → λ (+ s : Slice) →
+    classified (statusOfStRl st rl s) (keepOfStRl st rl)
+
 def classifySt : run Π (+ st : HSt) → Π (+ s : Slice) → Classified :=
   λ (+ st : HSt) → λ (+ s : Slice) →
-    classified (statusOfSt st s) (keepOfSt st s)
+    classifyStRl st (parseReqLine s) s
 
 def classify : run Π (+ s : Slice) → Classified :=
   λ (+ s : Slice) → classifySt (scan s) s
@@ -2979,22 +3111,29 @@ def headerName : run Π (+ buf : Slice) → Π (+ index : U64) → Slice :=
 -- headerValue replaces the value of a Host field that is present.
 -- It does not insert a row. findHeader of "host" returns the
 -- authority even when that field is absent.
-def headerValue : run Π (+ buf : Slice) → Π (+ index : U64) → Slice :=
-  λ (+ buf : Slice) → λ (+ index : U64) →
-    match (absGood (rawTarget buf)) motive (λ _ → Slice)
+def headerValueAt : run Π (+ buf : Slice) → Π (+ index : U64) → Π (+ t : Slice) → Slice :=
+  λ (+ buf : Slice) → λ (+ index : U64) → λ (+ t : Slice) →
+    match (absGood t) motive (λ _ → Slice)
       | true =>
           (match (nameEq (headerName buf index) b"host") motive (λ _ → Slice)
-            | true => absAuth (rawTarget buf)
+            | true => absAuth t
             | false => spanOrMiss buf (headerWalk buf (toU64 3) b"" index))
       | false => spanOrMiss buf (headerWalk buf (toU64 3) b"" index)
+
+def headerValue : run Π (+ buf : Slice) → Π (+ index : U64) → Slice :=
+  λ (+ buf : Slice) → λ (+ index : U64) →
+    headerValueAt buf index (rawTarget buf)
+
+def findHostAt : run Π (+ buf : Slice) → Π (+ name : Slice) → Π (+ t : Slice) → Slice :=
+  λ (+ buf : Slice) → λ (+ name : Slice) → λ (+ t : Slice) →
+    match (absGood t) motive (λ _ → Slice)
+      | true => absAuth t
+      | false => spanOrMiss buf (headerWalk buf (toU64 1) name (toU64 0))
 
 def findHeader : run Π (+ buf : Slice) → Π (+ name : Slice) → Slice :=
   λ (+ buf : Slice) → λ (+ name : Slice) →
     match (nameEq name b"host") motive (λ _ → Slice)
-      | true =>
-          (match (absGood (rawTarget buf)) motive (λ _ → Slice)
-            | true => absAuth (rawTarget buf)
-            | false => spanOrMiss buf (headerWalk buf (toU64 1) name (toU64 0)))
+      | true => findHostAt buf name (rawTarget buf)
       | false => spanOrMiss buf (headerWalk buf (toU64 1) name (toU64 0))
 
 def method-get : evidence {methodView b"GET /health HTTP/1.1\r\n" ≡ b"GET" : Slice} := refl
@@ -3743,4 +3882,50 @@ def connect-abs : evidence {statusOf b"CONNECT http://h:443 HTTP/1.1\r\nHost: h:
 def opt-star-target : evidence {targetView b"OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n" ≡ b"*" : Slice} := refl
 
 def abs-10-host : evidence {findHeader b"GET http://h/a HTTP/1.0\r\nHost: other\r\n\r\n" b"host" ≡ b"h" : Slice} := refl
+
+-- parseReqLine slices the request line once and agrees with the
+-- standalone view functions across normal, absolute-form, asterisk,
+-- CONNECT, missing-space, trailing-space, extra-version, and bare-LF
+-- inputs.
+def rl-get-meth : evidence {rlMeth (parseReqLine b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n") ≡ methodView b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n" : Slice} := refl
+
+def rl-get-target : evidence {rlTarget (parseReqLine b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n") ≡ rawTarget b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n" : Slice} := refl
+
+def rl-get-ver : evidence {rlVer (parseReqLine b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n") ≡ versionTok b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n" : Slice} := refl
+
+def rl-get-miss : evidence {missingSpaceRl (parseReqLine b"GET /health HTTP/1.1\r\nHost: t\r\n\r\n") ≡ false : Bool} := refl
+
+def rl-10-ver : evidence {rlVer (parseReqLine b"GET / HTTP/1.0\r\n\r\n") ≡ versionTok b"GET / HTTP/1.0\r\n\r\n" : Slice} := refl
+
+def rl-abs-target : evidence {rlTarget (parseReqLine b"GET http://h/a?x=1 HTTP/1.1\r\nHost: t\r\n\r\n") ≡ rawTarget b"GET http://h/a?x=1 HTTP/1.1\r\nHost: t\r\n\r\n" : Slice} := refl
+
+def rl-star-target : evidence {rlTarget (parseReqLine b"OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n") ≡ rawTarget b"OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n" : Slice} := refl
+
+def rl-glued-meth : evidence {rlMeth (parseReqLine b"GET/feed\r\n") ≡ methodView b"GET/feed\r\n" : Slice} := refl
+
+def rl-glued-target : evidence {rlTarget (parseReqLine b"GET/feed\r\n") ≡ rawTarget b"GET/feed\r\n" : Slice} := refl
+
+def rl-glued-ver : evidence {rlVer (parseReqLine b"GET/feed\r\n") ≡ versionTok b"GET/feed\r\n" : Slice} := refl
+
+def rl-glued-miss : evidence {missingSpaceRl (parseReqLine b"GET/feed\r\n") ≡ true : Bool} := refl
+
+def rl-one-sp-meth : evidence {rlMeth (parseReqLine b"GET /health\r\n") ≡ methodView b"GET /health\r\n" : Slice} := refl
+
+def rl-one-sp-target : evidence {rlTarget (parseReqLine b"GET /health\r\n") ≡ rawTarget b"GET /health\r\n" : Slice} := refl
+
+def rl-one-sp-ver : evidence {rlVer (parseReqLine b"GET /health\r\n") ≡ versionTok b"GET /health\r\n" : Slice} := refl
+
+def rl-one-sp-miss : evidence {missingSpaceRl (parseReqLine b"GET /health\r\n") ≡ true : Bool} := refl
+
+def rl-empty-target : evidence {lineOkRl (parseReqLine b"GET  HTTP/1.1\r\nHost: t\r\n\r\n") ≡ false : Bool} := refl
+
+def rl-trail-sp-miss : evidence {missingSpaceRl (parseReqLine b"GET / ") ≡ false : Bool} := refl
+
+def rl-trail-sp-ver : evidence {rlVer (parseReqLine b"GET / ") ≡ versionTok b"GET / " : Slice} := refl
+
+def rl-extra-ver : evidence {rlVer (parseReqLine b"GET / HTTP/1.1extra\r\n") ≡ versionTok b"GET / HTTP/1.1extra\r\n" : Slice} := refl
+
+def rl-empty-buf-miss : evidence {missingSpaceRl (parseReqLine b"") ≡ true : Bool} := refl
+
+def rl-bare-lf-ver : evidence {rlVer (parseReqLine b"GET / HTTP/1.1\nHost: t\n\n") ≡ versionTok b"GET / HTTP/1.1\nHost: t\n\n" : Slice} := refl
 
