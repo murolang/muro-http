@@ -584,28 +584,39 @@ def finOk : run Π (+ code : U64) → Π (+ hend : U64) → Π (+ te : U64) → 
       | false => owe code hend te sawCL cl
 
 -- The views every read arm needs, bound once per buffer and passed
--- down as arguments. he is headerEnd s (one CRLF fold over the
--- buffer). rl is parseReqLine s (the request line sliced once).
--- m is methodCodeRl rl. v11 is ver11Rl rl. v10 is rlVer rl equal to
--- HTTP/1.0 (hostBadV10 and keepV10). isHd is isHeadRl rl
+-- down as arguments. he is headerEndFor hend te s (reusing a known
+-- hend, resuming from cursorDone - 3 on a parked cursor, or scanning
+-- from 0 on a fresh buffer). When headers are still open, onIncomplete
+-- handles the verdict without slicing the request line. Once headers
+-- are done, rl is parseReqLine s (the request line sliced once), m is
+-- methodCodeRl rl, v11 is ver11Rl rl, v10 is rlVer rl equal to
+-- HTTP/1.0 (hostBadV10 and keepV10), and isHd is isHeadRl rl
 -- (wantContHsHead). Each agrees with the pure call the request book
 -- makes at those sites, so every arm below computes what statusOfAt,
 -- policy, wantCont, and keepOfSt compute. Only the number of walks
 -- over the buffer changes.
 
--- headerEndFrom with headerEnd s passed in as he.
+-- headerEndFrom with headerEnd s passed in as he (kept as public API).
 def headerEndFromHe : run Π (+ he : U64) → Π (+ s : Slice) → Π (+ cur : U64) → U64 :=
   λ (+ he : U64) → λ (+ s : Slice) → λ (+ cur : U64) →
     match (and (tagged cur) (not (u64lt (sliceLen s) (cursorDone cur)))) motive (λ _ → U64)
       | true => headerEndRel (slice s (back3 (cursorDone cur)) (subi (sliceLen s) (back3 (cursorDone cur)))) (back3 (cursorDone cur)) (sliceLen s)
       | false => he
 
--- rememberFrom with headerEnd s passed in as he.
+-- rememberFrom with headerEnd s passed in as he (kept as public API).
 def rememberHe : run Π (+ he : U64) → Π (+ hend : U64) → Π (+ cur : U64) → Π (+ s : Slice) → U64 :=
   λ (+ he : U64) → λ (+ hend : U64) → λ (+ cur : U64) → λ (+ s : Slice) →
     match (endKnown hend s) motive (λ _ → U64)
       | true => hend
       | false => storedEnd (headerEndFromHe he s cur) s
+
+-- Store a headerEnd already resolved by headerEndFor without running
+-- headerEndRel a second time.
+def rememberBound : run Π (+ he : U64) → Π (+ hend : U64) → Π (+ s : Slice) → U64 :=
+  λ (+ he : U64) → λ (+ hend : U64) → λ (+ s : Slice) →
+    match (endKnown hend s) motive (λ _ → U64)
+      | true => hend
+      | false => storedEnd he s
 
 -- headersDoneAt and headerEndAt with headerEnd s passed in as he.
 def headersDoneHe : run Π (+ he : U64) → Π (+ hend : U64) → Π (+ s : Slice) → Bool :=
@@ -749,17 +760,44 @@ def onStatus : run Π (+ st : Status) → Π (+ he : U64) → Π (+ isHd : Bool)
                   | false => parkRead sent now dl idle (toU64 0) (packCur hs (sliceLen s)) (packFl hs) (scanCL hs)))
       | status-unimplemented => owe (toU64 501) hend te sawCL cl
 
+-- Fast path while headers are still open: matches statusHeRl + onStatus
+-- when headersDoneHe is false, without parsing the request line.
+def onIncomplete : run Π (+ hs : HSt) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ hs : HSt) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    match (has (scanFl hs) (toU64 8192)) motive (λ _ → Out)
+      | true =>
+          (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Out)
+            | true => owe (capCode s) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+            | false => owe (toU64 400) (toU64 0) (toU64 0) (toU64 0) (toU64 0))
+      | false =>
+          (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Out)
+            | true => owe (capCode s) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+            | false =>
+                (match (u64eq fin (toU64 1)) motive (λ _ → Out)
+                  | true => owe (toU64 400) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                  | false => parkRead sent now dl idle (toU64 0) (packCur hs (sliceLen s)) (packFl hs) (scanCL hs)))
+
 def onBufScan : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
   λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
     onStatus (statusHeRl he rl m v10 hend hs s) he (isHeadRl rl) m v11 v10 hs hend (teWhen hend hs s) (sawCLWhen hend hs s) (clWhen hend hs s) fin sent s max now dl idle
 
+def onBufRlEnd : run Π (+ he : U64) → Π (+ hend2 : U64) → Π (+ rl : ReqLine) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
+  λ (+ he : U64) → λ (+ hend2 : U64) → λ (+ rl : ReqLine) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+    onBufScan he rl (methodCodeRl rl) (ver11Rl rl) (spanEq (rlVer rl) b"HTTP/1.0") (scanFor hend te sawCL cl s) hend2 fin sent s max now dl idle
+
 def onBufRl : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    onBufScan he rl (methodCodeRl rl) (ver11Rl rl) (spanEq (rlVer rl) b"HTTP/1.0") (scanFor hend te sawCL cl s) (rememberHe he hend te s) fin sent s max now dl idle
+    onBufRlEnd he (rememberBound he hend s) rl fin sent s max now dl idle hend te sawCL cl
+
+def onBufEnd : run Π (+ he : U64) → Π (+ hend2 : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
+  λ (+ he : U64) → λ (+ hend2 : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+    match (headersDoneHe he hend2 s) motive (λ _ → Out)
+      | true => onBufRlEnd he hend2 (parseReqLine s) fin sent s max now dl idle hend te sawCL cl
+      | false => onIncomplete (scanFor hend te sawCL cl s) fin sent s now dl idle
 
 def onBufHe : run Π (+ he : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ he : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    onBufRl he (parseReqLine s) fin sent s max now dl idle hend te sawCL cl
+    onBufEnd he (rememberBound he hend s) fin sent s max now dl idle hend te sawCL cl
 
 -- Every Out the read arms build has wake 0 or arm now dl idle.
 -- onBufV runs them on the mark clock (now 1, dl 0, idle 0), where
@@ -781,7 +819,7 @@ def stamp : run Π (+ o : Out) → Π (+ now : U64) → Π (+ dl : U64) → Π (
 
 def onBufV : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    onBufHe (headerEnd s) fin sent s max (toU64 1) (toU64 0) (toU64 0) hend te sawCL cl
+    onBufHe (headerEndFor hend te s) fin sent s max (toU64 1) (toU64 0) (toU64 0) hend te sawCL cl
 
 def onBuf : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
@@ -1975,6 +2013,27 @@ def dripBadNameOnce : run Out :=
 def drip-bad-val-resume : evidence {dripBadVal2 ≡ dripBadValOnce : Out} := refl
 
 def drip-bad-name-resume : evidence {dripBadName2 ≡ dripBadNameOnce : Out} := refl
+
+def dripMulti1 : run Out :=
+  step0 readSt factBytes lineBuf max10 (toU64 0) (toU64 0)
+
+def dripMulti2 : run Out :=
+  step0 (take dripMulti1) factBytes dripMultiPre max10 (toU64 0) (toU64 0)
+
+def dripMulti3 : run Out :=
+  step0 (take dripMulti2) factBytes dripMultiFull max10 (toU64 0) (toU64 0)
+
+def dripMultiOnce : run Out :=
+  step0 readSt factBytes dripMultiFull max10 (toU64 0) (toU64 0)
+
+def drip-three-chunk : evidence {dripMulti3 ≡ dripMultiOnce : Out} := refl
+
+def dripBarePre : run Slice :=
+  b"GET / HTTP/1.1\nHost: h\r\n"
+
+def drip-bare-incomplete : evidence {step0 readSt factBytes dripBarePre max10 (toU64 0) (toU64 0) ≡ owe (toU64 400) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+
+def drip-bare-resumed : evidence {step0 (take dripMulti1) factBytes dripBarePre max10 (toU64 0) (toU64 0) ≡ owe (toU64 400) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
 
 -- statusHe is statusOfAt with headerEnd, methodCode, and the HTTP/1.0
 -- test bound by the caller. Each pair below is the unknown end (0)

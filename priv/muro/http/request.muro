@@ -1801,14 +1801,230 @@ def cursorLive : run Π (+ cur : U64) → Π (+ flw : U64) → Π (+ s : Slice) 
                                       (u64le (andi (wordQ flw (toU64 4194304)) (toU64 7)) (toU64 6)))))))
       | false => false
 
--- Fold stepB from `base`, on the whole buffer, so a CR just before
--- `base` is still visible. The index is absolute.
+-- Header-only scanner used by scanTail after the line straddling `base`
+-- has been finished. Keeping this a single-argument sliceFold lets
+-- Muro.Emit.FoldFast.hot_try compile it to the same :binary.match jump
+-- loop on '\n' and ':' as scan/1 in Elixir (and muro__find2 in C).
+-- Request-line-dependent checks (HTTP/1.0 Transfer-Encoding and empty
+-- Host on HTTP/1.1 origin-form) are deferred to mergeHSt; aL records
+-- whether an empty Host field was seen in the suffix.
+def finishHdrHost : run Π (+ i : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ cls : U64) → HSt :=
+  λ (+ i : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ cls : U64) →
+    match (u64eq cls (toU64 2)) motive (λ _ → HSt)
+      | true => nextLine i (withBit fl (toU64 32)) cl (hostBump aS) aL
+      | false =>
+          (match (u64eq cls (toU64 1)) motive (λ _ → HSt)
+            | true => nextLine i fl cl (hostBump aS) (toU64 1)
+            | false => nextLine i fl cl (hostBump aS) aL)
+
+def teApplyHdr : run Π (+ fl : U64) → Π (+ raw : Slice) → U64 :=
+  λ (+ fl : U64) → λ (+ raw : Slice) →
+    match (or (has fl (toU64 4)) (has fl (toU64 2))) motive (λ _ → U64)
+      | true => withBit (withBit fl (toU64 4)) (toU64 128)
+      | false => withBit (ori fl (teBits raw)) (toU64 4)
+
+def finishHdrKnown : run Π (+ i : U64) → Π (+ raw : Slice) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ wh : U64) → HSt :=
+  λ (+ i : U64) → λ (+ raw : Slice) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ wh : U64) →
+    match (u64eq wh (toU64 5)) motive (λ _ → HSt)
+      | true => nextLine i fl cl aS aL
+      | false =>
+          (match (u64eq wh (toU64 1)) motive (λ _ → HSt)
+            | true => finishCL i fl cl aS aL (trimmed raw)
+            | false =>
+                (match (u64eq wh (toU64 2)) motive (λ _ → HSt)
+                  | true => finishHdrHost i fl cl aS aL (hostClass (trimmed raw))
+                  | false =>
+                      (match (u64eq wh (toU64 3)) motive (λ _ → HSt)
+                        | true => nextLine i (finishConn raw fl) cl aS aL
+                        | false =>
+                            (match (u64eq wh (toU64 4)) motive (λ _ → HSt)
+                              | true => nextLine i (teApplyHdr fl (trimmed raw)) cl aS aL
+                              | false =>
+                                  (match (u64eq wh (toU64 6)) motive (λ _ → HSt)
+                                    | true => nextLine i (expApply fl raw) cl aS aL
+                                    | false => nextLine i fl cl aS aL)))))
+
+def finishHdrVal : run Π (+ i : U64) → Π (+ raw : Slice) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ wh : U64) → HSt :=
+  λ (+ i : U64) → λ (+ raw : Slice) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ wh : U64) →
+    finishHdrKnown i raw (valFl raw fl) cl aS aL wh
+
+def finishHdrLineAt : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ ls : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ wh : U64) → Π (+ mark : U64) → Π (+ endI : U64) → HSt :=
+  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ ls : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ wh : U64) → λ (+ mark : U64) → λ (+ endI : U64) →
+    match (u64eq endI ls) motive (λ _ → HSt)
+      | true => hst (addi i (toU64 1)) (addi i (toU64 1)) (toU64 2) fl cl aS aL (toU64 0) (toU64 0)
+      | false =>
+          (match (has fl (toU64 1)) motive (λ _ → HSt)
+            | true => finishHdrVal i (slice buf mark (subi endI mark)) fl cl aS aL wh
+            | false => hst i ls (toU64 3) (withBit (withBit fl (toU64 32)) (toU64 8)) cl aS aL wh mark)
+
+def finishHdrLine : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ ls : U64) → Π (+ ph : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (wh : U64) → Π (mark : U64) → HSt :=
+  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ ls : U64) → λ (+ ph : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (wh : U64) → λ (mark : U64) →
+    match (or (u64eq ph (toU64 2)) (u64eq ph (toU64 3))) motive (λ _ → HSt)
+      | true => hst i ls ph fl cl aS aL wh mark
+      | false => finishHdrLineAt buf i ls fl cl aS aL wh mark (contentEnd buf i ls)
+
+def stepHdr : run Π (+ buf : Slice) → Π (+ b : U8) → Π (+ i : U64) → Π (+ st : HSt) → HSt :=
+  λ (+ buf : Slice) → λ (+ b : U8) → λ (+ i : U64) → λ (+ st : HSt) →
+    match st motive (λ _ → HSt)
+      | hst _i ls ph fl cl aS aL wh mark =>
+          (match (or (u64eq ph (toU64 2)) (u64eq ph (toU64 3))) motive (λ _ → HSt)
+            | true => st
+            | false =>
+                (match (u8eq b (toU8 10)) motive (λ _ → HSt)
+                  | true =>
+                      (match (crBefore buf i) motive (λ _ → HSt)
+                        | true => finishHdrLine buf i ls ph fl cl aS aL wh mark
+                        | false => finishHdrLine buf i ls ph (withBit fl (toU64 8192)) cl aS aL wh mark)
+                  | false =>
+                      (match (and (u64eq ph (toU64 0)) (u8eq b (toU8 58))) motive (λ _ → HSt)
+                        | true => onColon buf i ls fl cl aS aL
+                        | false => st)))
+
+def hdrBlank : run HSt :=
+  hst (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def scanHdrs : run Π (+ s : Slice) → HSt :=
+  λ (+ s : Slice) →
+    sliceFold HSt hdrBlank
+      (λ (b : U8) → λ (r : Slice) → λ (st : HSt) → stepHdr s b (byteIndex s r) st)
+      s
+
+def mergeHostCount : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) →
+    match (u64lt (toU64 2) (addi a b)) motive (λ _ → U64)
+      | true => toU64 2
+      | false => addi a b
+
+def mergeConnFlAt : run Π (+ c1 : U64) → Π (+ c2 : U64) → U64 :=
+  λ (+ c1 : U64) → λ (+ c2 : U64) →
+    match (or (u64eq c1 (toU64 64)) (u64eq c2 (toU64 64))) motive (λ _ → U64)
+      | true => toU64 64
+      | false =>
+          (match (or (u64eq c1 (toU64 80)) (u64eq c2 (toU64 80))) motive (λ _ → U64)
+            | true => toU64 80
+            | false => toU64 0)
+
+def mergeConnFl : run Π (+ fl1 : U64) → Π (+ fl2 : U64) → U64 :=
+  λ (+ fl1 : U64) → λ (+ fl2 : U64) →
+    mergeConnFlAt (andi fl1 (toU64 80)) (andi fl2 (toU64 80))
+
+def mergeExpFl : run Π (+ fl1 : U64) → Π (+ fl2 : U64) → U64 :=
+  λ (+ fl1 : U64) → λ (+ fl2 : U64) →
+    match (has fl1 (toU64 1024)) motive (λ _ → U64)
+      | true =>
+          (match (has fl2 (toU64 1024)) motive (λ _ → U64)
+            | true => ori (andi fl1 (toU64 7168)) (toU64 4096)
+            | false => andi fl1 (toU64 7168))
+      | false => andi fl2 (toU64 7168)
+
+def mergeTeFl : run Π (+ s : Slice) → Π (+ fl1 : U64) → Π (+ fl2 : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ fl1 : U64) → λ (+ fl2 : U64) →
+    match (has fl2 (toU64 4)) motive (λ _ → U64)
+      | true =>
+          (match (or (has fl1 (toU64 4)) (or (has fl1 (toU64 2)) (spanEq (versionTok s) b"HTTP/1.0"))) motive (λ _ → U64)
+            | true => ori (andi fl1 (toU64 900)) (toU64 132)
+            | false => andi fl2 (toU64 900))
+      | false =>
+          (match (and (has fl1 (toU64 4)) (has fl2 (toU64 2))) motive (λ _ → U64)
+            | true => ori (andi fl1 (toU64 900)) (toU64 128)
+            | false => andi fl1 (toU64 900))
+
+def mergeEmptyHostFl : run Π (+ s : Slice) → Π (+ aL2 : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ aL2 : U64) →
+    match (u64eq aL2 (toU64 1)) motive (λ _ → U64)
+      | true =>
+          (match (and (not (spanEq (versionTok s) b"HTTP/1.0")) (originForm s)) motive (λ _ → U64)
+            | true => toU64 32
+            | false => toU64 0)
+      | false => toU64 0
+
+def mergeDupCLFl : run Π (+ fl1 : U64) → Π (+ fl2 : U64) → U64 :=
+  λ (+ fl1 : U64) → λ (+ fl2 : U64) →
+    match (and (has fl1 (toU64 2)) (has fl2 (toU64 2))) motive (λ _ → U64)
+      | true => toU64 32
+      | false => toU64 0
+
+def mergeFl : run Π (+ s : Slice) → Π (+ fl1 : U64) → Π (+ fl2 : U64) → Π (+ aL2 : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ fl1 : U64) → λ (+ fl2 : U64) → λ (+ aL2 : U64) →
+    ori
+      (ori (ori (andi fl1 (toU64 8234)) (andi fl2 (toU64 8235)))
+        (ori (mergeDupCLFl fl1 fl2) (mergeEmptyHostFl s aL2)))
+      (ori (mergeConnFl fl1 fl2) (ori (mergeTeFl s fl1 fl2) (mergeExpFl fl1 fl2)))
+
+def mergeCL : run Π (+ fl1 : U64) → Π (+ cl1 : U64) → Π (+ cl2 : U64) → U64 :=
+  λ (+ fl1 : U64) → λ (+ cl1 : U64) → λ (+ cl2 : U64) →
+    match (has fl1 (toU64 2)) motive (λ _ → U64)
+      | true => cl1
+      | false => cl2
+
+def mergeMark : run Π (+ remBase : U64) → Π (+ ph2 : U64) → Π (+ mark2 : U64) → U64 :=
+  λ (+ remBase : U64) → λ (+ ph2 : U64) → λ (+ mark2 : U64) →
+    match (u64eq ph2 (toU64 1)) motive (λ _ → U64)
+      | true => addi remBase mark2
+      | false => toU64 0
+
+def mergeHSt : run Π (+ s : Slice) → Π (+ remBase : U64) → Π (+ st1 : HSt) → Π (+ st2 : HSt) → HSt :=
+  λ (+ s : Slice) → λ (+ remBase : U64) → λ (+ st1 : HSt) → λ (+ st2 : HSt) →
+    match st1 motive (λ _ → HSt)
+      | hst _i1 _ls1 _ph1 fl1 cl1 aS1 _aL1 _wh1 _mark1 =>
+          (match st2 motive (λ _ → HSt)
+            | hst i2 ls2 ph2 fl2 cl2 aS2 aL2 wh2 mark2 =>
+                hst (addi remBase i2) (addi remBase ls2) ph2 (mergeFl s fl1 fl2 aL2)
+                  (mergeCL fl1 cl1 cl2) (mergeHostCount aS1 aS2) (toU64 0) wh2 (mergeMark remBase ph2 mark2))
+
+def scanTailAfterLine : run Π (+ s : Slice) → Π (+ next : U64) → Π (+ st : HSt) → HSt :=
+  λ (+ s : Slice) → λ (+ next : U64) → λ (+ st : HSt) →
+    match (or (u64eq (scanPh st) (toU64 2)) (u64eq (scanPh st) (toU64 3))) motive (λ _ → HSt)
+      | true => st
+      | false =>
+          (match (u64lt next (sliceLen s)) motive (λ _ → HSt)
+            | true => mergeHSt s next st (scanHdrs (slice s next (subi (sliceLen s) next)))
+            | false => st)
+
+def scanTailColAt : run Π (+ s : Slice) → Π (+ base : U64) → Π (+ segLen : U64) → Π (+ colOff : U64) → Π (+ ls : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ st : HSt) → HSt :=
+  λ (+ s : Slice) → λ (+ base : U64) → λ (+ segLen : U64) → λ (+ colOff : U64) → λ (+ ls : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ st : HSt) →
+    match (u64lt colOff segLen) motive (λ _ → HSt)
+      | true => onColon s (addi base colOff) ls fl cl aS aL
+      | false => st
+
+def scanTailCol : run Π (+ s : Slice) → Π (+ base : U64) → Π (+ seg : Slice) → Π (+ st : HSt) → HSt :=
+  λ (+ s : Slice) → λ (+ base : U64) → λ (+ seg : Slice) → λ (+ st : HSt) →
+    match st motive (λ _ → HSt)
+      | hst _i ls _ph fl cl aS aL _wh _mark =>
+          scanTailColAt s base (sliceLen seg) (sliceLen (sliceUntil seg (toU8 58))) ls fl cl aS aL st
+
+def scanTailSeg : run Π (+ s : Slice) → Π (+ base : U64) → Π (+ tailLen : U64) → Π (+ seg : Slice) → Π (+ st : HSt) → HSt :=
+  λ (+ s : Slice) → λ (+ base : U64) → λ (+ tailLen : U64) → λ (+ seg : Slice) → λ (+ st : HSt) →
+    match (u64lt (sliceLen seg) tailLen) motive (λ _ → HSt)
+      | true =>
+          (match (u64eq (scanPh st) (toU64 0)) motive (λ _ → HSt)
+            | true =>
+                scanTailAfterLine s (addi (addi base (sliceLen seg)) (toU64 1))
+                  (stepB s (toU8 10) (addi base (sliceLen seg)) (scanTailCol s base seg st))
+            | false =>
+                scanTailAfterLine s (addi (addi base (sliceLen seg)) (toU64 1))
+                  (stepB s (toU8 10) (addi base (sliceLen seg)) st))
+      | false =>
+          (match (u64eq (scanPh st) (toU64 0)) motive (λ _ → HSt)
+            | true => scanTailCol s base seg st
+            | false => st)
+
+def scanTailSlice : run Π (+ s : Slice) → Π (+ base : U64) → Π (+ suf : Slice) → Π (+ st : HSt) → HSt :=
+  λ (+ s : Slice) → λ (+ base : U64) → λ (+ suf : Slice) → λ (+ st : HSt) →
+    scanTailSeg s base (sliceLen suf) (sliceUntil suf (toU8 10)) st
+
+-- Resume the header scan from `base` without a byte-by-byte fold:
+-- jump directly to '\n' (and ':' while in phase 0) to finish the line
+-- straddling `base`, then hand any remaining full lines to scanHdrs
+-- (which uses the hot-byte jump pattern on '\n' and ':') and merge.
 def scanTail : run Π (+ s : Slice) → Π (+ base : U64) → Π (+ st : HSt) → HSt :=
   λ (+ s : Slice) → λ (+ base : U64) → λ (+ st : HSt) →
-    sliceFold HSt st
-      (λ (b : U8) → λ (r : Slice) → λ (acc : HSt) →
-        stepB s b (addi base (byteIndex (slice s base (subi (sliceLen s) base)) r)) acc)
-      (slice s base (subi (sliceLen s) base))
+    match (or (u64eq (scanPh st) (toU64 2)) (u64eq (scanPh st) (toU64 3))) motive (λ _ → HSt)
+      | true => st
+      | false =>
+          (match (u64lt base (sliceLen s)) motive (λ _ → HSt)
+            | true => scanTailSlice s base (slice s base (subi (sliceLen s) base)) st
+            | false => st)
 
 def scanAt : run Π (+ cur : U64) → Π (+ flw : U64) → Π (+ cl : U64) → Π (+ s : Slice) → HSt :=
   λ (+ cur : U64) → λ (+ flw : U64) → λ (+ cl : U64) → λ (+ s : Slice) →
@@ -1830,19 +2046,41 @@ def back3 : run Π (+ done : U64) → U64 :=
       | true => toU64 0
       | false => subi done (toU64 3)
 
+def headerEndRelAt : run Π (+ c : U64) → Π (+ sufLen : U64) → Π (+ base : U64) → Π (+ total : U64) → U64 :=
+  λ (+ c : U64) → λ (+ sufLen : U64) → λ (+ base : U64) → λ (+ total : U64) →
+    match (u64eq c (addi sufLen (toU64 1))) motive (λ _ → U64)
+      | true => addi total (toU64 1)
+      | false => addi base c
+
 def headerEndRel : run Π (+ suf : Slice) → Π (+ base : U64) → Π (+ total : U64) → U64 :=
   λ (+ suf : Slice) → λ (+ base : U64) → λ (+ total : U64) →
-    match (u64eq (crlfEnd suf) (addi (sliceLen suf) (toU64 1))) motive (λ _ → U64)
-      | true => addi total (toU64 1)
-      | false => addi base (crlfEnd suf)
+    headerEndRelAt (crlfEnd suf) (sliceLen suf) base total
+
+def headerEndFromBase : run Π (+ s : Slice) → Π (+ base : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ base : U64) →
+    headerEndRel (slice s base (subi (sliceLen s) base)) base (sliceLen s)
+
+def headerEndFromDone : run Π (+ s : Slice) → Π (+ done : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ done : U64) →
+    match (u64lt (sliceLen s) done) motive (λ _ → U64)
+      | true => headerEnd s
+      | false => headerEndFromBase s (back3 done)
 
 -- CRLF CRLF is four bytes. A match that was not in the prefix can
 -- start at most three bytes before the cursor.
 def headerEndFrom : run Π (+ s : Slice) → Π (+ cur : U64) → U64 :=
   λ (+ s : Slice) → λ (+ cur : U64) →
-    match (and (tagged cur) (not (u64lt (sliceLen s) (cursorDone cur)))) motive (λ _ → U64)
-      | true => headerEndRel (slice s (back3 (cursorDone cur)) (subi (sliceLen s) (back3 (cursorDone cur)))) (back3 (cursorDone cur)) (sliceLen s)
+    match (tagged cur) motive (λ _ → U64)
+      | true => headerEndFromDone s (cursorDone cur)
       | false => headerEnd s
+
+-- Reuse a known hend, resume from a live scan cursor (backing up 3
+-- bytes for a split CRLF CRLF), or scan from 0 on a fresh buffer.
+def headerEndFor : run Π (+ hend : U64) → Π (+ cur : U64) → Π (+ s : Slice) → U64 :=
+  λ (+ hend : U64) → λ (+ cur : U64) → λ (+ s : Slice) →
+    match (endKnown hend s) motive (λ _ → U64)
+      | true => hend
+      | false => headerEndFrom s cur
 
 def rememberFrom : run Π (+ hend : U64) → Π (+ cur : U64) → Π (+ s : Slice) → U64 :=
   λ (+ hend : U64) → λ (+ cur : U64) → λ (+ s : Slice) →
@@ -3593,6 +3831,101 @@ def scan-resume-bad-name : evidence {scanAt (packCur (scan dripBadNamePre) (slic
 def scan-resume-bad-req : evidence {scanAt (packCur (scan dripBadReqPre) (sliceLen dripBadReqPre)) (packFl (scan dripBadReqPre)) (scanCL (scan dripBadReqPre)) dripBadReqFull ≡ scan dripBadReqFull : HSt} := refl
 
 def status-resume-bad-val : evidence {statusOfAt (toU64 0) (scanAt (packCur (scan dripBadValPre) (sliceLen dripBadValPre)) (packFl (scan dripBadValPre)) (scanCL (scan dripBadValPre)) dripBadValFull) dripBadValFull ≡ status-malformed : Status} := refl
+
+-- Multi-header suffix and cross-split mergeHSt proofs.
+def dripMultiPre : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\nX-A:"
+
+def dripMultiFull : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\nX-A: 1\r\nConnection: close\r\nContent-Length: 4\r\n\r\nabcd"
+
+def dripDupClPre : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nX"
+
+def dripDupClFull : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nX-A: 1\r\nContent-Length: 5\r\n\r\nabcd"
+
+def dripClTePre : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nX"
+
+def dripClTeFull : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nX-A: 1\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+def dripTeClPre : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nX"
+
+def dripTeClFull : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nX-A: 1\r\nContent-Length: 4\r\n\r\n"
+
+def dripTe10Pre : run Slice :=
+  b"POST / HTTP/1.0\r\nX"
+
+def dripTe10Full : run Slice :=
+  b"POST / HTTP/1.0\r\nX-A: 1\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+def dripEmptyHost11Pre : run Slice :=
+  b"GET / HTTP/1.1\r\nX"
+
+def dripEmptyHost11Full : run Slice :=
+  b"GET / HTTP/1.1\r\nX-A: 1\r\nHost:\r\n\r\n"
+
+def dripEmptyHost10Pre : run Slice :=
+  b"GET / HTTP/1.0\r\nX"
+
+def dripEmptyHost10Full : run Slice :=
+  b"GET / HTTP/1.0\r\nX-A: 1\r\nHost:\r\n\r\n"
+
+def dripConnKcPre : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\nX"
+
+def dripConnKcFull : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\nX-A: 1\r\nConnection: close\r\n\r\n"
+
+def dripConnCkPre : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nX"
+
+def dripConnCkFull : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nX-A: 1\r\nConnection: keep-alive\r\n\r\n"
+
+def dripExpFcPre : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nExpect: foo\r\nX"
+
+def dripExpFcFull : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nExpect: foo\r\nX-A: 1\r\nExpect: 100-continue\r\n\r\n"
+
+def dripExpCfPre : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nX"
+
+def dripExpCfFull : run Slice :=
+  b"POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nX-A: 1\r\nExpect: foo\r\n\r\n"
+
+def scan-resume-multi : evidence {scanAt (packCur (scan dripMultiPre) (sliceLen dripMultiPre)) (packFl (scan dripMultiPre)) (scanCL (scan dripMultiPre)) dripMultiFull ≡ scan dripMultiFull : HSt} := refl
+
+def scan-resume-dup-cl : evidence {scanAt (packCur (scan dripDupClPre) (sliceLen dripDupClPre)) (packFl (scan dripDupClPre)) (scanCL (scan dripDupClPre)) dripDupClFull ≡ scan dripDupClFull : HSt} := refl
+
+def scan-resume-cl-te : evidence {scanAt (packCur (scan dripClTePre) (sliceLen dripClTePre)) (packFl (scan dripClTePre)) (scanCL (scan dripClTePre)) dripClTeFull ≡ scan dripClTeFull : HSt} := refl
+
+def scan-resume-te-cl : evidence {scanAt (packCur (scan dripTeClPre) (sliceLen dripTeClPre)) (packFl (scan dripTeClPre)) (scanCL (scan dripTeClPre)) dripTeClFull ≡ scan dripTeClFull : HSt} := refl
+
+def scan-resume-te-10 : evidence {scanAt (packCur (scan dripTe10Pre) (sliceLen dripTe10Pre)) (packFl (scan dripTe10Pre)) (scanCL (scan dripTe10Pre)) dripTe10Full ≡ scan dripTe10Full : HSt} := refl
+
+def scan-resume-empty-host-11 : evidence {scanAt (packCur (scan dripEmptyHost11Pre) (sliceLen dripEmptyHost11Pre)) (packFl (scan dripEmptyHost11Pre)) (scanCL (scan dripEmptyHost11Pre)) dripEmptyHost11Full ≡ scan dripEmptyHost11Full : HSt} := refl
+
+def scan-resume-empty-host-10 : evidence {scanAt (packCur (scan dripEmptyHost10Pre) (sliceLen dripEmptyHost10Pre)) (packFl (scan dripEmptyHost10Pre)) (scanCL (scan dripEmptyHost10Pre)) dripEmptyHost10Full ≡ scan dripEmptyHost10Full : HSt} := refl
+
+def scan-resume-conn-kc : evidence {scanAt (packCur (scan dripConnKcPre) (sliceLen dripConnKcPre)) (packFl (scan dripConnKcPre)) (scanCL (scan dripConnKcPre)) dripConnKcFull ≡ scan dripConnKcFull : HSt} := refl
+
+def scan-resume-conn-ck : evidence {scanAt (packCur (scan dripConnCkPre) (sliceLen dripConnCkPre)) (packFl (scan dripConnCkPre)) (scanCL (scan dripConnCkPre)) dripConnCkFull ≡ scan dripConnCkFull : HSt} := refl
+
+def scan-resume-exp-fc : evidence {scanAt (packCur (scan dripExpFcPre) (sliceLen dripExpFcPre)) (packFl (scan dripExpFcPre)) (scanCL (scan dripExpFcPre)) dripExpFcFull ≡ scan dripExpFcFull : HSt} := refl
+
+def scan-resume-exp-cf : evidence {scanAt (packCur (scan dripExpCfPre) (sliceLen dripExpCfPre)) (packFl (scan dripExpCfPre)) (scanCL (scan dripExpCfPre)) dripExpCfFull ≡ scan dripExpCfFull : HSt} := refl
+
+def header-end-for-known : evidence {headerEndFor (headerEnd dripFull) (toU64 0) dripFull ≡ headerEnd dripFull : U64} := refl
+
+def header-end-for-cursor : evidence {headerEndFor (toU64 0) (packCur (scan dripCr) (sliceLen dripCr)) dripFull ≡ headerEnd dripFull : U64} := refl
+
+def header-end-for-fresh : evidence {headerEndFor (toU64 0) (toU64 0) dripFull ≡ headerEnd dripFull : U64} := refl
 
 def ckTrNulName : run Slice :=
   b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX\x00A: b\r\n\r\n"

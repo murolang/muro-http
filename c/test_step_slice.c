@@ -3992,9 +3992,119 @@ static int pipe_frame_memo(void) {
   return 0;
 }
 
+/* Multi-chunk dripped headers through http_step_onBufV_uncached must
+   match a fresh-cursor scan at every step across varied chunk sizes. */
+static int drip_linear_cases(void) {
+  static const char *cases[] = {
+      "GET / HTTP/1.1\r\nHost: h\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost:\r\n\r\n",
+      "GET / HTTP/1.0\r\nHost:\r\n\r\n",
+      "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nabcd",
+      "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcd",
+      "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\nabcd",
+      "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\nabcd",
+      "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n",
+      "POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nabcd",
+      "POST / HTTP/1.1\r\nHost: h\r\nExpect: foo\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nabcd",
+      "GET / HTTP/1.1\r\nHost: h\nX-A: b\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: h\r\nNoColon\r\n\r\n",
+      "GET / HTTP/1.1\r\nX-A: b\r\nY-B: c\r\nHost: h\r\n\r\n",
+  };
+  static const size_t sizes[] = {1, 3, 7, 16, 64};
+  size_t ci;
+  for (ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+    size_t len = strlen(cases[ci]);
+    size_t si;
+    for (si = 0; si < sizeof sizes / sizeof sizes[0]; si++) {
+      size_t cs = sizes[si];
+      size_t off = 0;
+      uint64_t hend = 0, te = 0, saw = 0, cl = 0;
+      while (off < len) {
+        http_step_Out got, want;
+        off += cs;
+        if (off > len) off = len;
+        muro_http_reset();
+        got = http_step_onBufV_uncached(0, 0, muro__slice_of((const uint8_t *)cases[ci], off), 16384,
+                                        hend, te, saw, cl);
+        if (muro_http_allocs() != 0) {
+          fprintf(stderr, "FAIL drip-linear: alloc case=%zu cs=%zu off=%zu\n", ci, cs, off);
+          return -1;
+        }
+        muro_http_reset();
+        want = http_step_onBufV_uncached(0, 0, muro__slice_of((const uint8_t *)cases[ci], off),
+                                         16384, 0, 0, 0, 0);
+        if (!out_eq(got, want)) {
+          fprintf(stderr, "FAIL drip-linear: mismatch case=%zu cs=%zu off=%zu\n", ci, cs, off);
+          return -1;
+        }
+        if (got.muro__as.out.muro__f_0 != 0) break;
+        hend = got.muro__as.out.muro__f_11;
+        te = got.muro__as.out.muro__f_12;
+        saw = got.muro__as.out.muro__f_13;
+        cl = got.muro__as.out.muro__f_14;
+      }
+    }
+  }
+  /* Incomplete header followed by peer close (fin=1) with parked cursor. */
+  {
+    const char *part = "GET / HTTP/1.1\r\nHost: h\r\nX-A: b";
+    size_t plen = strlen(part);
+    http_step_Out p1, got, want;
+    muro_http_reset();
+    p1 = http_step_onBufV_uncached(0, 0, muro__slice_of((const uint8_t *)part, plen), 16384, 0, 0,
+                                   0, 0);
+    if (p1.muro__as.out.muro__f_0 != 0) {
+      fprintf(stderr, "FAIL drip-linear: fin part phase\n");
+      return -1;
+    }
+    muro_http_reset();
+    got = http_step_onBufV_uncached(1, 0, muro__slice_of((const uint8_t *)part, plen), 16384,
+                                    p1.muro__as.out.muro__f_11, p1.muro__as.out.muro__f_12,
+                                    p1.muro__as.out.muro__f_13, p1.muro__as.out.muro__f_14);
+    want = http_step_onBufV_uncached(1, 0, muro__slice_of((const uint8_t *)part, plen), 16384, 0,
+                                     0, 0, 0);
+    if (!out_eq(got, want)) {
+      fprintf(stderr, "FAIL drip-linear: fin mismatch\n");
+      return -1;
+    }
+  }
+  /* Oversized incomplete headers dripped across headerLimit (16384). */
+  {
+    static uint8_t big[16500];
+    const char *head = "GET / HTTP/1.1\r\nHost: h\r\nX-Pad: ";
+    size_t hlen = strlen(head);
+    size_t off = 0;
+    uint64_t hend = 0, te = 0, saw = 0, cl = 0;
+    memcpy(big, head, hlen);
+    memset(big + hlen, 'a', sizeof big - hlen);
+    while (off < sizeof big) {
+      http_step_Out got, want;
+      off += 256;
+      if (off > sizeof big) off = sizeof big;
+      muro_http_reset();
+      got = http_step_onBufV_uncached(0, 0, muro__slice_of(big, off), 16384, hend, te, saw, cl);
+      muro_http_reset();
+      want = http_step_onBufV_uncached(0, 0, muro__slice_of(big, off), 16384, 0, 0, 0, 0);
+      if (!out_eq(got, want)) {
+        fprintf(stderr, "FAIL drip-linear: big mismatch off=%zu\n", off);
+        return -1;
+      }
+      if (got.muro__as.out.muro__f_0 != 0) break;
+      hend = got.muro__as.out.muro__f_11;
+      te = got.muro__as.out.muro__f_12;
+      saw = got.muro__as.out.muro__f_13;
+      cl = got.muro__as.out.muro__f_14;
+    }
+  }
+  return 0;
+}
+
 int main(void) {
   uint64_t wake = 61000;
   if (pipe_frame_memo() < 0) return 1;
+  if (drip_linear_cases() < 0) return 1;
   if (decide(DEC_MORE, MURO_STEP_ACCEPTED, "", 10, 0, NULL, 0, wake, 0, "accept", NULL, NULL,
              NULL) < 0)
     return 1;
