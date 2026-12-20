@@ -27,7 +27,7 @@ connection preface (prior knowledge). See
 over TLS: 146/146 default cases and 147/147 `--strict`. Over
 cleartext the same suites pass except h2spec 3.5.2. This repository is a
 separate library,
-version `0.3.5`; it is not part of muro's standard library and it is
+version `0.3.6`; it is not part of muro's standard library and it is
 not a book inside [murolang/muro](https://github.com/murolang/muro).
 The Hex package is [`muro_http`](https://hex.pm/packages/muro_http).
 It requires muro 0.28.9 or later in the 0.28 series
