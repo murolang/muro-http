@@ -37,6 +37,9 @@ bytes already in the buffer, and it is empty for a chunked body.
 The host decodes a finished chunked message, or streams one that
 does not finish inside `bodyLimit` bytes. The receive buffer is 65536.
 `headerLimit` and `bodyLimit` are set in `priv/muro/http/limits.muro`.
+The connection step can take a different header limit: `stepFactHl`
+in `step.muro` applies the same cap rules to a `U64` argument.
+`classify` still uses the constant `headerLimit`.
 
 `Transfer-Encoding: chunked` is the only coding the host reads.
 A chunk extension is checked against the `chunk-ext` grammar and

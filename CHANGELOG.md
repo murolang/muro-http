@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+No breaking changes.
+
+- `stepFactHl` and `capCodeHl` take the header limit as a `U64`.
+  `stepFact`, `capCode`, `statusHe`, and `step0` keep their
+  signatures and pass `headerLimit` (16384). A host can raise the
+  cap above 16384 without replacing `limits.muro`. The same rules
+  apply: 431, 414, 400, and 501 over the first `hl` bytes, and a
+  block of `hl` bytes is still legal. `hl` equal to `headerLimit`
+  matches the constant step.
+
 ## 0.3.5 - 2026-12-15
 
 No breaking changes.
