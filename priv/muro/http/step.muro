@@ -412,13 +412,19 @@ def reqCompleteHs : run Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ s : Slic
             | true => false
             | false => true)
 
-def wantContHs : run Π (+ v11 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ s : Slice) → Bool :=
-  λ (+ v11 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ s : Slice) →
+def ver11Rl : run Π (+ rl : ReqLine) → Bool :=
+  λ (+ rl : ReqLine) → spanEq (versionViewRl rl) b"HTTP/1.1"
+
+def isHeadRl : run Π (+ rl : ReqLine) → Bool :=
+  λ (+ rl : ReqLine) → spanEq (rlMeth rl) b"HEAD"
+
+def wantContHsRl : run Π (+ v11 : Bool) → Π (+ rl : ReqLine) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ s : Slice) → Bool :=
+  λ (+ v11 : Bool) → λ (+ rl : ReqLine) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ s : Slice) →
     match v11 motive (λ _ → Bool)
       | true =>
           (match (expectIsHs hs (toU64 1)) motive (λ _ → Bool)
             | true =>
-                (match (isHead s) motive (λ _ → Bool)
+                (match (isHeadRl rl) motive (λ _ → Bool)
                   | true => false
                   | false =>
                       (match (reqCompleteHs hs hend s) motive (λ _ → Bool)
@@ -426,6 +432,10 @@ def wantContHs : run Π (+ v11 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64)
                         | false => true))
             | false => false)
       | false => false
+
+def wantContHs : run Π (+ v11 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ s : Slice) → Bool :=
+  λ (+ v11 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ s : Slice) →
+    wantContHsRl v11 (parseReqLine s) hs hend s
 
 def policy : run Π (+ s : Slice) → Π (+ max : U64) → U64 :=
   λ (+ s : Slice) → λ (+ max : U64) →
@@ -624,21 +634,26 @@ def keepV10 : run Π (+ v10 : Bool) → Π (+ st : HSt) → Keep :=
             | true => keep-no
             | false => keep-yes)
 
--- reqBad with the method code and the HTTP/1.0 test already bound.
--- Absolute-form runs only when the target starts with 'h' or 'H'.
--- formBad is that check: a bad "http://" / "https://" URI, any
--- absolute-form CONNECT, or "http:" / "https:" without "//" on a
--- method other than CONNECT.
-def heBad : run Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
-  λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ st : HSt) → λ (+ s : Slice) →
-    match (absLead (rawTarget s)) motive (λ _ → Bool)
-      | true => or (u64eq m (toU64 2)) (or (teBadSt st) (or (hostBadV10 v10 st) (formBad s)))
+-- reqBad with the pre-sliced request line, method code, and HTTP/1.0
+-- test already bound. Absolute-form runs only when the target starts
+-- with 'h' or 'H'. formBadRl is that check: a bad "http://" / "https://"
+-- URI, any absolute-form CONNECT, or "http:" / "https:" without "//" on
+-- a method other than CONNECT.
+def heBadRl : run Π (+ rl : ReqLine) → Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ st : HSt) → Bool :=
+  λ (+ rl : ReqLine) → λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ st : HSt) →
+    match (absLead (rlTarget rl)) motive (λ _ → Bool)
+      | true => or (u64eq m (toU64 2)) (or (teBadSt st) (or (hostBadV10 v10 st) (formBadRl rl)))
       | false => or (u64eq m (toU64 2)) (or (teBadSt st) (hostBadV10 v10 st))
 
--- statusOfAt from request.muro, arm for arm, with he, m, and v10
--- passed in. status-he-* below check it against statusOfAt.
-def statusHe : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Status :=
-  λ (+ he : U64) → λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ hend : U64) → λ (+ st : HSt) → λ (+ s : Slice) →
+def heBad : run Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ st : HSt) → Π (+ s : Slice) → Bool :=
+  λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ st : HSt) → λ (+ s : Slice) →
+    heBadRl (parseReqLine s) m v10 st
+
+-- statusOfAt from request.muro, arm for arm, with he, rl, m, and v10
+-- passed in so the first line is not re-sliced. status-he-* and
+-- status-he-rl-* below check it against statusOfAt.
+def statusHeRl : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Status :=
+  λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ hend : U64) → λ (+ st : HSt) → λ (+ s : Slice) →
     match (has (scanFl st) (toU64 8192)) motive (λ _ → Status)
       | true => status-malformed
       | false =>
@@ -647,11 +662,11 @@ def statusHe : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v10 : Bool) → 
                 (match (u64lt headerLimit (headerEndHe he hend s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false =>
-                      (match (lineOk s) motive (λ _ → Status)
+                      (match (lineOkRl rl) motive (λ _ → Status)
                         | true =>
                             (match (and (headersOkSt st) (headOkSt st)) motive (λ _ → Status)
                               | true =>
-                                  (match (heBad m v10 st s) motive (λ _ → Status)
+                                  (match (heBadRl rl m v10 st) motive (λ _ → Status)
                                     | true => status-malformed
                                     | false =>
                                         (match (teUnkSt st) motive (λ _ → Status)
@@ -673,37 +688,41 @@ def statusHe : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v10 : Bool) → 
                   | true => status-malformed
                   | false => status-need-more))
 
+def statusHe : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Status :=
+  λ (+ he : U64) → λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ hend : U64) → λ (+ st : HSt) → λ (+ s : Slice) →
+    statusHeRl he (parseReqLine s) m v10 hend st s
+
 -- A finished request (status-ok). pol is policyHs, bound once.
 -- sent 1 means the 100 was already written. sent 0 and wantCont
 -- parks the interim. A peer close does not park it: fin is 1, and
 -- the status is the final one.
-def onOk : run Π (+ pol : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ pol : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+def onOk : run Π (+ pol : U64) → Π (+ rl : ReqLine) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ pol : U64) → λ (+ rl : ReqLine) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
     match (u64eq fin (toU64 1)) motive (λ _ → Out)
       | true => finOk pol hend te sawCL cl
       | false =>
           (match (isPol pol (toU64 0)) motive (λ _ → Out)
             | true =>
-                (match (and (u64eq sent (toU64 0)) (wantContHs v11 hs hend s)) motive (λ _ → Out)
+                (match (and (u64eq sent (toU64 0)) (wantContHsRl v11 rl hs hend s)) motive (λ _ → Out)
                   | true => contAt now dl idle hend te sawCL cl
                   | false => replyKeep (keepV10 v10 hs) hend te sawCL cl)
             | false => usePol pol (toU64 0) now dl idle hend te sawCL cl)
 
 -- Headers done, body still short (status-need-more). pol is
 -- policyHs, bound once.
-def onShort : run Π (+ pol : U64) → Π (+ v11 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ pol : U64) → λ (+ v11 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+def onShort : run Π (+ pol : U64) → Π (+ rl : ReqLine) → Π (+ v11 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ pol : U64) → λ (+ rl : ReqLine) → λ (+ v11 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
     match (isPol pol (toU64 0)) motive (λ _ → Out)
       | true =>
-          (match (and (u64eq sent (toU64 0)) (wantContHs v11 hs hend s)) motive (λ _ → Out)
+          (match (and (u64eq sent (toU64 0)) (wantContHsRl v11 rl hs hend s)) motive (λ _ → Out)
             | true => contAt now dl idle hend te sawCL cl
             | false => parkRead sent now dl idle hend te sawCL cl)
       | false => usePol pol (toU64 1) now dl idle hend te sawCL cl
 
-def onStatus : run Π (+ st : Status) → Π (+ he : U64) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ st : Status) → λ (+ he : U64) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+def onStatus : run Π (+ st : Status) → Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ st : Status) → λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
     match st motive (λ _ → Out)
-      | status-ok => onOk (policyHs m v11 hs hend s max) v11 v10 hs hend te sawCL cl fin sent s now dl idle
+      | status-ok => onOk (policyHs m v11 hs hend s max) rl v11 v10 hs hend te sawCL cl fin sent s now dl idle
       | status-malformed =>
           (match (headersDoneHe he hend s) motive (λ _ → Out)
             | true =>
@@ -719,19 +738,23 @@ def onStatus : run Π (+ st : Status) → Π (+ he : U64) → Π (+ m : U64) →
             | true => owe (toU64 400) hend te sawCL cl
             | false =>
                 (match (headersDoneHe he hend s) motive (λ _ → Out)
-                  | true => onShort (policyHs m v11 hs hend s max) v11 hs hend te sawCL cl sent s now dl idle
+                  | true => onShort (policyHs m v11 hs hend s max) rl v11 hs hend te sawCL cl sent s now dl idle
                   -- Headers are still open, so hend stays 0. The cursor is the
                   -- scan just run: te and sawCL tagged, cl the accumulator.
                   | false => parkRead sent now dl idle (toU64 0) (packCur hs (sliceLen s)) (packFl hs) (scanCL hs)))
       | status-unimplemented => owe (toU64 501) hend te sawCL cl
 
-def onBufScan : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ he : U64) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
-    onStatus (statusHe he m v10 hend hs s) he m v11 v10 hs hend (teWhen hend hs s) (sawCLWhen hend hs s) (clWhen hend hs s) fin sent s max now dl idle
+def onBufScan : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    onStatus (statusHeRl he rl m v10 hend hs s) he rl m v11 v10 hs hend (teWhen hend hs s) (sawCLWhen hend hs s) (clWhen hend hs s) fin sent s max now dl idle
+
+def onBufRl : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
+  λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+    onBufScan he rl (methodCodeRl rl) (ver11Rl rl) (spanEq (rlVer rl) b"HTTP/1.0") (scanFor hend te sawCL cl s) (rememberHe he hend te s) fin sent s max now dl idle
 
 def onBufHe : run Π (+ he : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ he : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    onBufScan he (methodCode s) (ver11 s) (spanEq (versionTok s) b"HTTP/1.0") (scanFor hend te sawCL cl s) (rememberHe he hend te s) fin sent s max now dl idle
+    onBufRl he (parseReqLine s) fin sent s max now dl idle hend te sawCL cl
 
 -- Every Out the read arms build has wake 0 or arm now dl idle.
 -- onBufV runs them on the mark clock (now 1, dl 0, idle 0), where
@@ -2126,3 +2149,13 @@ def read-cap-end : evidence {frameEnd capHdr ≡ sliceLen capHdr : U64} := refl
 def read-cap-done-stable : evidence {frameStable capHdrDone ≡ false : Bool} := refl
 
 def read-cap-done-end : evidence {frameEnd capHdrDone ≡ sliceLen capHdrDone : U64} := refl
+
+def ver11-rl-get : evidence {ver11Rl (parseReqLine getBuf) ≡ ver11 getBuf : Bool} := refl
+
+def ver11-rl-10 : evidence {ver11Rl (parseReqLine http10Buf) ≡ ver11 http10Buf : Bool} := refl
+
+def ver11-rl-extra : evidence {ver11Rl (parseReqLine b"GET / HTTP/1.1extra\r\n") ≡ ver11 b"GET / HTTP/1.1extra\r\n" : Bool} := refl
+
+def is-head-rl-head : evidence {isHeadRl (parseReqLine headBuf) ≡ isHead headBuf : Bool} := refl
+
+def is-head-rl-get : evidence {isHeadRl (parseReqLine getBuf) ≡ isHead getBuf : Bool} := refl

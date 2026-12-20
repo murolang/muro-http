@@ -643,6 +643,71 @@ int main(void) {
         }
       }
     }
+    /* Single-slice request line: parseReqLine allocates 0 and matches
+       every standalone request-line view and check. */
+    {
+      static const char *rl_cases[] = {
+          "",
+          "GET",
+          "GET\r\n",
+          "GET/feed\r\n",
+          "GET /health\r\n",
+          "GET / ",
+          "GET  HTTP/1.1\r\nHost: t\r\n\r\n",
+          "GET /health HTTP/1.1\r\nHost: t\r\n\r\n",
+          "GET /health HTTP/1.0\r\n\r\n",
+          "GET /health HTTP/1.1\nHost: t\n\n",
+          "GET /health HTTP/1.1extra\r\nHost: t\r\n\r\n",
+          "GET http://h:80/a?x=1 HTTP/1.1\r\nHost: t\r\n\r\n",
+          "GET http:h HTTP/1.1\r\nHost: t\r\n\r\n",
+          "OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n",
+          "CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n",
+          "CONNECT http://h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n",
+          "HEAD /x HTTP/1.1\r\nHost: t\r\n\r\n",
+          "TRACE /x HTTP/1.1\r\nHost: t\r\n\r\n",
+      };
+      size_t ri;
+      for (ri = 0; ri < sizeof rl_cases / sizeof rl_cases[0]; ri++) {
+        muro__slice s = of(rl_cases[ri]);
+        ReqLine rl;
+        muro__slice m;
+        muro__slice t;
+        muro__slice v;
+        muro__slice vv;
+        muro__slice om;
+        muro__slice ot;
+        muro__slice ov;
+        muro__slice ovv;
+        muro_http_reset();
+        rl = parseReqLine(s);
+        m = rlMeth(rl);
+        t = rlTarget(rl);
+        v = rlVer(rl);
+        vv = versionViewRl(rl);
+        if (muro_http_allocs() != 0) bad("parseReqLine", "alloc");
+        om = methodView(s);
+        ot = rawTarget(s);
+        ov = versionTok(s);
+        ovv = versionView(s);
+        if (m.n != om.n || (m.n != 0 && memcmp(m.p, om.p, m.n) != 0))
+          bad("parseReqLine", "meth");
+        if (t.n != ot.n || (t.n != 0 && memcmp(t.p, ot.p, t.n) != 0))
+          bad("parseReqLine", "target");
+        if (v.n != ov.n || (v.n != 0 && memcmp(v.p, ov.p, v.n) != 0))
+          bad("parseReqLine", "ver");
+        if (vv.n != ovv.n || (vv.n != 0 && memcmp(vv.p, ovv.p, vv.n) != 0))
+          bad("parseReqLine", "versionView");
+        if (m.n != 0 && !inside(m, s)) bad("parseReqLine", "meth inside");
+        if (t.n != 0 && !inside(t, s)) bad("parseReqLine", "target inside");
+        if (v.n != 0 && !inside(v, s)) bad("parseReqLine", "ver inside");
+        if (vv.n != 0 && !inside(vv, s)) bad("parseReqLine", "vview inside");
+        if (missingSpaceRl(rl) != missingSpace(s)) bad("parseReqLine", "missingSpace");
+        if (lineOkRl(rl) != lineOk(s)) bad("parseReqLine", "lineOk");
+        if (methodCodeRl(rl) != methodCode(s)) bad("parseReqLine", "methodCode");
+        if (formBadRl(rl) != formBad(s)) bad("parseReqLine", "formBad");
+        if (keepDefaultRl(rl) != keepDefault(s)) bad("parseReqLine", "keepDefault");
+      }
+    }
   }
 
   if (failures != 0) {
