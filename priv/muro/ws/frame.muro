@@ -577,14 +577,14 @@ def isInterleaved : run Π (+ f : FragFault) → WBool :=
 
 -- Close (§5.5.1, §7.4).
 
--- Status codes that may appear in a Close frame (§7.4.1, §7.4.2):
--- 1000-1003, 1007-1011, and 3000-4999. 1004-1006 and 1015 are never
--- sent, and 0-999, 1012-2999 (save those), and 5000 and up are not
--- registered or not allowed.
+-- Status codes that may appear in a Close frame (§7.4.1, §7.4.2, and
+-- the IANA WebSocket Close Code Number registry): 1000-1003,
+-- 1007-1014, and 3000-4999. 1004-1006 and 1015 are never sent, and
+-- 0-999, 1016-2999, and 5000 and up are not registered or not allowed.
 def validCode : run Π (+ c : U64) → WBool :=
   λ (+ c : U64) →
     wor (within c (toU64 1000) (toU64 1003))
-      (wor (within c (toU64 1007) (toU64 1011))
+      (wor (within c (toU64 1007) (toU64 1014))
         (within c (toU64 3000) (toU64 4999)))
 
 -- len is the payload length, code the first two octets as a word (any
@@ -1054,7 +1054,6 @@ def close-999 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 999) r �
 def close-1004 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1004) r ≡ closeCode : Close} := λ (r : WBool) → refl
 def close-1005 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1005) r ≡ closeCode : Close} := λ (r : WBool) → refl
 def close-1006 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1006) r ≡ closeCode : Close} := λ (r : WBool) → refl
-def close-1012 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1012) r ≡ closeCode : Close} := λ (r : WBool) → refl
 def close-1015 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1015) r ≡ closeCode : Close} := λ (r : WBool) → refl
 def close-1016 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1016) r ≡ closeCode : Close} := λ (r : WBool) → refl
 def close-2999 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 2999) r ≡ closeCode : Close} := λ (r : WBool) → refl
@@ -1066,6 +1065,9 @@ def close-1000 : evidence {closeKind (toU64 2) (toU64 1000) wtrue ≡ closeOk : 
 def close-1003 : evidence {closeKind (toU64 2) (toU64 1003) wtrue ≡ closeOk : Close} := refl
 def close-1007 : evidence {closeKind (toU64 2) (toU64 1007) wtrue ≡ closeOk : Close} := refl
 def close-1011 : evidence {closeKind (toU64 2) (toU64 1011) wtrue ≡ closeOk : Close} := refl
+def close-1012 : evidence {closeKind (toU64 2) (toU64 1012) wtrue ≡ closeOk : Close} := refl
+def close-1013 : evidence {closeKind (toU64 2) (toU64 1013) wtrue ≡ closeOk : Close} := refl
+def close-1014 : evidence {closeKind (toU64 2) (toU64 1014) wtrue ≡ closeOk : Close} := refl
 def close-3000 : evidence {closeKind (toU64 9) (toU64 3000) wtrue ≡ closeOk : Close} := refl
 def close-4999 : evidence {closeKind (toU64 125) (toU64 4999) wtrue ≡ closeOk : Close} := refl
 def close-bad-reason : evidence {closeKind (toU64 5) (toU64 1000) wfalse ≡ closeReason : Close} := refl
@@ -1080,7 +1082,8 @@ def close-of-4999 : evidence {closeOf b"\x13\x87" wtrue ≡ closeOk : Close} := 
 def close-of-5000 : evidence {closeOf b"\x13\x88" wtrue ≡ closeCode : Close} := refl
 def code-ok-1001 : evidence {codeOk 1001 ≡ wtrue : WBool} := refl
 def code-ok-1010 : evidence {codeOk 1010 ≡ wtrue : WBool} := refl
-def code-ok-1014 : evidence {codeOk 1014 ≡ wfalse : WBool} := refl
+def code-ok-1014 : evidence {codeOk 1014 ≡ wtrue : WBool} := refl
+def code-ok-1015 : evidence {codeOk 1015 ≡ wfalse : WBool} := refl
 
 -- Evidence. Frame headers (§5.2, §5.7).
 

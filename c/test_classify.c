@@ -71,6 +71,19 @@ static unsigned long classify_of(const char *name, const char *raw, uint8_t st, 
 
 static int is_true(Bool b) { return b == muro__tag_Bool_true_k; }
 
+static int hst_eq(HSt a, HSt b) {
+  if (a.muro__field_tag != b.muro__field_tag) return 0;
+  return a.muro__as.hst.muro__f_0 == b.muro__as.hst.muro__f_0 &&
+         a.muro__as.hst.muro__f_1 == b.muro__as.hst.muro__f_1 &&
+         a.muro__as.hst.muro__f_2 == b.muro__as.hst.muro__f_2 &&
+         a.muro__as.hst.muro__f_3 == b.muro__as.hst.muro__f_3 &&
+         a.muro__as.hst.muro__f_4 == b.muro__as.hst.muro__f_4 &&
+         a.muro__as.hst.muro__f_5 == b.muro__as.hst.muro__f_5 &&
+         a.muro__as.hst.muro__f_6 == b.muro__as.hst.muro__f_6 &&
+         a.muro__as.hst.muro__f_7 == b.muro__as.hst.muro__f_7 &&
+         a.muro__as.hst.muro__f_8 == b.muro__as.hst.muro__f_8;
+}
+
 static void expect_chunk(const char *name, const char *raw, int done, int bad_frame, uint64_t total) {
   Ck ck;
   muro_http_reset();
@@ -840,6 +853,85 @@ int main(void) {
               (ref_tr_len != 0 && memcmp(tr.p, bufs[bi] + ref_l, ref_tr_len) != 0))
             bad("trim-256", "trimmed");
           if (tr.n != 0 && !inside(tr, s)) bad("trim-256", "trimmed inside");
+        }
+      }
+    }
+    /* Incremental scanAt / scanTail / headerEndFor: cross-split header
+       interactions must match full scan word-for-word with 0 allocs. */
+    {
+      static const char *drip_cases[] = {
+          "GET / HTTP/1.1\r\nHost: h\r\n\r\n",
+          "GET / HTTP/1.1\r\nHost:\r\n\r\n",
+          "GET / HTTP/1.0\r\nHost:\r\n\r\n",
+          "GET http://h/a HTTP/1.1\r\nHost:\r\n\r\n",
+          "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+          "GET / HTTP/1.1\r\nHost:\r\nHost: b\r\n\r\n",
+          "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcd",
+          "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: abc\r\nContent-Length: 5\r\n\r\nabcd",
+          "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\nabcd",
+          "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\nabcd",
+          "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello",
+          "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+          "GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n",
+          "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n",
+          "POST / HTTP/1.1\r\nHost: h\r\nExpect: foo\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nabcd",
+          "POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nExpect: foo\r\nContent-Length: 4\r\n\r\nabcd",
+          "GET / HTTP/1.1\r\nHost: h:8080\r\nX-Multi: a:b:c\r\n\r\n",
+          "GET / HTTP/1.1\r\nHost: h\r\nNoColon\r\nX-A: b\r\n\r\n",
+          "GET / HTTP/1.1\r\nHost: h\nX-A: b\r\n\r\n",
+      };
+      static const size_t chunk_sizes[] = {1, 3, 7, 17};
+      size_t di;
+      for (di = 0; di < sizeof drip_cases / sizeof drip_cases[0]; di++) {
+        size_t len = strlen(drip_cases[di]);
+        muro__slice full = muro__slice_of((const uint8_t *)drip_cases[di], len);
+        HSt want;
+        uint64_t want_he;
+        size_t cut;
+        size_t csi;
+        muro_http_reset();
+        want = scan(full);
+        want_he = headerEnd(full);
+        if (muro_http_allocs() != 0) bad("drip", "full alloc");
+        if (want_he <= len && headerEndFor(want_he, 0, full) != want_he)
+          bad("drip", "headerEndFor known");
+        if (headerEndFor(0, 0, full) != want_he) bad("drip", "headerEndFor fresh");
+        for (cut = 0; cut <= len; cut++) {
+          muro__slice pre = muro__slice_of((const uint8_t *)drip_cases[di], cut);
+          HSt st_pre;
+          HSt st_res;
+          uint64_t cur;
+          muro_http_reset();
+          st_pre = scan(pre);
+          cur = packCur(st_pre, (uint64_t)cut);
+          st_res = scanAt(cur, packFl(st_pre), scanCL(st_pre), full);
+          if (muro_http_allocs() != 0) bad("drip", "split alloc");
+          if (!hst_eq(st_res, want)) bad("drip", "split HSt");
+          if (want_he <= len && cut < want_he) {
+            if (headerEndFor(0, cur, pre) != (uint64_t)(cut + 1))
+              bad("drip", "headerEndFor open");
+            if (headerEndFor(0, cur, full) != want_he)
+              bad("drip", "headerEndFor resume");
+          }
+        }
+        for (csi = 0; csi < sizeof chunk_sizes / sizeof chunk_sizes[0]; csi++) {
+          size_t cs = chunk_sizes[csi];
+          size_t off = 0;
+          uint64_t cur = 0;
+          uint64_t flw = 0;
+          uint64_t cl = 0;
+          HSt st = blank();
+          while (off < len) {
+            off += cs;
+            if (off > len) off = len;
+            muro_http_reset();
+            st = scanAt(cur, flw, cl, muro__slice_of((const uint8_t *)drip_cases[di], off));
+            if (muro_http_allocs() != 0) bad("drip", "multi alloc");
+            cur = packCur(st, (uint64_t)off);
+            flw = packFl(st);
+            cl = scanCL(st);
+          }
+          if (!hst_eq(st, want)) bad("drip", "multi HSt");
         }
       }
     }
