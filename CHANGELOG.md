@@ -1,16 +1,43 @@
 # Changelog
 
-## Unreleased
+## 0.3.6 - 2026-12-20
 
-No breaking changes.
+No host API changes. The entry points that `c/host.c`
+and the step callers use (`classify`, `stepFact`, `capCode`,
+`statusHe`, `step0`, `onBufV`), and their signatures are unchanged.
+The generated header scan helpers `hdScan`, `hdStep`, `hdLine`,
+`hdMark`, `hdOnColon`, `hdOnLf`, `hdPack`, `hdSpan`, `finishKnown`,
+`nameBare`, and `valueSlice` in `request.muro`, and `headOkHe` in
+`step.muro`, are gone from the emitted C and Elixir modules. Their
+work moved into the single header pass below.
 
+- One header pass. The framing scan in `request.muro` now also
+  checks header bytes (request line, field names, field values, and a
+  missing colon) as it visits each line, instead of a second
+  validation pass. A fault sets bit 8 of the scan state, which is kept
+  across dripped header resumes. Responses are unchanged (#111).
+- The request line is split once per request into `ReqLine` (method,
+  target, version, missing-space flag), and every request-line check
+  reads that value instead of slicing from byte 0 again (#112).
+- Header value trimming checks the first two bytes and the last byte
+  before folding, so values without extra whitespace are trimmed in
+  constant time, and `Content-Length`, `Connection`, and `Expect`
+  values are trimmed once (#113).
+- The incremental (dripped) header path is linear in the header size.
+  The header end search resumes from the previous buffer end, partial
+  chunks skip the request line checks until the headers finish, and
+  `scanTail` jumps between line ends instead of folding byte by byte
+  (#114).
+- The WebSocket book accepts close codes 1012, 1013, and 1014.
+  `validCode` accepts 1000-1003, 1007-1014, and 3000-4999. 1015 and
+  1016-2999 are still refused (#115).
 - `stepFactHl` and `capCodeHl` take the header limit as a `U64`.
   `stepFact`, `capCode`, `statusHe`, and `step0` keep their
   signatures and pass `headerLimit` (16384). A host can raise the
   cap above 16384 without replacing `limits.muro`. The same rules
   apply: 431, 414, 400, and 501 over the first `hl` bytes, and a
   block of `hl` bytes is still legal. `hl` equal to `headerLimit`
-  matches the constant step.
+  matches the constant step (#116).
 
 ## 0.3.5 - 2026-12-15
 
