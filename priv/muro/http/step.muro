@@ -879,11 +879,13 @@ def onBufV : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) →
 
 def onBufHl : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ hl : U64) → Out :=
   λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ hl : U64) →
-    stamp (onBufVHl fin sent s max hend te sawCL cl hl) now dl idle
+    match (u64eq hl headerLimit) motive (λ _ → Out)
+      | true => stamp (onBufV fin sent s max hend te sawCL cl) now dl idle
+      | false => stamp (onBufVHl fin sent s max hend te sawCL cl hl) now dl idle
 
 def onBuf : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    onBufHl fin sent s max now dl idle hend te sawCL cl headerLimit
+    stamp (onBufV fin sent s max hend te sawCL cl) now dl idle
 
 def baseOf : run Π (+ left : U64) → Π (+ owed : U64) → U64 :=
   λ (+ left : U64) → λ (+ owed : U64) →
