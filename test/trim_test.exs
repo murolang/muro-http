@@ -93,13 +93,28 @@ defmodule MuroHttp.TrimTest do
       assert Request.findHeader(buf, "x-tab") == "val"
       assert Request.findHeader(buf, "x-nosp") == "tight"
 
-      # Sub-slice offsets into a larger buffer.
-      for {at, n} <- [{21, 12}, {43, 0}, {50, 18}, {75, 4}, {88, 5}] do
+      # Sub-slice offsets computed from the header lines so they cannot drift.
+      for {prefix, raw_val, expected_trimmed} <- [
+            {"Host:", " example.com", "example.com"},
+            {"X-Empty:", "", ""},
+            {"X-Sp:", "   padded value \t ", "padded value"},
+            {"X-Tab:", "\tval", "val"},
+            {"X-NoSp:", "tight", "tight"}
+          ] do
+        {p_at, p_len} = :binary.match(buf, prefix)
+        at = p_at + p_len
+        n = byte_size(raw_val)
         sub = binary_part(buf, at, n)
+        assert sub == raw_val
+
         ref_l = ref_lead_count(sub)
         ref_n = ref_trail_end(binary_part(sub, ref_l, n - ref_l))
-        assert Request.trimAt(buf, at, n) == at + ref_l
-        assert Request.trimN(buf, at, n) == ref_n
+        got_at = Request.trimAt(buf, at, n)
+        got_n = Request.trimN(buf, at, n)
+
+        assert got_at == at + ref_l
+        assert got_n == ref_n
+        assert binary_part(buf, got_at, got_n) == expected_trimmed
       end
     end
   end

@@ -408,6 +408,11 @@ def leadStep : run Π (b : U8) → Π (+ acc : U64) → U64 :=
             | false => ori acc leadStop)
       | false => acc
 
+-- Keep the andi wrapper around sliceFold here: extracting a bare
+-- sliceFold triggers Muro.Emit.FoldFast.class_try in the Elixir
+-- backend, which compiles a 254-pattern complement :binary.match
+-- (~78x slower than the byte fold). C still lowers this to a tight
+-- early-exit lookup loop.
 def leadCountSlow : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) →
     andi (sliceFold U64 (toU64 0)
@@ -3054,6 +3059,9 @@ def frameEndAt : run Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64
 def hdBlank : run Hd :=
   hd (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
 
+-- Exported trimming helpers kept for public API compatibility.
+-- applyHdrHit / applyHdrVal below bind leadCount once and skip value
+-- trimming in mode 2 (headerName).
 def trimAt : run Π (+ buf : Slice) → Π (+ at : U64) → Π (+ n : U64) → U64 :=
   λ (+ buf : Slice) → λ (+ at : U64) → λ (+ n : U64) →
     addi at (leadCount (slice buf at n))
@@ -3084,6 +3092,8 @@ def takeHdr : run Π (+ mode : U64) → Π (+ want : Slice) → Π (+ index : U6
                   | true => u64eq n index
                   | false => false))
 
+-- Kept for public API compatibility; applyHdrHit branches on mode 2
+-- directly so headerName does not trim the header value.
 def recordAt : run Π (+ mode : U64) → Π (+ nameAt : U64) → Π (+ valAt : U64) → U64 :=
   λ (+ mode : U64) → λ (+ nameAt : U64) → λ (+ valAt : U64) →
     match (u64eq mode (toU64 2)) motive (λ _ → U64)
@@ -4027,4 +4037,22 @@ def trim-both : evidence {trimmed b"  \t host \t " ≡ b"host" : Slice} := refl
 def trim-all-ws : evidence {trimmed b" \t " ≡ b"" : Slice} := refl
 
 def trim-inner-sp : evidence {trimmed b" a b " ≡ b"a b" : Slice} := refl
+
+def trim-at-sp : evidence {trimAt b"X:   val \r\n" (toU64 2) (toU64 7) ≡ toU64 5 : U64} := refl
+
+def trim-n-sp : evidence {trimN b"X:   val \r\n" (toU64 2) (toU64 7) ≡ toU64 3 : U64} := refl
+
+def trim-at-tab : evidence {trimAt b"X:\tval\r\n" (toU64 2) (toU64 4) ≡ toU64 3 : U64} := refl
+
+def trim-n-tab : evidence {trimN b"X:\tval\r\n" (toU64 2) (toU64 4) ≡ toU64 3 : U64} := refl
+
+def hdr-name-mode2 : evidence {headerName b"GET / HTTP/1.1\r\nHost: t\r\nX-Sp:   val \t \r\n\r\n" (toU64 1) ≡ b"X-Sp" : Slice} := refl
+
+def hdr-val-padded : evidence {headerValue b"GET / HTTP/1.1\r\nHost: t\r\nX-Sp:   val \t \r\n\r\n" (toU64 1) ≡ b"val" : Slice} := refl
+
+def hdr-find-padded : evidence {findHeader b"GET / HTTP/1.1\r\nHost: t\r\nX-Sp:   val \t \r\n\r\n" b"x-sp" ≡ b"val" : Slice} := refl
+
+def hdr-find-tab : evidence {findHeader b"GET / HTTP/1.1\r\nHost: t\r\nX-Tab:\tval\r\n\r\n" b"x-tab" ≡ b"val" : Slice} := refl
+
+def hdr-find-nosp : evidence {findHeader b"GET / HTTP/1.1\r\nHost: t\r\nX-NoSp:tight\r\n\r\n" b"x-nosp" ≡ b"tight" : Slice} := refl
 
