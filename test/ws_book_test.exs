@@ -270,11 +270,24 @@ defmodule MuroHttp.WsBookTest do
   describe "frame.muro close" do
     test "every 16-bit status code against §7.4" do
       for code <- 0..65_535 do
-        want = code in 1000..1003 or code in 1007..1011 or code in 3000..4999
+        want = code in 1000..1003 or code in 1007..1014 or code in 3000..4999
         assert F.validCode(code) == want, "#{code}"
         kind = F.closeKind(2, code, true)
         assert kind == if(want, do: :closeOk, else: :closeCode)
         assert F.closeReply(kind, code) == if(want, do: code, else: 1002)
+      end
+
+      for code <- [1012, 1013, 1014] do
+        assert F.validCode(code), "#{code}"
+        assert F.closeKind(2, code, true) == :closeOk, "#{code}"
+        assert F.codeOk(code), "#{code}"
+      end
+
+      for code <- [1015, 1016] do
+        refute F.validCode(code), "#{code}"
+        assert F.closeKind(2, code, true) == :closeCode, "#{code}"
+        assert F.closeKind(2, code, false) == :closeCode, "#{code}"
+        refute F.codeOk(code), "#{code}"
       end
     end
 
