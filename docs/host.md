@@ -846,7 +846,10 @@ are in [examples.md](examples.md).
 - The receive buffer is 65536 bytes and the write buffer is 69632.
   A header block past `headerLimit` (16384 by default, set in
   `priv/muro/http/limits.muro`) is 414 when the request line itself
-  passes that cap, and 431 otherwise. A body past `bodyLimit`
+  passes that cap, and 431 otherwise. The C host calls
+  `http_step_stepFact`, which passes that constant.
+  `http_step_stepFactHl` takes the limit as one more `uint64_t`.
+  A body past `bodyLimit`
   (16384 by default) is streamed,
   up to the max body (default 8 MiB). A known `Content-Length` over
   that max is 413 at the headers, including one of at most `bodyLimit`.

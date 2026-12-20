@@ -2,6 +2,10 @@
 -- A host replaces this file before check and emit.
 -- The default of each is 16384. The two limits are independent.
 -- A header block of headerLimit bytes is still legal.
+-- stepFact passes this constant into stepFactHl. A host that wants
+-- another header limit calls stepFactHl and capCodeHl and can leave
+-- the constant at 16384. Replacing this file still changes stepFact,
+-- capCode, and the request classifier.
 -- A declared body of bodyLimit bytes stays buffered.
 -- One byte past either limit is the same refusal as before:
 -- the header block is malformed, and the body is streamed.

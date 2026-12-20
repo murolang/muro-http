@@ -24,10 +24,12 @@
 --
 -- Book phase 0 is reading. Book phase 1 owes a protocol span and
 -- closes when that span finishes: 400, 413, 414, 417, 431, 501. A
--- request line with no LF in the first headerLimit bytes is 414 when that
+-- request line with no LF in the first hl bytes is 414 when that
 -- window contains a SP. With no SP, tchar bytes are 501 and any
--- other byte is 400. A header block past headerLimit whose request line
--- fit is 431. Book phase 3 owes
+-- other byte is 400. A header block past hl whose request line fit
+-- is 431. stepFact passes headerLimit. stepFactHl and capCodeHl
+-- take that limit, so a host can raise it without replacing
+-- limits.muro. Book phase 3 owes
 -- the handler span for a finished request the policy accepts. keep 0
 -- returns to book phase 4 (idle) when that span finishes, and bytes
 -- past the request are classified in that same step. A leftover that
@@ -514,12 +516,19 @@ def parkRead : run Π (+ sent : U64) → Π (+ now : U64) → Π (+ dl : U64) �
 def isPol : run Π (+ n : U64) → Π (+ c : U64) → Bool :=
   λ (+ n : U64) → λ (+ c : U64) → u64eq n c
 
--- One pass over the first headerLimit bytes. Bit 1 is LF, bit 2 is SP,
+-- One pass over the first hl bytes. Bit 1 is LF, bit 2 is SP,
 -- bit 4 is a byte that is not SP and not tchar. limit_which in
 -- c/step.c uses the same precedence: LF means the request line fit
 -- (431), otherwise SP is 414, otherwise a non-tchar is 400,
 -- otherwise 501. 414 is only for the request-target. LF anywhere
 -- in the window is 431 even when a SP or a bad byte is also there.
+-- capScan and capCode pass headerLimit. capScanHl and capCodeHl
+-- take the limit. slice of hl bytes is empty when hl is past the
+-- buffer, the same as capScan at headerLimit on a shorter buffer.
+-- The step calls capCodeHl only once the buffer is past hl, so the
+-- fold is the first hl bytes. A block of hl bytes is still legal:
+-- the comparisons are strict. hl 0 is an empty window (501). A
+-- limit above the buffer does not call the scan.
 def capStep : run Π (+ b : U8) → Π (+ acc : U64) → U64 :=
   λ (+ b : U8) → λ (+ acc : U64) →
     match (u8eq b (toU8 10)) motive (λ _ → U64)
@@ -532,11 +541,15 @@ def capStep : run Π (+ b : U8) → Π (+ acc : U64) → U64 :=
                   | true => acc
                   | false => withBit acc (toU64 4)))
 
-def capScan : run Π (+ s : Slice) → U64 :=
-  λ (+ s : Slice) →
+def capScanHl : run Π (+ s : Slice) → Π (+ hl : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ hl : U64) →
     sliceFold U64 (toU64 0)
       (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → capStep b acc)
-      (slice s (toU64 0) headerLimit)
+      (slice s (toU64 0) hl)
+
+def capScan : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    capScanHl s headerLimit
 
 def capOf : run Π (+ bits : U64) → U64 :=
   λ (+ bits : U64) →
@@ -551,8 +564,11 @@ def capOf : run Π (+ bits : U64) → U64 :=
                   | false => toU64 501))
 
 -- capOf sees the scan once. A second call would walk the window again.
+def capCodeHl : run Π (+ s : Slice) → Π (+ hl : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ hl : U64) → capOf (capScanHl s hl)
+
 def capCode : run Π (+ s : Slice) → U64 :=
-  λ (+ s : Slice) → capOf (capScan s)
+  λ (+ s : Slice) → capCodeHl s headerLimit
 
 def replyKeep : run Π (k : Keep) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (k : Keep) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
@@ -657,14 +673,14 @@ def heBad : run Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ st : HSt) → Π 
 -- statusOfAt from request.muro, arm for arm, with he, rl, m, and v10
 -- passed in so the first line is not re-sliced. status-he-* and
 -- status-he-rl-* below check it against statusOfAt.
-def statusHeRl : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Status :=
-  λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ hend : U64) → λ (+ st : HSt) → λ (+ s : Slice) →
+def statusHeRlHl : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Π (+ hl : U64) → Status :=
+  λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ hend : U64) → λ (+ st : HSt) → λ (+ s : Slice) → λ (+ hl : U64) →
     match (has (scanFl st) (toU64 8192)) motive (λ _ → Status)
       | true => status-malformed
       | false =>
           (match (headersDoneHe he hend s) motive (λ _ → Status)
             | true =>
-                (match (u64lt headerLimit (headerEndHe he hend s)) motive (λ _ → Status)
+                (match (u64lt hl (headerEndHe he hend s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false =>
                       (match (lineOkRl rl) motive (λ _ → Status)
@@ -689,9 +705,13 @@ def statusHeRl : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ m : U64) 
                               | false => status-malformed)
                         | false => status-malformed))
             | false =>
-                (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Status)
+                (match (u64lt hl (sliceLen s)) motive (λ _ → Status)
                   | true => status-malformed
                   | false => status-need-more))
+
+def statusHeRl : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Status :=
+  λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ hend : U64) → λ (+ st : HSt) → λ (+ s : Slice) →
+    statusHeRlHl he rl m v10 hend st s headerLimit
 
 def statusHe : run Π (+ he : U64) → Π (+ m : U64) → Π (+ v10 : Bool) → Π (+ hend : U64) → Π (+ st : HSt) → Π (+ s : Slice) → Status :=
   λ (+ he : U64) → λ (+ m : U64) → λ (+ v10 : Bool) → λ (+ hend : U64) → λ (+ st : HSt) → λ (+ s : Slice) →
@@ -724,19 +744,19 @@ def onShort : run Π (+ pol : U64) → Π (+ isHd : Bool) → Π (+ v11 : Bool) 
             | false => parkRead sent now dl idle hend te sawCL cl)
       | false => usePol pol (toU64 1) now dl idle hend te sawCL cl
 
-def onStatus : run Π (+ st : Status) → Π (+ he : U64) → Π (+ isHd : Bool) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ st : Status) → λ (+ he : U64) → λ (+ isHd : Bool) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+def onStatusHl : run Π (+ st : Status) → Π (+ he : U64) → Π (+ isHd : Bool) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hl : U64) → Out :=
+  λ (+ st : Status) → λ (+ he : U64) → λ (+ isHd : Bool) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hl : U64) →
     match st motive (λ _ → Out)
       | status-ok => onOk (policyHs m v11 hs hend s max) isHd v11 v10 hs hend te sawCL cl fin sent s now dl idle
       | status-malformed =>
           (match (headersDoneHe he hend s) motive (λ _ → Out)
             | true =>
-                (match (u64lt headerLimit (headerEndHe he hend s)) motive (λ _ → Out)
-                  | true => owe (capCode s) hend te sawCL cl
+                (match (u64lt hl (headerEndHe he hend s)) motive (λ _ → Out)
+                  | true => owe (capCodeHl s hl) hend te sawCL cl
                   | false => owe (toU64 400) hend te sawCL cl)
             | false =>
-                (match (u64lt headerLimit (sliceLen s)) motive (λ _ → Out)
-                  | true => owe (capCode s) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                (match (u64lt hl (sliceLen s)) motive (λ _ → Out)
+                  | true => owe (capCodeHl s hl) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
                   | false => owe (toU64 400) (toU64 0) (toU64 0) (toU64 0) (toU64 0)))
       | status-need-more =>
           (match (u64eq fin (toU64 1)) motive (λ _ → Out)
@@ -749,17 +769,33 @@ def onStatus : run Π (+ st : Status) → Π (+ he : U64) → Π (+ isHd : Bool)
                   | false => parkRead sent now dl idle (toU64 0) (packCur hs (sliceLen s)) (packFl hs) (scanCL hs)))
       | status-unimplemented => owe (toU64 501) hend te sawCL cl
 
+def onStatus : run Π (+ st : Status) → Π (+ he : U64) → Π (+ isHd : Bool) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ st : Status) → λ (+ he : U64) → λ (+ isHd : Bool) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    onStatusHl st he isHd m v11 v10 hs hend te sawCL cl fin sent s max now dl idle headerLimit
+
+def onBufScanHl : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hl : U64) → Out :=
+  λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hl : U64) →
+    onStatusHl (statusHeRlHl he rl m v10 hend hs s hl) he (isHeadRl rl) m v11 v10 hs hend (teWhen hend hs s) (sawCLWhen hend hs s) (clWhen hend hs s) fin sent s max now dl idle hl
+
 def onBufScan : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ m : U64) → Π (+ v11 : Bool) → Π (+ v10 : Bool) → Π (+ hs : HSt) → Π (+ hend : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
   λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ m : U64) → λ (+ v11 : Bool) → λ (+ v10 : Bool) → λ (+ hs : HSt) → λ (+ hend : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
-    onStatus (statusHeRl he rl m v10 hend hs s) he (isHeadRl rl) m v11 v10 hs hend (teWhen hend hs s) (sawCLWhen hend hs s) (clWhen hend hs s) fin sent s max now dl idle
+    onBufScanHl he rl m v11 v10 hs hend fin sent s max now dl idle headerLimit
+
+def onBufRlHl : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ hl : U64) → Out :=
+  λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ hl : U64) →
+    onBufScanHl he rl (methodCodeRl rl) (ver11Rl rl) (spanEq (rlVer rl) b"HTTP/1.0") (scanFor hend te sawCL cl s) (rememberHe he hend te s) fin sent s max now dl idle hl
 
 def onBufRl : run Π (+ he : U64) → Π (+ rl : ReqLine) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ he : U64) → λ (+ rl : ReqLine) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    onBufScan he rl (methodCodeRl rl) (ver11Rl rl) (spanEq (rlVer rl) b"HTTP/1.0") (scanFor hend te sawCL cl s) (rememberHe he hend te s) fin sent s max now dl idle
+    onBufRlHl he rl fin sent s max now dl idle hend te sawCL cl headerLimit
+
+def onBufHeHl : run Π (+ he : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ hl : U64) → Out :=
+  λ (+ he : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ hl : U64) →
+    onBufRlHl he (parseReqLine s) fin sent s max now dl idle hend te sawCL cl hl
 
 def onBufHe : run Π (+ he : U64) → Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ he : U64) → λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    onBufRl he (parseReqLine s) fin sent s max now dl idle hend te sawCL cl
+    onBufHeHl he fin sent s max now dl idle hend te sawCL cl headerLimit
 
 -- Every Out the read arms build has wake 0 or arm now dl idle.
 -- onBufV runs them on the mark clock (now 1, dl 0, idle 0), where
@@ -779,13 +815,21 @@ def stamp : run Π (+ o : Out) → Π (+ now : U64) → Π (+ dl : U64) → Π (
       | out ph cd cs sn rm wm sp cv lf wk kp hd tw sw c =>
           out ph cd cs sn rm wm sp cv lf (wakeAt wk now dl idle) kp hd tw sw c
 
+def onBufVHl : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ hl : U64) → Out :=
+  λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ hl : U64) →
+    onBufHeHl (headerEnd s) fin sent s max (toU64 1) (toU64 0) (toU64 0) hend te sawCL cl hl
+
 def onBufV : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    onBufHe (headerEnd s) fin sent s max (toU64 1) (toU64 0) (toU64 0) hend te sawCL cl
+    onBufVHl fin sent s max hend te sawCL cl headerLimit
+
+def onBufHl : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ hl : U64) → Out :=
+  λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ hl : U64) →
+    stamp (onBufVHl fin sent s max hend te sawCL cl hl) now dl idle
 
 def onBuf : run Π (+ fin : U64) → Π (+ sent : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ fin : U64) → λ (+ sent : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    stamp (onBufV fin sent s max hend te sawCL cl) now dl idle
+    onBufHl fin sent s max now dl idle hend te sawCL cl headerLimit
 
 def baseOf : run Π (+ left : U64) → Π (+ owed : U64) → U64 :=
   λ (+ left : U64) → λ (+ owed : U64) →
@@ -823,26 +867,34 @@ def tailOfAt : run Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) 
 -- framedEndAt, and the emitter did not hoist that call). When hend
 -- is known, framedEndAt uses the stored framing facts and does not
 -- scan.
-def finishWriteAt : run Π (+ end : U64) → Π (+ code : U64) → Π (+ keep : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ end : U64) → λ (+ code : U64) → λ (+ keep : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+def finishWriteAtHl : run Π (+ end : U64) → Π (+ code : U64) → Π (+ keep : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hl : U64) → Out :=
+  λ (+ end : U64) → λ (+ code : U64) → λ (+ keep : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hl : U64) →
     match (u64eq keep (toU64 1)) motive (λ _ → Out)
       | true => quiet code
       | false =>
           (match (u64lt end (sliceLen buf)) motive (λ _ → Out)
-            | true => onBuf (toU64 0) (toU64 0) (slice buf end (subi (sliceLen buf) end)) max now dl idle (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+            | true => onBufHl (toU64 0) (toU64 0) (slice buf end (subi (sliceLen buf) end)) max now dl idle (toU64 0) (toU64 0) (toU64 0) (toU64 0) hl
             | false => idleAt now dl idle)
+
+def finishWriteAt : run Π (+ end : U64) → Π (+ code : U64) → Π (+ keep : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ end : U64) → λ (+ code : U64) → λ (+ keep : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    finishWriteAtHl end code keep buf max now dl idle headerLimit
+
+def finishWriteHl : run Π (+ code : U64) → Π (+ keep : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ hl : U64) → Out :=
+  λ (+ code : U64) → λ (+ keep : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ hl : U64) →
+    finishWriteAtHl (framedEndAt hend te sawCL cl buf) code keep buf max now dl idle hl
 
 def finishWrite : run Π (+ code : U64) → Π (+ keep : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (+ code : U64) → λ (+ keep : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
-    finishWriteAt (framedEndAt hend te sawCL cl buf) code keep buf max now dl idle
+    finishWriteHl code keep buf max now dl idle hend te sawCL cl headerLimit
 
-def writeFact : run Π (+ phase : U64) → Π (+ code : U64) → Π (+ left : U64) → Π (+ keep : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fact : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ phase : U64) → λ (+ code : U64) → λ (+ left : U64) → λ (+ keep : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fact : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+def writeFactHl : run Π (+ phase : U64) → Π (+ code : U64) → Π (+ left : U64) → Π (+ keep : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fact : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hl : U64) → Out :=
+  λ (+ phase : U64) → λ (+ code : U64) → λ (+ left : U64) → λ (+ keep : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fact : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hl : U64) →
     match (u64eq fact factWrote) motive (λ _ → Out)
       | true =>
           (match (u64lt n (baseOf left owed)) motive (λ _ → Out)
             | true => still phase code (subi (baseOf left owed) n) keep hend te sawCL cl
-            | false => finishWrite code keep buf max now dl idle hend te sawCL cl)
+            | false => finishWriteHl code keep buf max now dl idle hend te sawCL cl hl)
       | false =>
           (match (u64eq fact factFailed) motive (λ _ → Out)
             | true => quiet code
@@ -860,19 +912,23 @@ def writeFact : run Π (+ phase : U64) → Π (+ code : U64) → Π (+ left : U6
                                     | true => moreAt now (toU64 0) idle (toU64 0) (toU64 0) (toU64 0) (toU64 0)
                                     | false => outside)))))
 
-def readFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
-  λ (+ fact : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+def writeFact : run Π (+ phase : U64) → Π (+ code : U64) → Π (+ left : U64) → Π (+ keep : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fact : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ phase : U64) → λ (+ code : U64) → λ (+ left : U64) → λ (+ keep : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fact : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    writeFactHl phase code left keep hend te sawCL cl fact n owed buf max now dl idle headerLimit
+
+def readFactHl : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ hl : U64) → Out :=
+  λ (+ fact : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ hl : U64) →
     match (u64eq fact factAccepted) motive (λ _ → Out)
       | true => moreAt now (toU64 0) idle hend te sawCL cl
       | false =>
           (match (u64eq fact factBytes) motive (λ _ → Out)
-            | true => onBuf (toU64 0) (toU64 0) s max now dl idle hend te sawCL cl
+            | true => onBufHl (toU64 0) (toU64 0) s max now dl idle hend te sawCL cl hl
             | false =>
                 (match (u64eq fact factPeer) motive (λ _ → Out)
                   | true =>
                       (match (u64eq (sliceLen s) (toU64 0)) motive (λ _ → Out)
                         | true => quiet (toU64 0)
-                        | false => onBuf (toU64 1) (toU64 0) s max now dl idle hend te sawCL cl)
+                        | false => onBufHl (toU64 1) (toU64 0) s max now dl idle hend te sawCL cl hl)
                   | false =>
                       (match (u64eq fact factNow) motive (λ _ → Out)
                         | true => quiet (toU64 0)
@@ -881,16 +937,20 @@ def readFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) �
                               | true => moreAt now dl idle hend te sawCL cl
                               | false => outside))))
 
-def idleFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ fact : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+def readFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
+  λ (+ fact : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+    readFactHl fact s max now dl idle hend te sawCL cl headerLimit
+
+def idleFactHl : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hl : U64) → Out :=
+  λ (+ fact : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hl : U64) →
     match (u64eq fact factBytes) motive (λ _ → Out)
-      | true => onBuf (toU64 0) (toU64 0) s max now dl idle (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+      | true => onBufHl (toU64 0) (toU64 0) s max now dl idle (toU64 0) (toU64 0) (toU64 0) (toU64 0) hl
       | false =>
           (match (u64eq fact factPeer) motive (λ _ → Out)
             | true =>
                 (match (u64eq (sliceLen s) (toU64 0)) motive (λ _ → Out)
                   | true => quiet (toU64 0)
-                  | false => onBuf (toU64 1) (toU64 0) s max now dl idle (toU64 0) (toU64 0) (toU64 0) (toU64 0))
+                  | false => onBufHl (toU64 1) (toU64 0) s max now dl idle (toU64 0) (toU64 0) (toU64 0) (toU64 0) hl)
             | false =>
                 (match (u64eq fact factNow) motive (λ _ → Out)
                   | true => quiet (toU64 0)
@@ -902,6 +962,10 @@ def idleFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) �
                               | true => moreAt now (toU64 0) idle (toU64 0) (toU64 0) (toU64 0) (toU64 0)
                               | false => outside))))
 
+def idleFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ fact : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    idleFactHl fact s max now dl idle headerLimit
+
 -- Phase 6 or 8: the 100 is still the span. A full wrote classifies
 -- the buffer. Phase 8 carries the peer close into that classification.
 -- A tick drops the interim and closes. A hard write failure in
@@ -912,16 +976,16 @@ def idleFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) �
 -- Bytes keep the interim, and its read timer, when the adapter has
 -- not already cleared it. A peer close keeps the interim too, but
 -- the image is then a write, so the timer is off and the wake is 0.
-def contFact : run Π (+ phase : U64) → Π (+ left : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fact : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ phase : U64) → λ (+ left : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fact : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+def contFactHl : run Π (+ phase : U64) → Π (+ left : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fact : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hl : U64) → Out :=
+  λ (+ phase : U64) → λ (+ left : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fact : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hl : U64) →
     match (u64eq fact factWrote) motive (λ _ → Out)
       | true =>
           (match (u64lt n (baseOf left owed)) motive (λ _ → Out)
             | true => contHold phase (subi (baseOf left owed) n) now dl idle hend te sawCL cl
             | false =>
                 (match (u64eq phase (toU64 8)) motive (λ _ → Out)
-                  | true => onBuf (toU64 1) (toU64 1) buf max now dl idle hend te sawCL cl
-                  | false => onBuf (toU64 0) (toU64 1) buf max now dl idle hend te sawCL cl))
+                  | true => onBufHl (toU64 1) (toU64 1) buf max now dl idle hend te sawCL cl hl
+                  | false => onBufHl (toU64 0) (toU64 1) buf max now dl idle hend te sawCL cl hl))
       | false =>
           (match (u64eq fact factFailed) motive (λ _ → Out)
             | true =>
@@ -942,21 +1006,25 @@ def contFact : run Π (+ phase : U64) → Π (+ left : U64) → Π (+ hend : U64
                                     | true => moreAt now (toU64 0) idle (toU64 0) (toU64 0) (toU64 0) (toU64 0)
                                     | false => outside)))))
 
+def contFact : run Π (+ phase : U64) → Π (+ left : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fact : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ phase : U64) → λ (+ left : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fact : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    contFactHl phase left hend te sawCL cl fact n owed buf max now dl idle headerLimit
+
 -- Phase 7: the 100 is already sent. Bytes and a peer close classify
 -- with sent 1, so a still-short body does not park another interim.
-def sentFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
-  λ (+ fact : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+def sentFactHl : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ hl : U64) → Out :=
+  λ (+ fact : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ hl : U64) →
     match (u64eq fact factAccepted) motive (λ _ → Out)
       | true => moreAt now (toU64 0) idle hend te sawCL cl
       | false =>
           (match (u64eq fact factBytes) motive (λ _ → Out)
-            | true => onBuf (toU64 0) (toU64 1) s max now dl idle hend te sawCL cl
+            | true => onBufHl (toU64 0) (toU64 1) s max now dl idle hend te sawCL cl hl
             | false =>
                 (match (u64eq fact factPeer) motive (λ _ → Out)
                   | true =>
                       (match (u64eq (sliceLen s) (toU64 0)) motive (λ _ → Out)
                         | true => quiet (toU64 0)
-                        | false => onBuf (toU64 1) (toU64 1) s max now dl idle hend te sawCL cl)
+                        | false => onBufHl (toU64 1) (toU64 1) s max now dl idle hend te sawCL cl hl)
                   | false =>
                       (match (u64eq fact factNow) motive (λ _ → Out)
                         | true => quiet (toU64 0)
@@ -965,25 +1033,33 @@ def sentFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) �
                               | true => moreSent now dl idle hend te sawCL cl
                               | false => outside))))
 
-def stepFact : run Π (+ st : St) → Π (+ fact : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
-  λ (+ st : St) → λ (+ fact : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+def sentFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
+  λ (+ fact : U64) → λ (+ s : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
+    sentFactHl fact s max now dl idle hend te sawCL cl headerLimit
+
+def stepFactHl : run Π (+ st : St) → Π (+ fact : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Π (+ hl : U64) → Out :=
+  λ (+ st : St) → λ (+ fact : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) → λ (+ hl : U64) →
     match st motive (λ _ → Out)
       | st phase code left keep hend te sawCL cl =>
           (match (or (u64eq phase (toU64 2)) (u64eq phase (toU64 5))) motive (λ _ → Out)
             | true => quiet code
             | false =>
                 (match (or (u64eq phase (toU64 1)) (u64eq phase (toU64 3))) motive (λ _ → Out)
-                  | true => writeFact phase code left keep hend te sawCL cl fact n owed buf max now dl idle
+                  | true => writeFactHl phase code left keep hend te sawCL cl fact n owed buf max now dl idle hl
                   | false =>
                       (match (or (u64eq phase (toU64 6)) (u64eq phase (toU64 8))) motive (λ _ → Out)
-                        | true => contFact phase left hend te sawCL cl fact n owed buf max now dl idle
+                        | true => contFactHl phase left hend te sawCL cl fact n owed buf max now dl idle hl
                         | false =>
                             (match (u64eq phase (toU64 7)) motive (λ _ → Out)
-                              | true => sentFact fact buf max now dl idle hend te sawCL cl
+                              | true => sentFactHl fact buf max now dl idle hend te sawCL cl hl
                               | false =>
                                   (match (u64eq phase (toU64 4)) motive (λ _ → Out)
-                                    | true => idleFact fact buf max now dl idle
-                                    | false => readFact fact buf max now dl idle hend te sawCL cl)))))
+                                    | true => idleFactHl fact buf max now dl idle hl
+                                    | false => readFactHl fact buf max now dl idle hend te sawCL cl hl)))))
+
+def stepFact : run Π (+ st : St) → Π (+ fact : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
+  λ (+ st : St) → λ (+ fact : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
+    stepFactHl st fact buf max n owed now dl idle headerLimit
 
 def step0 : run Π (+ st : St) → Π (+ fact : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ n : U64) → Π (+ owed : U64) → Out :=
   λ (+ st : St) → λ (+ fact : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ n : U64) → λ (+ owed : U64) →
@@ -2190,3 +2266,28 @@ def status-he-rl-head : evidence {statusHeRl (headerEnd headBuf) (parseReqLine h
 def status-he-rl-chunk : evidence {statusHeRl (headerEnd chunkBuf) (parseReqLine chunkBuf) (methodCodeRl (parseReqLine chunkBuf)) (spanEq (rlVer (parseReqLine chunkBuf)) b"HTTP/1.0") (toU64 0) (scan chunkBuf) chunkBuf ≡ statusOfAt (toU64 0) (scan chunkBuf) chunkBuf : Status} := refl
 
 def status-he-rl-drip-full : evidence {statusHeRl (headerEnd dripFull) (parseReqLine dripFull) (methodCodeRl (parseReqLine dripFull)) (spanEq (rlVer (parseReqLine dripFull)) b"HTTP/1.0") (toU64 0) (scan dripFull) dripFull ≡ statusOfAt (toU64 0) (scan dripFull) dripFull : Status} := refl
+
+-- stepFact, capCode, and statusHeRl pass headerLimit into the
+-- runtime-limit variants. The same buffer at that limit agrees.
+-- A finished block of exactly hl bytes is a reply. One byte past
+-- is the cap: the request line fit, so the code is 431.
+def hlPast : run Slice :=
+  b"GET / HTTP/1.1\r\nHost: hh\r\n\r\n"
+
+def cap-hl-get : evidence {capCodeHl getBuf headerLimit ≡ capCode getBuf : U64} := refl
+
+def cap-hl-hdr : evidence {capCodeHl capHdr headerLimit ≡ capCode capHdr : U64} := refl
+
+def cap-hl-empty : evidence {capCodeHl getBuf (toU64 0) ≡ toU64 501 : U64} := refl
+
+def status-he-rl-hl-get : evidence {statusHeRlHl (headerEnd getBuf) (parseReqLine getBuf) (methodCodeRl (parseReqLine getBuf)) (spanEq (rlVer (parseReqLine getBuf)) b"HTTP/1.0") (toU64 0) (scan getBuf) getBuf headerLimit ≡ statusHeRl (headerEnd getBuf) (parseReqLine getBuf) (methodCodeRl (parseReqLine getBuf)) (spanEq (rlVer (parseReqLine getBuf)) b"HTTP/1.0") (toU64 0) (scan getBuf) getBuf : Status} := refl
+
+def step-hl-get : evidence {stepFactHl readSt factBytes getBuf max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) headerLimit ≡ stepFact readSt factBytes getBuf max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+
+def step-hl-wide : evidence {stepFactHl readSt factBytes getBuf max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 32768) ≡ stepFact readSt factBytes getBuf max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+
+def step-hl-exact : evidence {stepFactHl readSt factBytes getBuf max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 27) ≡ reply (toU64 0) (headerEnd getBuf) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+
+def step-hl-past : evidence {stepFactHl readSt factBytes hlPast max10 (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 27) ≡ owe (toU64 431) (headerEnd hlPast) (toU64 0) (toU64 0) (toU64 0) : Out} := refl
+
+def cap-hl-past : evidence {capCodeHl hlPast (toU64 27) ≡ toU64 431 : U64} := refl

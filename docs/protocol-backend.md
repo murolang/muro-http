@@ -316,7 +316,14 @@ Book phase 0 is reading. Book phase 1 owes a protocol span and
 closes when that span finishes: 400, 413, 414, 417, 431, and 501.
 A request line with no LF in the first `headerLimit` bytes (16384 by
 default, set in `priv/muro/http/limits.muro`) is 414. A header
-block past `headerLimit` whose request line fit is 431. Book phase 3 owes
+block past `headerLimit` whose request line fit is 431. `stepFact`
+passes that constant into `stepFactHl`. `stepFactHl` takes the same
+arguments as `stepFact` plus a `U64` header limit, and `capCodeHl`
+scans the first that many bytes with the same 431, 414, 400, 501
+precedence. A block of that many bytes is still legal. `stepFact`,
+`capCode`, and `step0` keep their signatures and call the new
+variants with `headerLimit`. The C host still calls
+`http_step_stepFact`. Book phase 3 owes
 the handler span for a finished request the policy accepts. `keep` 0
 returns to book phase 4 (idle) when that span finishes, and bytes
 past the request are classified in that same step. A leftover that
