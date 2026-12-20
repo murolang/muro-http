@@ -43,7 +43,7 @@ must be minimal and the 64-bit length's top bit 0. Checked properties:
 (control frames may arrive between fragments). For Close: an empty
 payload has no status and a one-octet payload is always refused,
 whatever the code word and reason. `validCode` accepts 1000-1003,
-1007-1011, and 3000-4999.
+1007-1014, and 3000-4999. 1015 is never sent. 1016-2999 are refused.
 
 ## upgrade.muro
 
