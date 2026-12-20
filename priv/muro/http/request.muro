@@ -408,13 +408,32 @@ def leadStep : run Π (b : U8) → Π (+ acc : U64) → U64 :=
             | false => ori acc leadStop)
       | false => acc
 
-def leadCount : run Π (+ s : Slice) → U64 :=
+def leadCountSlow : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) →
     andi (sliceFold U64 (toU64 0)
       (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → leadStep b acc)
       s) (noti leadStop)
 
-def trailEnd : run Π (+ s : Slice) → U64 :=
+-- Fast path for 0 or 1 leading OWS bytes (almost all HTTP headers),
+-- stopping at the first non-whitespace byte without folding the rest
+-- of the value. Two or more leading OWS bytes fall back to the fold
+-- from offset 2.
+def leadCount : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (sliceGet s (toU64 0)) motive (λ _ → U64)
+      | wsome b0 =>
+          (match (leadWS b0) motive (λ _ → U64)
+            | true =>
+                (match (sliceGet s (toU64 1)) motive (λ _ → U64)
+                  | wsome b1 =>
+                      (match (leadWS b1) motive (λ _ → U64)
+                        | true => addi (toU64 2) (leadCountSlow (slice s (toU64 2) (subi (sliceLen s) (toU64 2))))
+                        | false => toU64 1)
+                  | wnone => toU64 1)
+            | false => toU64 0)
+      | wnone => toU64 0
+
+def trailEndSlow : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) →
     sliceFold U64 (toU64 0)
       (λ (b : U8) → λ (r : Slice) → λ (acc : U64) →
@@ -423,9 +442,29 @@ def trailEnd : run Π (+ s : Slice) → U64 :=
           | false => addi (byteIndex s r) (toU64 1))
       s
 
-def trimmed : run Π (+ s : Slice) → Slice :=
+-- Fast path when the last byte is not trailing whitespace: the full
+-- length is already the trimmed end without walking the value.
+def trailEnd : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) →
-    slice (slice s (leadCount s) (subi (sliceLen s) (leadCount s))) (toU64 0) (trailEnd (slice s (leadCount s) (subi (sliceLen s) (leadCount s))))
+    match (isEmpty s) motive (λ _ → U64)
+      | true => toU64 0
+      | false =>
+          (match (sliceGet s (subi (sliceLen s) (toU64 1))) motive (λ _ → U64)
+            | wsome b =>
+                (match (trailWS b) motive (λ _ → U64)
+                  | true => trailEndSlow s
+                  | false => sliceLen s)
+            | wnone => toU64 0)
+
+def trimTail : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) → slice s (toU64 0) (trailEnd s)
+
+def trimFrom : run Π (+ s : Slice) → Π (+ l : U64) → Slice :=
+  λ (+ s : Slice) → λ (+ l : U64) →
+    trimTail (slice s l (subi (sliceLen s) l))
+
+def trimmed : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) → trimFrom s (leadCount s)
 
 def packEnd : run Π (st : U64) → Π (i : U64) → U64 :=
   λ (st : U64) → λ (i : U64) →
@@ -678,17 +717,20 @@ def clValue : run Π (fl : U64) → Π (cl : U64) → Π (+ raw : Slice) → U64
 -- 80 is bits 16 and 64. Equal to 64 means close already won, so
 -- this keep-alive leaves the flags. fl is unrestricted, same as
 -- clFlags, because the test and the result both read it.
-def finishConn : run Π (+ raw : Slice) → Π (+ fl : U64) → U64 :=
-  λ (+ raw : Slice) → λ (+ fl : U64) →
-    match (hasToken (trimmed raw) b"close") motive (λ _ → U64)
+def finishConnVal : run Π (+ v : Slice) → Π (+ fl : U64) → U64 :=
+  λ (+ v : Slice) → λ (+ fl : U64) →
+    match (hasToken v b"close") motive (λ _ → U64)
       | true => withBit (noBit (withBit fl (toU64 64)) (toU64 16)) (toU64 64)
       | false =>
-          (match (hasToken (trimmed raw) b"keep-alive") motive (λ _ → U64)
+          (match (hasToken v b"keep-alive") motive (λ _ → U64)
             | true =>
                 (match (u64eq (andi fl (toU64 80)) (toU64 64)) motive (λ _ → U64)
                   | true => fl
                   | false => withBit (withBit fl (toU64 64)) (toU64 16))
             | false => fl)
+
+def finishConn : run Π (+ raw : Slice) → Π (+ fl : U64) → U64 :=
+  λ (+ raw : Slice) → λ (+ fl : U64) → finishConnVal (trimmed raw) fl
 
 -- One Host is 1. A second Host saturates at 2. The count lives in aS.
 def hostBump : run Π (+ n : U64) → U64 :=
@@ -926,14 +968,17 @@ def teApply : run Π (+ buf : Slice) → Π (+ fl : U64) → Π (+ raw : Slice) 
 
 -- 1024 saw Expect. 2048 the value is 100-continue. 4096 it is not,
 -- including a second Expect. The host checks 4096 first.
-def expApply : run Π (+ fl : U64) → Π (+ raw : Slice) → U64 :=
-  λ (+ fl : U64) → λ (+ raw : Slice) →
+def expApplyVal : run Π (+ fl : U64) → Π (+ v : Slice) → U64 :=
+  λ (+ fl : U64) → λ (+ v : Slice) →
     match (has fl (toU64 1024)) motive (λ _ → U64)
       | true => withBit fl (toU64 4096)
       | false =>
-          (match (nameEq (trimmed raw) b"100-continue") motive (λ _ → U64)
+          (match (nameEq v b"100-continue") motive (λ _ → U64)
             | true => withBit (withBit fl (toU64 1024)) (toU64 2048)
             | false => withBit (withBit fl (toU64 1024)) (toU64 4096))
+
+def expApply : run Π (+ fl : U64) → Π (+ raw : Slice) → U64 :=
+  λ (+ fl : U64) → λ (+ raw : Slice) → expApplyVal fl (trimmed raw)
 
 -- Host field-value, after OWS is trimmed.
 -- 0 valid and non-empty, 1 empty, 2 not a host.
@@ -1531,13 +1576,17 @@ def hostFlags : run Π (+ buf : Slice) → Π (+ fl : U64) → Π (+ raw : Slice
   λ (+ buf : Slice) → λ (+ fl : U64) → λ (+ raw : Slice) →
     hostFlagsOf buf fl (hostClass raw)
 
+def finishCL : run Π (+ i : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ v : Slice) → HSt :=
+  λ (+ i : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ v : Slice) →
+    nextLine i (clFlags fl v) (clValue fl cl v) aS aL
+
 def finishKnownRaw : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ raw : Slice) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ wh : U64) → HSt :=
   λ (+ buf : Slice) → λ (+ i : U64) → λ (+ raw : Slice) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ aS : U64) → λ (+ aL : U64) → λ (+ wh : U64) →
     match (u64eq wh (toU64 5)) motive (λ _ → HSt)
       | true => nextLine i fl cl aS aL
       | false =>
           (match (u64eq wh (toU64 1)) motive (λ _ → HSt)
-            | true => nextLine i (clFlags fl (trimmed raw)) (clValue fl cl (trimmed raw)) aS aL
+            | true => finishCL i fl cl aS aL (trimmed raw)
             | false =>
                 (match (u64eq wh (toU64 2)) motive (λ _ → HSt)
                   | true => nextLine i (hostFlags buf fl (trimmed raw)) cl (hostBump aS) (toU64 0)
@@ -1549,7 +1598,7 @@ def finishKnownRaw : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ raw : S
                               | true => nextLine i (teApply buf fl (trimmed raw)) cl aS aL
                               | false =>
                                   (match (u64eq wh (toU64 6)) motive (λ _ → HSt)
-                                    | true => nextLine i (expApply fl (trimmed raw)) cl aS aL
+                                    | true => nextLine i (expApply fl raw) cl aS aL
                                     | false => nextLine i fl cl aS aL)))))
 
 def finishVal : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ raw : Slice) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ aS : U64) → Π (+ aL : U64) → Π (+ wh : U64) → HSt :=
@@ -3009,9 +3058,13 @@ def trimAt : run Π (+ buf : Slice) → Π (+ at : U64) → Π (+ n : U64) → U
   λ (+ buf : Slice) → λ (+ at : U64) → λ (+ n : U64) →
     addi at (leadCount (slice buf at n))
 
+def trimNFrom : run Π (+ buf : Slice) → Π (+ at : U64) → Π (+ n : U64) → Π (+ l : U64) → U64 :=
+  λ (+ buf : Slice) → λ (+ at : U64) → λ (+ n : U64) → λ (+ l : U64) →
+    trailEnd (slice buf (addi at l) (subi n l))
+
 def trimN : run Π (+ buf : Slice) → Π (+ at : U64) → Π (+ n : U64) → U64 :=
   λ (+ buf : Slice) → λ (+ at : U64) → λ (+ n : U64) →
-    trailEnd (slice buf (trimAt buf at n) (subi n (subi (trimAt buf at n) at)))
+    trimNFrom buf at n (leadCount (slice buf at n))
 
 def valLenOf : run Π (+ ce : U64) → Π (+ col : U64) → U64 :=
   λ (+ ce : U64) → λ (+ col : U64) →
@@ -3043,14 +3096,24 @@ def recordN : run Π (+ mode : U64) → Π (+ nameN : U64) → Π (+ valN : U64)
       | true => nameN
       | false => valN
 
+def applyHdrVal : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ n : U64) → Π (+ valAt : U64) → Π (+ valN : U64) → Π (+ l : U64) → Hd :=
+  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ n : U64) → λ (+ valAt : U64) → λ (+ valN : U64) → λ (+ l : U64) →
+    hd (toU64 1) (addi n (toU64 1)) (addi i (toU64 1)) (toU64 0)
+      (addi valAt l)
+      (trailEnd (slice buf (addi valAt l) (subi valN l)))
+      (toU64 1)
+
+def applyHdrHit : run Π (+ buf : Slice) → Π (+ mode : U64) → Π (+ i : U64) → Π (+ n : U64) → Π (+ ls : U64) → Π (+ col : U64) → Π (+ ce : U64) → Hd :=
+  λ (+ buf : Slice) → λ (+ mode : U64) → λ (+ i : U64) → λ (+ n : U64) → λ (+ ls : U64) → λ (+ col : U64) → λ (+ ce : U64) →
+    match (u64eq mode (toU64 2)) motive (λ _ → Hd)
+      | true => hd (toU64 1) (addi n (toU64 1)) (addi i (toU64 1)) (toU64 0) ls (subi col ls) (toU64 1)
+      | false =>
+          applyHdrVal buf i n (addi col (toU64 1)) (valLenOf ce col) (leadCount (slice buf (addi col (toU64 1)) (valLenOf ce col)))
+
 def applyHdr : run Π (+ buf : Slice) → Π (+ mode : U64) → Π (+ want : Slice) → Π (+ index : U64) → Π (+ i : U64) → Π (+ n : U64) → Π (+ ls : U64) → Π (+ col : U64) → Π (+ ce : U64) → Π (+ a0 : U64) → Π (+ a1 : U64) → Π (+ hit : U64) → Hd :=
   λ (+ buf : Slice) → λ (+ mode : U64) → λ (+ want : Slice) → λ (+ index : U64) → λ (+ i : U64) → λ (+ n : U64) → λ (+ ls : U64) → λ (+ col : U64) → λ (+ ce : U64) → λ (+ a0 : U64) → λ (+ a1 : U64) → λ (+ hit : U64) →
     match (takeHdr mode want index buf n ls (subi col ls) hit) motive (λ _ → Hd)
-      | true =>
-          hd (toU64 1) (addi n (toU64 1)) (addi i (toU64 1)) (toU64 0)
-            (recordAt mode ls (trimAt buf (addi col (toU64 1)) (valLenOf ce col)))
-            (recordN mode (subi col ls) (trimN buf (addi col (toU64 1)) (valLenOf ce col)))
-            (toU64 1)
+      | true => applyHdrHit buf mode i n ls col ce
       | false => hd (toU64 1) (addi n (toU64 1)) (addi i (toU64 1)) (toU64 0) a0 a1 hit
 
 def onHdrLf : run Π (+ buf : Slice) → Π (+ mode : U64) → Π (+ want : Slice) → Π (+ index : U64) → Π (+ i : U64) → Π (+ ph : U64) → Π (+ n : U64) → Π (+ ls : U64) → Π (+ col : U64) → Π (+ a0 : U64) → Π (+ a1 : U64) → Π (+ hit : U64) → Hd :=
@@ -3928,4 +3991,40 @@ def rl-extra-ver : evidence {rlVer (parseReqLine b"GET / HTTP/1.1extra\r\n") ≡
 def rl-empty-buf-miss : evidence {missingSpaceRl (parseReqLine b"") ≡ true : Bool} := refl
 
 def rl-bare-lf-ver : evidence {rlVer (parseReqLine b"GET / HTTP/1.1\nHost: t\n\n") ≡ versionTok b"GET / HTTP/1.1\nHost: t\n\n" : Slice} := refl
+
+-- leadCount and trailEnd fast paths agree with the full folds across
+-- empty, 0/1/2+ leading OWS, tabs, CR, trailing OWS, and all-OWS inputs.
+def lead-agree-empty : evidence {leadCount b"" ≡ leadCountSlow b"" : U64} := refl
+
+def lead-agree-zero : evidence {leadCount b"host" ≡ leadCountSlow b"host" : U64} := refl
+
+def lead-agree-one-sp : evidence {leadCount b" host" ≡ leadCountSlow b" host" : U64} := refl
+
+def lead-agree-one-tab : evidence {leadCount b"\thost" ≡ leadCountSlow b"\thost" : U64} := refl
+
+def lead-agree-only-one : evidence {leadCount b" " ≡ leadCountSlow b" " : U64} := refl
+
+def lead-agree-only-two : evidence {leadCount b" \t" ≡ leadCountSlow b" \t" : U64} := refl
+
+def lead-agree-many : evidence {leadCount b"  \t host " ≡ leadCountSlow b"  \t host " : U64} := refl
+
+def lead-agree-cr : evidence {leadCount b"\rhost" ≡ leadCountSlow b"\rhost" : U64} := refl
+
+def trail-agree-empty : evidence {trailEnd b"" ≡ trailEndSlow b"" : U64} := refl
+
+def trail-agree-none : evidence {trailEnd b"host" ≡ trailEndSlow b"host" : U64} := refl
+
+def trail-agree-sp : evidence {trailEnd b"host " ≡ trailEndSlow b"host " : U64} := refl
+
+def trail-agree-tab-cr : evidence {trailEnd b"host \t\r" ≡ trailEndSlow b"host \t\r" : U64} := refl
+
+def trail-agree-all-ws : evidence {trailEnd b" \t\r" ≡ trailEndSlow b" \t\r" : U64} := refl
+
+def trim-one-sp : evidence {trimmed b" host" ≡ b"host" : Slice} := refl
+
+def trim-both : evidence {trimmed b"  \t host \t " ≡ b"host" : Slice} := refl
+
+def trim-all-ws : evidence {trimmed b" \t " ≡ b"" : Slice} := refl
+
+def trim-inner-sp : evidence {trimmed b" a b " ≡ b"a b" : Slice} := refl
 

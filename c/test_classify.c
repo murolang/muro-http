@@ -742,6 +742,72 @@ int main(void) {
         if (keepDefaultRl(rl) != ref_kdef) bad("parseReqLine", "keepDefault");
       }
     }
+    /* Leading/trailing whitespace fast paths: leadCount, trailEnd, and
+       trimmed allocate 0 and match both the slow folds and independent
+       C reference loops. */
+    {
+#define TR_CASE(lit) {lit, sizeof(lit) - 1}
+      static const struct {
+        const char *raw;
+        size_t len;
+      } tr_cases[] = {
+          TR_CASE(""),
+          TR_CASE(" "),
+          TR_CASE("\t"),
+          TR_CASE("\r"),
+          TR_CASE("a"),
+          TR_CASE("  "),
+          TR_CASE(" \t"),
+          TR_CASE("\r "),
+          TR_CASE(" a"),
+          TR_CASE("\ta"),
+          TR_CASE("\ra"),
+          TR_CASE("a "),
+          TR_CASE("a\t"),
+          TR_CASE("a\r"),
+          TR_CASE(" a "),
+          TR_CASE("  a"),
+          TR_CASE("   a"),
+          TR_CASE("  \t a \t\r "),
+          TR_CASE(" \t\r"),
+          TR_CASE(" a b "),
+          TR_CASE(" api.example.com"),
+          TR_CASE(" \0 "),
+          TR_CASE(" \xff "),
+      };
+#undef TR_CASE
+      size_t ti;
+      for (ti = 0; ti < sizeof tr_cases / sizeof tr_cases[0]; ti++) {
+        muro__slice s = muro__slice_of((const uint8_t *)tr_cases[ti].raw, tr_cases[ti].len);
+        uint64_t l;
+        uint64_t te;
+        muro__slice tr;
+        size_t ref_l = 0;
+        size_t ref_te = tr_cases[ti].len;
+        size_t ref_tr_len;
+        while (ref_l < tr_cases[ti].len &&
+               (tr_cases[ti].raw[ref_l] == ' ' || tr_cases[ti].raw[ref_l] == '\t')) {
+          ref_l++;
+        }
+        while (ref_te > 0 &&
+               (tr_cases[ti].raw[ref_te - 1] == ' ' || tr_cases[ti].raw[ref_te - 1] == '\t' ||
+                tr_cases[ti].raw[ref_te - 1] == '\r')) {
+          ref_te--;
+        }
+        ref_tr_len = ref_te > ref_l ? ref_te - ref_l : 0;
+        muro_http_reset();
+        l = leadCount(s);
+        te = trailEnd(s);
+        tr = trimmed(s);
+        if (muro_http_allocs() != 0) bad("trim", "alloc");
+        if (l != (uint64_t)ref_l || l != leadCountSlow(s)) bad("trim", "leadCount");
+        if (te != (uint64_t)ref_te || te != trailEndSlow(s)) bad("trim", "trailEnd");
+        if (tr.n != ref_tr_len ||
+            (ref_tr_len != 0 && memcmp(tr.p, tr_cases[ti].raw + ref_l, ref_tr_len) != 0))
+          bad("trim", "trimmed");
+        if (tr.n != 0 && !inside(tr, s)) bad("trim", "trimmed inside");
+      }
+    }
   }
 
   if (failures != 0) {
