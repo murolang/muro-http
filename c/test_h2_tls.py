@@ -644,6 +644,28 @@ def test_bad_preface(port):
         conn.s.close()
 
 
+def test_first_frame_not_settings(port):
+    conn = h2_conn(port)
+    try:
+        conn.send(PREFACE + headers(1, req_block(2, b"/"), end_stream=True))
+        ok = conn.until(lambda: conn.goaway is not None, 3)
+        if not ok or conn.goaway[1] != 1:
+            raise Fail("goaway %s" % (conn.goaway,))
+    finally:
+        conn.s.close()
+
+
+def test_first_frame_settings_ack(port):
+    conn = h2_conn(port)
+    try:
+        conn.send(PREFACE + frame(4, 1, 0, b""))
+        ok = conn.until(lambda: conn.goaway is not None, 3)
+        if not ok or conn.goaway[1] != 1:
+            raise Fail("goaway %s" % (conn.goaway,))
+    finally:
+        conn.s.close()
+
+
 def test_data_stream0(port):
     conn = open_h2(port, data_frame(0, b"x"))
     try:
@@ -1029,6 +1051,8 @@ def main():
         check("h2-flow-control", lambda: test_flow(port))
         check("h2-settings-ping", lambda: test_ping(port))
         check("h2-bad-preface", lambda: test_bad_preface(port))
+        check("h2-first-frame-not-settings", lambda: test_first_frame_not_settings(port))
+        check("h2-first-frame-settings-ack", lambda: test_first_frame_settings_ack(port))
         check("h2-data-stream0", lambda: test_data_stream0(port))
         check("h2-uppercase-then-good", lambda: test_upper_then_good(port))
         check("h2-missing-method-then-good", lambda: test_missing_method(port))
