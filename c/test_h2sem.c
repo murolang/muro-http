@@ -305,6 +305,178 @@ static void test_flow_random(void) {
   }
 }
 
+/* ---- reference: receive-window policy (§6.5.2, §6.9) ------------------ */
+
+static uint64_t ref_recv_limit(uint64_t mb) {
+  if (mb < 65535u) return 65535u;
+  if (mb > (uint64_t)MAXW) return (uint64_t)MAXW;
+  return mb;
+}
+
+static uint64_t ref_recv_raise(uint64_t mb) {
+  return ref_recv_limit(mb) - 65535u;
+}
+
+typedef struct {
+  int cls, code;
+  int64_t conn, stream;
+  uint64_t conn_wu, stream_wu, held;
+} RRecvAct;
+
+static RRecvAct ref_recv_data(int64_t c, int64_t s, uint64_t held, uint64_t flen,
+                              uint64_t data_len, uint64_t keep, uint64_t es) {
+  RRecvAct r = { C_OK, E_NONE, c, s, 0, 0, held };
+  if (flen == 0) return r;
+  if (c < 0 || (uint64_t)c < flen) {
+    r.cls = C_CONN; r.code = E_FLOW;
+    return r;
+  }
+  if (s < 0 || (uint64_t)s < flen) {
+    r.cls = C_STREAM; r.code = E_FLOW; r.conn_wu = flen;
+    return r;
+  }
+  uint64_t kept = keep ? (data_len < flen ? data_len : flen) : 0;
+  uint64_t unkept = flen - kept;
+  uint64_t swu = (keep && !es) ? unkept : 0;
+  r.conn = c - (int64_t)kept;
+  r.stream = (s - (int64_t)flen) + (int64_t)swu;
+  r.conn_wu = unkept;
+  r.stream_wu = swu;
+  r.held = held + kept < held ? UINT64_MAX : held + kept;
+  return r;
+}
+
+typedef struct {
+  int cls, code;
+  int64_t conn;
+  uint64_t wu, held;
+} RRecvRel;
+
+static RRecvRel ref_recv_release(int64_t c, uint64_t held) {
+  RRecvRel r = { C_OK, E_NONE, c, 0, held };
+  if (held == 0) { r.held = 0; return r; }
+  if (held > (uint64_t)MAXW || c + (int64_t)held > MAXW) {
+    r.cls = C_CONN; r.code = E_FLOW;
+    return r;
+  }
+  r.conn = c + (int64_t)held;
+  r.wu = held;
+  r.held = 0;
+  return r;
+}
+
+static void check_recv_limit(uint64_t mb) {
+  uint64_t wl = ref_recv_limit(mb);
+  uint64_t wr = ref_recv_raise(mb);
+  uint64_t gl = h2sem_recvLimit(mb);
+  uint64_t gi = h2sem_recvInitialWindow(mb);
+  uint64_t gr = h2sem_recvConnRaise(mb);
+  CHECK(gl == wl && gi == wl && gr == wr,
+        "recvLimit/Raise(%llu): got %llu/%llu/%llu want %llu/%llu",
+        (unsigned long long)mb, (unsigned long long)gl, (unsigned long long)gi,
+        (unsigned long long)gr, (unsigned long long)wl, (unsigned long long)wr);
+  CHECK(gl >= 65535u && gl <= (uint64_t)MAXW, "recvLimit range");
+  if (gr > 0) {
+    h2sem_Win w = h2sem_windowUpdate(0, h2sem_defaultWindow(), gr);
+    CHECK(h2sem_winClass(w) == C_OK && h2sem_winValue(w) == (int64_t)gl,
+          "recvConnRaise applies cleanly");
+  }
+}
+
+static void check_recv_data(int64_t c, int64_t s, uint64_t held, uint64_t flen,
+                            uint64_t data_len, uint64_t keep, uint64_t es) {
+  h2sem_RecvAct g = h2sem_recvData(c, s, held, flen, data_len, keep, es);
+  RRecvAct r = ref_recv_data(c, s, held, flen, data_len, keep, es);
+  CHECK((int)h2sem_ractClass(g) == r.cls && (int)h2sem_ractCode(g) == r.code &&
+        h2sem_ractConn(g) == r.conn && h2sem_ractStream(g) == r.stream &&
+        h2sem_ractConnWu(g) == r.conn_wu && h2sem_ractStreamWu(g) == r.stream_wu &&
+        h2sem_ractHeld(g) == r.held,
+        "recvData(%lld,%lld,%llu,%llu,%llu,%llu,%llu)",
+        (long long)c, (long long)s, (unsigned long long)held,
+        (unsigned long long)flen, (unsigned long long)data_len,
+        (unsigned long long)keep, (unsigned long long)es);
+}
+
+static void check_recv_release(int64_t c, uint64_t held) {
+  h2sem_RecvRel g = h2sem_recvRelease(c, held);
+  RRecvRel r = ref_recv_release(c, held);
+  CHECK((int)h2sem_rrelClass(g) == r.cls && (int)h2sem_rrelCode(g) == r.code &&
+        h2sem_rrelConn(g) == r.conn && h2sem_rrelWu(g) == r.wu &&
+        h2sem_rrelHeld(g) == r.held,
+        "recvRelease(%lld,%llu)", (long long)c, (unsigned long long)held);
+}
+
+static void test_recv_policy(void) {
+  static const uint64_t mbs[] = {
+    0, 1, 8, 1024, 65534, 65535, 65536, 100000, 1048576, 8388608,
+    0x7ffffffeu, 0x7fffffffu, 0x80000000u, 0xffffffffu, UINT64_MAX - 1, UINT64_MAX
+  };
+  for (size_t i = 0; i < N(mbs); i++) check_recv_limit(mbs[i]);
+  for (size_t i = 0; i < N(edgesW); i++)
+    for (size_t j = 0; j < N(edgesI); j++)
+      check_recv_release(edgesW[i], edgesI[j]);
+  for (int i = 0; i < 200000; i++) {
+    uint64_t mb = below(3) ? mbs[below(N(mbs))] : next64();
+    check_recv_limit(mb);
+    int64_t c = rand_window();
+    int64_t s = rand_window();
+    uint64_t flen = rand_len();
+    uint64_t dlen = below(3) ? flen : (below(2) ? (flen ? below(flen + 1) : 0) : rand_len());
+    uint64_t held = below(3) ? edgesI[below(N(edgesI))] : below(1ULL << 31);
+    check_recv_data(c, s, held, flen, dlen, below(3), below(3));
+    check_recv_release(c, held);
+  }
+  /* Multi-stream connection invariant simulation: conn + sum(held) == L,
+     and stream + held == L for every open stream regardless of padding. */
+  for (int trial = 0; trial < 2000; trial++) {
+    uint64_t mb = trial % 4 == 0 ? 65535 : (trial % 4 == 1 ? 100000 : (trial % 4 == 2 ? 0 : 8388608));
+    uint64_t L = h2sem_recvLimit(mb);
+    uint64_t raise = h2sem_recvConnRaise(mb);
+    int64_t cw = h2sem_defaultWindow();
+    if (raise) {
+      h2sem_Win rw = h2sem_windowUpdate(0, cw, raise);
+      CHECK(h2sem_winClass(rw) == C_OK, "sim raise ok");
+      cw = h2sem_winValue(rw);
+    }
+    CHECK(cw == (int64_t)L, "sim start window == L");
+    int64_t sw[4];
+    uint64_t hd[4];
+    int open[4];
+    for (int k = 0; k < 4; k++) { sw[k] = (int64_t)h2sem_recvInitialWindow(mb); hd[k] = 0; open[k] = 1; }
+    for (int step = 0; step < 32; step++) {
+      int k = (int)below(4);
+      if (!open[k] || below(4) == 0) {
+        h2sem_RecvRel rel = h2sem_recvRelease(cw, hd[k]);
+        CHECK(h2sem_rrelClass(rel) == C_OK && h2sem_rrelHeld(rel) == 0, "sim release ok");
+        cw = h2sem_rrelConn(rel);
+        hd[k] = 0;
+        sw[k] = (int64_t)h2sem_recvInitialWindow(mb);
+        open[k] = 1;
+      } else {
+        uint64_t room = cw < sw[k] ? (uint64_t)cw : (uint64_t)sw[k];
+        uint64_t flen = room ? below(room < 4096 ? room + 1 : 4097) : 0;
+        uint64_t pad = flen ? below(flen < 256 ? flen + 1 : 256) : 0;
+        uint64_t dlen = flen - pad;
+        uint64_t keep = below(5) ? 1 : 0;
+        uint64_t es = below(6) ? 0 : 1;
+        h2sem_RecvAct ra = h2sem_recvData(cw, sw[k], hd[k], flen, dlen, keep, es);
+        CHECK(h2sem_ractClass(ra) == C_OK, "sim data ok");
+        cw = h2sem_ractConn(ra);
+        sw[k] = h2sem_ractStream(ra);
+        hd[k] = h2sem_ractHeld(ra);
+        if (!keep || es) open[k] = 0;
+      }
+      uint64_t total_held = hd[0] + hd[1] + hd[2] + hd[3];
+      CHECK((uint64_t)cw + total_held == L, "sim conn invariant %lld + %llu != %llu",
+            (long long)cw, (unsigned long long)total_held, (unsigned long long)L);
+      CHECK(total_held <= L, "sim buffered bound");
+      for (int j = 0; j < 4; j++)
+        if (open[j])
+          CHECK((uint64_t)sw[j] + hd[j] == L, "sim stream invariant");
+    }
+  }
+}
+
 /* ---- reference: field semantics (§8) ----------------------------------- */
 
 typedef struct {
@@ -679,6 +851,7 @@ int main(void) {
   test_flow_hand();
   test_flow_edges();
   test_flow_random();
+  test_recv_policy();
   test_fields_hand();
   test_fields_random();
   test_body();

@@ -14,8 +14,9 @@ or decode HPACK. Every function a host calls returns a word, a `WBool`,
 or an `unboxed` record, so the C host path allocates nothing:
 `c/test_h2sem.c` asserts `muro_http_allocs() == 0` after more than eight
 million calls. On an ALPN `h2` connection, `c/host_h2.c` calls
-`windowUpdate`, `dataSend`, `dataRecv`, `initialUpdate`, `fieldStep`,
-`blockEndWith`, `dataStep`, and `finishStream`.
+`windowUpdate`, `dataSend`, `dataRecv`, `initialUpdate`, `recvInitialWindow`,
+`recvConnRaise`, `recvData`, `recvRelease`, `fieldStep`, `blockEndWith`,
+`dataStep`, and `finishStream`.
 
 Records are read only through the getter functions listed below. C
 code never names a `muro__f_*` field.
@@ -42,6 +43,8 @@ FLOW_CONTROL_ERROR).
 |---|---|
 | `winClass r`, `winCode r`, `winValue r` | the class, code, and window (I64) of a `Win` |
 | `acctClass r`, `acctCode r`, `acctConn r`, `acctStream r` | the class, code, connection window, and stream window of an `Acct` |
+| `ractClass r`, `ractCode r`, `ractConn r`, `ractStream r`, `ractConnWu r`, `ractStreamWu r`, `ractHeld r` | the class, code, updated connection and stream windows, `WINDOW_UPDATE` increments to send (0 for none), and updated held byte count of a `RecvAct` |
+| `rrelClass r`, `rrelCode r`, `rrelConn r`, `rrelWu r`, `rrelHeld r` | the class, code, updated connection window, stream 0 `WINDOW_UPDATE` increment (0 for none), and remaining held count of a `RecvRel` |
 | `classOf w`, `classWord c` | `Class` from its word (out of range gives `clsConn`) and back |
 | `errOf c`, `codeWord e` | `ErrCode` from its wire code (unknown gives `internalError`, §7) and back |
 
@@ -61,6 +64,7 @@ run that starts from a non-negative window, the result is at least
 | `maxWindow` | 2147483647 (2^31-1), as I64 |
 | `minWindow` | -2147483648 (-2^31), as I64 |
 | `defaultWindow` | 65535, the initial window of §6.9.2 |
+| `defaultWindowWord` | 65535 as U64 |
 | `maxWindowWord` | 2147483647 as U64 |
 | `incrMask` | 0x7fffffff, the 31 increment bits |
 | `nilWin` | 0 as I64 |
@@ -162,6 +166,58 @@ this setting; a host does not call `initialUpdate` for it.
 | `initialUnder old new w` | the shifted window is below -2^31 |
 | `initialPick old new w big over under` | the decision once the three tests are words |
 | `initialUpdate old new w` | the result above |
+
+### Receive-window sizing and refund policy (§6.5.2, §6.9)
+
+```
+recvLimit maxBody : U64
+recvInitialWindow maxBody : U64
+recvConnRaise maxBody : U64
+recvData c s held flen dataLen keep endStream : RecvAct
+recvRelease c held : RecvRel
+```
+
+Given a configured request-body limit `maxBody`, `recvLimit` picks
+`max(maxBody, 65535)` capped at `2^31-1`. `recvInitialWindow` is the
+advertised `SETTINGS_INITIAL_WINDOW_SIZE` and each new stream's starting
+receive window; `recvConnRaise` is the one-time connection
+`WINDOW_UPDATE` increment after the preface (`0` when `maxBody ≤ 65535`,
+meaning send no frame).
+
+`recvData` accounts one received `DATA` frame of `flen` flow-controlled
+octets carrying `dataLen` body octets (`flen - dataLen` is the pad
+length byte and padding). When `keep` is non-zero, `min(dataLen, flen)`
+body octets are added to `held` and stay charged against the receive
+windows until `recvRelease`; any unbuffered padding octets are refunded
+at once to the connection window, and to the stream window as well when
+`endStream` is 0 (so heavy padding does not exhaust a stream window
+before `maxBody`). When `keep` is 0 (a dropped, reset, or 413-discarded
+frame), `flen` is refunded to the connection window at once and `0` to
+the stream. An empty frame (`flen = 0`) is always accepted with no
+`WINDOW_UPDATE`. Exceeding the connection window is a connection
+`FLOW_CONTROL_ERROR` with nothing changed; exceeding only the stream
+window is a stream `FLOW_CONTROL_ERROR` with `flen` refunded to the
+connection.
+
+`recvRelease` returns a stream's `held` octets to the connection window
+when its buffered request body is released (after the response is copied
+out, on 413 discard, on `RST_STREAM`, or when the stream slot is
+released), emitting a stream 0 `WINDOW_UPDATE` of `held` when `held > 0`
+and clearing `held` to `0`. Keeping `conn + sum(held) = recvLimit`
+bounds buffered request bodies across the whole connection to at most
+`recvLimit maxBody`.
+
+| Function | Meaning |
+|---|---|
+| `maxPick le a b`, `maxWord a b` | the larger of two U64 words; a tie gives `b` |
+| `recvLimit maxBody` | `clamp(maxBody, 65535, 2^31-1)` |
+| `recvInitialWindow maxBody` | advertised `SETTINGS_INITIAL_WINDOW_SIZE` (`recvLimit maxBody`) |
+| `recvConnRaise maxBody` | one-time stream 0 `WINDOW_UPDATE` increment (`recvLimit maxBody - 65535`) |
+| `addWin w n` | `w + n` as I64 |
+| `recvKept flen dataLen keep` | `0` when `keep` is 0, else `minWord dataLen flen` |
+| `recvStreamRefund unkept keep endStream` | `0` when `keep` is 0 or `endStream` is non-zero, else `unkept` |
+| `recvDataOk`, `recvDataPick`, `recvData` | the DATA receive-window policy above |
+| `recvReleasePick`, `recvRelease` | the held-body release refund above |
 
 ## Field blocks (§8.1, §8.2, §8.3)
 
@@ -334,6 +390,9 @@ which allocate in C. A host does not call them.
 | `sendN cs c ss s maxFrame len` | `dataSend` |
 | `recvN cs c ss s len` | `dataRecv` |
 | `initialN old new sg w` | `initialUpdate` |
+| `recvLimitN mb`, `recvInitialWindowN mb`, `recvConnRaiseN mb` | receive-window sizing policy |
+| `recvActRes r`, `recvDataN cs c ss s held flen dataLen keep es` | `recvData` as `RecvActRes` |
+| `recvRelRes r`, `recvReleaseN cs c held` | `recvRelease` as `RecvRelRes` |
 | `walkWords`, `walkStep`, `walkSt`, `walkBlockWith m blk endStream`, `walkBlock m blk` | the fold over an encoded block: each field is a 1-octet name length, the name, a 1-octet value length, and the value |
 | `blockFaultWith m blk endStream`, `blockFault m blk` | `Fault` of `walkBlockWith` / `walkBlock` |
 | `lenRes st`, `blockLength m blk` | the `content-length` of a block as `LenRes` (`lenNone` or `lenSome n`) |
@@ -387,6 +446,22 @@ Every proof below holds for all arguments.
     value above 2^31-1, or a resulting window above 2^31-1 or below
     -2^31, is a connection FLOW_CONTROL_ERROR with the window kept.
   - `initial-shifts`: otherwise the window moves by `new - old`.
+- **Receive-window policy:**
+  - `recv-limit-at-most-max`, `recv-initial-eq-limit`, `recv-limit-small`,
+    `recv-conn-raise-small`, `recv-limit-mid`, `recv-limit-large`,
+    `recv-conn-raise-large-ok`: `recvLimit` stays within `[65535, 2^31-1]`,
+    `recvConnRaise` is `0` at or below 65535, and at the cap the one-time
+    `WINDOW_UPDATE` lands cleanly on `maxWindow`.
+  - `recv-data-empty`, `recv-data-conn-over`, `recv-data-stream-over`,
+    `recv-data-drop`, `recv-stream-refund-es`, `recv-stream-refund-open`:
+    empty frames send no `WINDOW_UPDATE`, connection overflow changes
+    nothing, stream overflow refunds `flen` to the connection, dropped
+    frames refund `flen` to the connection only, and stream padding
+    refunds fire only while open and buffering.
+  - `recv-release-zero`, `recv-release-too-big`, `recv-release-over`,
+    `recv-release-ok`: releasing `0` sends no `WINDOW_UPDATE`, overflow
+    or `held > 2^31-1` is a connection `FLOW_CONTROL_ERROR`, and
+    otherwise `held` is returned to the connection window and cleared.
 - **Fields:**
   - `fault-sticks`, `fault-sticks-end`, `fault-sticks-end-with`: once
     set, a fault is never changed by `fieldStep`, `blockEnd`, or
@@ -417,7 +492,7 @@ Every proof below holds for all arguments.
   - `length-within`: otherwise `got` grows by `n`.
   - `length-short`: a different total at the end gives 19.
 
-The book also holds 212 closed equations, and each one is an ExUnit
+The book also holds 241 closed equations, and each one is an ExUnit
 test. They cover valid and invalid requests (CONNECT,
 OPTIONS `*`, other schemes, pseudo-header order), every
 pseudo-header fault, the 16 delimiter octets of RFC 9110 §5.6.2 in
