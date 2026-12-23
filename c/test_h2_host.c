@@ -2932,6 +2932,112 @@ static void test_header_block_cap(void) {
   }
 }
 
+/* RFC 9113 §6.5.2 & RFC 7541 §4.2: server advertises SETTINGS_HEADER_TABLE_SIZE
+   == 4096, caps its encoder dynamic table at 4096 when the peer sends larger
+   values, and rejects request Dynamic Table Size Updates above 4096 with
+   GOAWAY COMPRESSION_ERROR (9). */
+static void test_header_table_cap(void) {
+  uint8_t b[512];
+  const uint8_t *p, *h;
+  size_t n, pn = 0, hn = 0, i;
+  uint8_t warm[256];
+  size_t warm_n;
+  uint64_t v = 0, v2 = 0;
+  HostH2 *c;
+
+  /* 1. Initial SETTINGS advertises SETTINGS_HEADER_TABLE_SIZE (id 1) == 4096. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "hdr table cap alloc settings");
+  if (c) {
+    p = host_h2_pending(c, &pn);
+    CHECK(p && settings_value(p, pn, 1) == 4096,
+          "advertised SETTINGS_HEADER_TABLE_SIZE %ld want 4096",
+          p ? settings_value(p, pn, 1) : -1);
+    host_h2_free(c);
+  }
+
+  /* 2. Peer sends SETTINGS_HEADER_TABLE_SIZE > 4096: encoder stays capped at
+     4096 (no size update from 4096, and raising past 4096 after lowering
+     signals 4096 instead of the peer's larger value). */
+  c = memo_conn();
+  CHECK(c != NULL, "hdr table cap memo alloc");
+  if (c) {
+    memo_status = 200;
+    memo_body = "hello\n";
+    CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "tbl first");
+    CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "tbl warm");
+    h = resp_block(p, n, 3, &hn);
+    CHECK(h && hn && (h[0] & 0xe0) != 0x20 && hn < sizeof warm, "tbl warm clean");
+    if (h && hn < sizeof warm) {
+      memcpy(warm, h, hn);
+      warm_n = hn;
+
+      /* Peer raises to 65536 and 0xffffffffu while encoder is already at 4096:
+         cap stays 4096 -> no size update emitted, warmed memo reused. */
+      CHECK(send_table_size(c, 65536) == 0, "tbl settings 65536");
+      CHECK(send_table_size(c, 0xffffffffu) == 0, "tbl settings u32max");
+      CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "tbl after over-cap");
+      h = resp_block(p, n, 5, &hn);
+      CHECK(h && hn == warm_n && memcmp(h, warm, hn) == 0,
+            "peer > 4096 from 4096 kept cap at 4096 without size update");
+
+      /* Lower to 64, then raise to 65536: encoder signals 64, then 4096 (capped). */
+      CHECK(send_table_size(c, 64) == 0, "tbl settings 64");
+      CHECK(send_table_size(c, 65536) == 0, "tbl settings 65536 after 64");
+      CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "tbl after 64->65536");
+      h = resp_block(p, n, 7, &hn);
+      i = 0;
+      v = v2 = 0;
+      CHECK(h && take_size_update(h, hn, &i, &v) == 0 && v == 64, "tbl min update %llu want 64",
+            (unsigned long long)v);
+      CHECK(h && take_size_update(h, hn, &i, &v2) == 0 && v2 == 4096,
+            "tbl capped update %llu want 4096", (unsigned long long)v2);
+      CHECK(h && i < hn && (h[i] & 0xe0) != 0x20, "tbl no third update");
+
+      /* Lower to 0, then raise to 0xffffffffu: encoder signals 0, then 4096. */
+      CHECK(send_table_size(c, 0) == 0, "tbl settings 0");
+      CHECK(send_table_size(c, 0xffffffffu) == 0, "tbl settings u32max after 0");
+      CHECK(send_block(c, 9, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "tbl after 0->u32max");
+      h = resp_block(p, n, 9, &hn);
+      i = 0;
+      v = v2 = 0;
+      CHECK(h && take_size_update(h, hn, &i, &v) == 0 && v == 0, "tbl min0 update %llu want 0",
+            (unsigned long long)v);
+      CHECK(h && take_size_update(h, hn, &i, &v2) == 0 && v2 == 4096,
+            "tbl u32max capped update %llu want 4096", (unsigned long long)v2);
+      CHECK(h && i < hn && (h[i] & 0xe0) != 0x20, "tbl no third update after 0");
+    }
+    host_h2_free(c);
+  }
+
+  /* 3. Request Dynamic Table Size Update of 4096 succeeds; 4097 fails with
+     GOAWAY COMPRESSION_ERROR (9). */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "hdr table dec alloc");
+  if (c) {
+    /* 0x3f 0xe1 0x1f = size update 4096; followed by GET / */
+    static const uint8_t UPD_4096[] = {0x3f, 0xe1, 0x1f, 0x82, 0x86, 0x84};
+    /* 0x3f 0xe2 0x1f = size update 4097; followed by GET / */
+    static const uint8_t UPD_4097[] = {0x3f, 0xe2, 0x1f, 0x82, 0x86, 0x84};
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "tbl dec preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+
+    n = put_frame(b, sizeof b, 1, 0x05, 1, UPD_4096, sizeof UPD_4096);
+    CHECK(host_h2_input(c, b, n) == 0, "tbl dec update 4096 ok");
+    CHECK(!host_h2_closing(c), "tbl dec 4096 stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 1) && rst_code(p, pn, 1) < 0, "tbl dec 4096 served");
+    host_h2_consume(c, pn);
+
+    n = put_frame(b, sizeof b, 1, 0x05, 3, UPD_4097, sizeof UPD_4097);
+    CHECK(host_h2_input(c, b, n) < 0, "tbl dec update 4097 rejected");
+    expect_goaway_code(c, 9, "tbl dec 4097 COMPRESSION_ERROR");
+    host_h2_free(c);
+  }
+}
+
 int main(void) {
   test_first_frame_settings();
   test_even_stream_id();
@@ -2939,6 +3045,7 @@ int main(void) {
   test_trailer_end_stream();
   test_recv_window_policy();
   test_header_block_cap();
+  test_header_table_cap();
   test_dyn_decode_oom();
   test_dyn_encode_oom();
   test_body_oom();

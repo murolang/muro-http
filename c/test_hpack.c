@@ -1057,6 +1057,53 @@ static void test_errors(void) {
     CHECK(d.count == 0 && d.used == 0, "an oversized entry empties the table and is not added"); }
 }
 
+/* ---- advertised SETTINGS_HEADER_TABLE_SIZE and encoder table cap (§4.2) */
+
+static void test_table_cap(void) {
+  static const uint64_t edges[] = {
+    0, 1, 31, 32, 255, 256, 4095, 4096, 4097, 8192,
+    65535, 65536, 0xffffffffu, UINT64_MAX - 1, UINT64_MAX
+  };
+  size_t ne = sizeof edges / sizeof edges[0];
+  CHECK(hpack_defaultHeaderTable() == 4096, "defaultHeaderTable == 4096");
+  CHECK(hpack_advertisedHeaderTable() == 4096, "advertisedHeaderTable == 4096");
+  CHECK(hpack_ringSlots(hpack_advertisedHeaderTable()) == 128, "ringSlots(advertisedHeaderTable) == 128");
+  for (size_t i = 0; i < ne; i++) {
+    uint64_t peer = edges[i];
+    uint64_t want = peer < 4096 ? peer : 4096;
+    uint64_t got = hpack_encoderTableCap(peer);
+    CHECK(got == want, "encoderTableCap(%llu) == %llu want %llu",
+          (unsigned long long)peer, (unsigned long long)got, (unsigned long long)want);
+    uint8_t buf[16];
+    size_t bn = ref_enc_int(got, 5, 0x20, buf);
+    hpack_Fld f = hpack_parseField(sl(buf, bn), 0, 0, peer, 0);
+    CHECK(hpack_fldSt(f) == 0 && hpack_fldRep(f) == 2 && hpack_fldIdx(f) == got && hpack_fldNext(f) == bn,
+          "encoderTableCap(%llu) update accepted by peer", (unsigned long long)peer);
+    for (size_t j = 0; j < ne; j++) {
+      uint64_t lim = edges[j];
+      uint64_t want_at = peer < lim ? peer : lim;
+      uint64_t got_at = hpack_encoderTableCapAt(peer, lim);
+      CHECK(got_at == want_at, "encoderTableCapAt(%llu, %llu) == %llu want %llu",
+            (unsigned long long)peer, (unsigned long long)lim,
+            (unsigned long long)got_at, (unsigned long long)want_at);
+    }
+  }
+  for (int i = 0; i < 100000; i++) {
+    uint64_t peer = (i & 3) == 0 ? (rnd() % 8192) : ((i & 3) == 1 ? (rnd() & 0xffffffffu) : rnd());
+    uint64_t lim = (i & 1) ? (rnd() % 8192) : rnd();
+    uint64_t want = peer < 4096 ? peer : 4096;
+    uint64_t got = hpack_encoderTableCap(peer);
+    uint64_t want_at = peer < lim ? peer : lim;
+    CHECK(got == want, "rand encoderTableCap");
+    CHECK(hpack_encoderTableCapAt(peer, lim) == want_at, "rand encoderTableCapAt");
+    uint8_t buf[16];
+    size_t bn = ref_enc_int(got, 5, 0x20, buf);
+    hpack_Fld f = hpack_parseField(sl(buf, bn), 0, 0, peer, 0);
+    CHECK(hpack_fldSt(f) == 0 && hpack_fldRep(f) == 2 && hpack_fldIdx(f) == got,
+          "rand encoderTableCap update ok");
+  }
+}
+
 /* ---- Bytes builders (these allocate; kept out of the zero-allocation run) */
 
 static void test_bytes_builders(void) {
@@ -1079,6 +1126,7 @@ int main(void) {
   test_huffman();
   test_appendix_c();
   test_errors();
+  test_table_cap();
   unsigned long allocs = muro_http_allocs();
   CHECK(allocs == 0, "the decode and encode paths allocated %lu times", allocs);
   test_bytes_builders();

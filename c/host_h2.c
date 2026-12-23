@@ -20,7 +20,6 @@ enum {
   H2_MIN_SLOTS = 64,
   H2_FIELDS = 128,
   H2_OUT_PAUSE = 1 << 20,
-  H2_TABLE = 4096,
   H2_IN_MAX = 256 * 1024,
   /* Stream table bound: 2 * HOST_H2_MAX_STREAMS slots. */
   H2_MAX_SLOTS = 2 * HOST_H2_MAX_STREAMS,
@@ -2377,8 +2376,8 @@ static int on_settings(HostH2 *c, const uint8_t *p, uint64_t len, uint64_t flags
   for (i = 0; i + 6 <= (size_t)len; i += 6) {
     uint64_t id = (h2_oct(sl, i) << 8) | h2_oct(sl, i + 1);
     uint64_t val = h2_be32(h2_oct(sl, i + 2), h2_oct(sl, i + 3), h2_oct(sl, i + 4), h2_oct(sl, i + 5));
-    if (id == 1) {
-      uint64_t cap = val > H2_TABLE ? H2_TABLE : val;
+    if (id == h2_setHeaderTable()) {
+      uint64_t cap = hpack_encoderTableCap(val);
       /* Evict now so the next block does not emit indexes the
          decoder will drop when it sees the size update. The update
          itself is written at the start of that block. */
@@ -2862,7 +2861,7 @@ static int queue_preface_settings(HostH2 *c) {
     (uint16_t)h2_setMaxHeaderList()
   };
   uint32_t vals[6] = {
-    H2_TABLE,
+    (uint32_t)hpack_advertisedHeaderTable(),
     0,
     (uint32_t)c->max_streams,
     (uint32_t)c->recv_init_window,
@@ -2905,10 +2904,13 @@ HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body, int 
   c->recv_init_window = h2sem_recvInitialWindow(max_body);
   c->send_conn = h2sem_defaultWindow();
   c->recv_conn = h2sem_defaultWindow();
-  dyn_init(&c->dec, H2_TABLE);
-  dyn_init(&c->enc, H2_TABLE);
-  c->enc_ack = H2_TABLE;
-  c->enc_min = H2_TABLE;
+  {
+    uint64_t tbl = hpack_advertisedHeaderTable();
+    dyn_init(&c->dec, tbl);
+    dyn_init(&c->enc, tbl);
+    c->enc_ack = tbl;
+    c->enc_min = tbl;
+  }
   if (queue_preface_settings(c) < 0) {
     host_h2_free(c);
     return NULL;

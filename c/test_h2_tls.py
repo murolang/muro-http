@@ -200,12 +200,14 @@ class Dyn:
         self.cap = 4096
         self.ents = []
         self.used = 0
+        self.size_updates = []
 
     def _evict(self):
         self.used -= self.ents.pop()[2]
 
     def set_cap(self, cap):
         self.cap = cap
+        self.size_updates.append(cap)
         while self.ents and self.used > self.cap:
             self._evict()
 
@@ -910,6 +912,40 @@ def test_header_block_cap(port):
         conn.s.close()
 
 
+def test_header_table_cap(port):
+    """Server advertises SETTINGS_HEADER_TABLE_SIZE=4096, caps its encoder
+    dynamic table at 4096 when the peer sends larger values, and rejects a
+    request Dynamic Table Size Update above 4096 with COMPRESSION_ERROR (9)."""
+    conn = open_h2(port, headers(1, req_block(2, b"/"), end_stream=True))
+    try:
+        expect_response(conn, 1, 200, b"hello\n")
+        if conn.server_settings.get(1) != 4096:
+            raise Fail("advertised HEADER_TABLE_SIZE %s want 4096" % (conn.server_settings.get(1),))
+        if conn.dyn.size_updates:
+            raise Fail("unexpected initial size updates %s" % (conn.dyn.size_updates,))
+        # Peer raises SETTINGS_HEADER_TABLE_SIZE past 4096 -> encoder stays at 4096.
+        conn.send(settings([(1, 65536)]) + headers(3, req_block(2, b"/"), end_stream=True))
+        expect_response(conn, 3, 200, b"hello\n")
+        if conn.dyn.size_updates or conn.dyn.cap != 4096:
+            raise Fail("raised >4096 emitted %s cap %d" % (conn.dyn.size_updates, conn.dyn.cap))
+        # Lower to 64, then raise to 65536 -> server signals 64 then 4096 (capped).
+        conn.send(
+            settings([(1, 64)])
+            + settings([(1, 65536)])
+            + headers(5, req_block(2, b"/"), end_stream=True)
+        )
+        expect_response(conn, 5, 200, b"hello\n")
+        if conn.dyn.size_updates != [64, 4096] or conn.dyn.cap != 4096:
+            raise Fail("64->65536 updates %s cap %d" % (conn.dyn.size_updates, conn.dyn.cap))
+        # Request Dynamic Table Size Update to 4097 (> advertised 4096) -> GOAWAY COMPRESSION_ERROR (9).
+        conn.send(headers(7, b"\x3f\xe2\x1f" + req_block(2, b"/"), end_stream=True))
+        ok = conn.until(lambda: conn.goaway is not None, 3)
+        if not ok or conn.goaway[1] != 9:
+            raise Fail("4097 update goaway %s want code 9" % (conn.goaway,))
+    finally:
+        conn.s.close()
+
+
 def test_recv_window_policy(tls_bin, cert, key):
     """--max-body sizes SETTINGS_INITIAL_WINDOW_SIZE and conn raise, and
     holds connection credit until request bodies are released."""
@@ -1191,6 +1227,7 @@ def main():
         check("h2-headers-even-sid", lambda: test_headers_even_sid(port))
         check("h2-headers-even-after-odd", lambda: test_headers_even_after_odd(port))
         check("h2-header-block-cap", lambda: test_header_block_cap(port))
+        check("h2-header-table-cap", lambda: test_header_table_cap(port))
         check("h2-recv-window-policy", lambda: test_recv_window_policy(tls_bin, cert, key))
         check("h2-body-over-max", lambda: test_body_over_max(tls_bin, cert, key))
         check("h2-max-concurrent", lambda: test_max_concurrent(port))

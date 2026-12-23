@@ -36,12 +36,16 @@
 -- The evidence at the end includes properties over every
 -- representation and index class, checked by `mix muro.check`
 -- (tag-partition, tag-payload-partition, tag-prefix-fits,
--- update-is-not-field), two Nat lemmas on the accounting
--- (entry-overhead, evict-shrinks), and closed equations for the RFC
+-- update-is-not-field), Nat lemmas on the accounting and encoder cap
+-- (entry-overhead, evict-shrinks, encoder-cap-le-peer,
+-- encoder-cap-le-limit), word proofs on the encoder table cap
+-- (encoder-cap-within, encoder-cap-clamped,
+-- encoder-cap-clamped-update-ok), and closed equations for the RFC
 -- 7541 Appendix C integer, literal, and Huffman examples, the static
--- table, and each status word. c/test_hpack.c checks the emitted C on
--- every Appendix C header block, raw and Huffman, with the dynamic
--- table, and on exhaustive and seeded random sweeps.
+-- table, the advertised table size and encoder cap, and each status
+-- word. c/test_hpack.c checks the emitted C on every Appendix C
+-- header block, raw and Huffman, with the dynamic table, and on
+-- exhaustive and seeded random sweeps.
 
 import "std:le.muro"
 import "std:bool.muro"
@@ -3176,7 +3180,25 @@ def indexSt : run Π (+ i : U64) → Π (+ dyn : U64) → U64 :=
       | ixStatic => toU64 0
       | ixDynamic => toU64 0
 
--- Dynamic table accounting (§4.1, §4.4).
+-- Dynamic table sizing and accounting (§4.1, §4.2, §4.4; RFC 9113 §6.5.2).
+
+-- RFC 9113 §6.5.2 initial SETTINGS_HEADER_TABLE_SIZE (4096 octets).
+def defaultHeaderTable : run U64 := toU64 4096
+
+-- SETTINGS_HEADER_TABLE_SIZE the endpoint advertises for decoding,
+-- and the upper bound on its own encoder dynamic table
+-- (RFC 7541 §4.2, RFC 9113 §6.5.2).
+def advertisedHeaderTable : run U64 := defaultHeaderTable
+
+-- Encoder dynamic table size for a peer SETTINGS_HEADER_TABLE_SIZE
+-- capped at limit: min(peer, limit) (RFC 7541 §4.2).
+def encoderTableCapAt : run Π (+ peer : U64) → Π (+ limit : U64) → U64 :=
+  λ (+ peer : U64) → λ (+ limit : U64) → minw peer limit
+
+-- Encoder dynamic table size for a peer SETTINGS_HEADER_TABLE_SIZE
+-- under advertisedHeaderTable: min(peer, advertisedHeaderTable).
+def encoderTableCap : run Π (+ peer : U64) → U64 :=
+  λ (+ peer : U64) → encoderTableCapAt peer advertisedHeaderTable
 
 -- §4.1: an entry costs the octets of its name and value, plus 32.
 def entryOverhead : run U64 := toU64 32
@@ -3434,7 +3456,7 @@ def huffPays : run Π (+ s : Slice) → Bool :=
 
 def seenAfterN : run Π (+ s : Slice) → Π (+ seen : Bool) → Bool :=
   λ (+ s : Slice) → λ (+ seen : Bool) →
-    boolOf (seenAfter (wOf seen) (parseField s (toU64 0) (toU64 0) (toU64 4096) (wOf seen)))
+    boolOf (seenAfter (wOf seen) (parseField s (toU64 0) (toU64 0) defaultHeaderTable (wOf seen)))
 
 def h2CodeN : run Π (+ f : Fault) → Nat :=
   λ (+ f : Fault) → toNat (h2Code (faultWord f))
@@ -3521,7 +3543,7 @@ def repOfN : run Π (+ b : Nat) → Rep :=
 
 def fieldAt : run Π (+ s : Slice) → Π (+ off : Nat) → Π (+ dyn : Nat) → Fld :=
   λ (+ s : Slice) → λ (+ off : Nat) → λ (+ dyn : Nat) →
-    parseField s (toU64 off) (toU64 dyn) (toU64 4096) wfalse
+    parseField s (toU64 off) (toU64 dyn) defaultHeaderTable wfalse
 
 def fieldFault : run Π (+ s : Slice) → Π (+ off : Nat) → Π (+ dyn : Nat) → Fault :=
   λ (+ s : Slice) → λ (+ off : Nat) → λ (+ dyn : Nat) → faultOf (fldSt (fieldAt s off dyn))
@@ -3557,6 +3579,12 @@ def mustEvictN : run Π (+ used : Nat) → Π (+ add : Nat) → Π (+ cap : Nat)
 
 def ringSlotN : run Π (+ top : Nat) → Π (+ k : Nat) → Π (+ slots : Nat) → Nat :=
   λ (+ top : Nat) → λ (+ k : Nat) → λ (+ slots : Nat) → toNat (ringSlot (toU64 top) (toU64 k) (toU64 slots))
+
+def encoderTableCapAtN : run Π (+ peer : Nat) → Π (+ limit : Nat) → Nat :=
+  λ (+ peer : Nat) → λ (+ limit : Nat) → toNat (encoderTableCapAt (toU64 peer) (toU64 limit))
+
+def encoderTableCapN : run Π (+ peer : Nat) → Nat :=
+  λ (+ peer : Nat) → toNat (encoderTableCap (toU64 peer))
 
 -- Evidence.
 
@@ -3679,6 +3707,44 @@ def evict-shrinks : evidence Π (used : Nat) → Π (e : Nat) → Le (minus used
           match e motive (λ (y : Nat) → Le (minus (suc u1) y) (suc u1))
             | 0 => le-refl (suc u1)
             | suc e1 => le-step (minus u1 e1) u1 (evict-shrinks u1 e1)
+
+-- §4.2 on Nat: the encoder table cap never exceeds either the peer's
+-- SETTINGS_HEADER_TABLE_SIZE or the local cap.
+def encoderTableCapNat : spec Π (peer : Nat) → Π (limit : Nat) → Nat :=
+  λ (peer : Nat) → λ (limit : Nat) → min peer limit
+
+def encoder-cap-le-peer : evidence Π (peer : Nat) → Π (limit : Nat) → Le (encoderTableCapNat peer limit) peer :=
+  λ (peer : Nat) → λ (limit : Nat) → le-min-left peer limit
+
+def encoder-cap-le-limit : evidence Π (peer : Nat) → Π (limit : Nat) → Le (encoderTableCapNat peer limit) limit :=
+  λ (peer : Nat) → λ (limit : Nat) → le-min-right peer limit
+
+-- §4.2 on U64: peer sizes below limit pass through unchanged; peer
+-- sizes at or above limit clamp to limit and pass fldUpdate against peer.
+def encoder-cap-within : evidence Π (peer : U64) → Π (limit : U64) → Π (h : {lti peer limit ≡ wtrue : WBool}) → {encoderTableCapAt peer limit ≡ peer : U64} :=
+  λ (peer : U64) → λ (limit : U64) → λ (h : {lti peer limit ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {(match z motive (λ _ → U64) | wtrue => peer | wfalse => limit) ≡ peer : U64}) in refl
+
+def encoder-cap-clamped : evidence Π (peer : U64) → Π (limit : U64) → Π (h : {lti peer limit ≡ wfalse : WBool}) → {encoderTableCapAt peer limit ≡ limit : U64} :=
+  λ (peer : U64) → λ (limit : U64) → λ (h : {lti peer limit ≡ wfalse : WBool}) →
+    rewrite h motive (λ z → {(match z motive (λ _ → U64) | wtrue => peer | wfalse => limit) ≡ limit : U64}) in refl
+
+def encoder-cap-default-within : evidence Π (peer : U64) → Π (h : {lti peer advertisedHeaderTable ≡ wtrue : WBool}) → {encoderTableCap peer ≡ peer : U64} :=
+  λ (peer : U64) → λ (h : {lti peer advertisedHeaderTable ≡ wtrue : WBool}) →
+    encoder-cap-within peer advertisedHeaderTable h
+
+def encoder-cap-default-clamped : evidence Π (peer : U64) → Π (h : {lti peer advertisedHeaderTable ≡ wfalse : WBool}) → {encoderTableCap peer ≡ advertisedHeaderTable : U64} :=
+  λ (peer : U64) → λ (h : {lti peer advertisedHeaderTable ≡ wfalse : WBool}) →
+    encoder-cap-clamped peer advertisedHeaderTable h
+
+def encoder-cap-clamped-update-ok : evidence Π (peer : U64) → Π (limit : U64) → Π (off : U64) → Π (next : U64) → Π (h : {lti peer limit ≡ wfalse : WBool}) → {fldSt (fldUpdate (intres (toU64 0) (encoderTableCapAt peer limit) next) peer wfalse off) ≡ toU64 0 : U64} :=
+  λ (peer : U64) → λ (limit : U64) → λ (off : U64) → λ (next : U64) → λ (h : {lti peer limit ≡ wfalse : WBool}) →
+    rewrite encoder-cap-clamped peer limit h motive (λ m → {fldSt (fldUpdate (intres (toU64 0) m next) peer wfalse off) ≡ toU64 0 : U64}) in
+    rewrite h motive (λ z → {fldSt (match z motive (λ _ → Fld) | wtrue => fldFail (toU64 5) (toU64 2) off | wfalse => fld (toU64 0) (toU64 2) limit (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) next) ≡ toU64 0 : U64}) in refl
+
+def encoder-cap-default-update-ok : evidence Π (peer : U64) → Π (off : U64) → Π (next : U64) → Π (h : {lti peer advertisedHeaderTable ≡ wfalse : WBool}) → {fldSt (fldUpdate (intres (toU64 0) (encoderTableCap peer) next) peer wfalse off) ≡ toU64 0 : U64} :=
+  λ (peer : U64) → λ (off : U64) → λ (next : U64) → λ (h : {lti peer advertisedHeaderTable ≡ wfalse : WBool}) →
+    encoder-cap-clamped-update-ok peer advertisedHeaderTable off next h
 
 -- Closed equations.
 
@@ -4076,4 +4142,20 @@ def ring-next : evidence {ringNextN 7 8 ≡ 0 : Nat} := refl
 def ring-oldest : evidence {ringOldestN 2 4 8 ≡ 7 : Nat} := refl
 def evict-one : evidence {evictOneN 222 42 ≡ 180 : Nat} := refl
 def evict-one-floor : evidence {evictOneN 10 42 ≡ 0 : Nat} := refl
+
+-- Advertised SETTINGS_HEADER_TABLE_SIZE and encoder table cap (§4.2, RFC 9113 §6.5.2).
+def default-header-table : evidence {defaultHeaderTable ≡ toU64 4096 : U64} := refl
+def advertised-header-table : evidence {advertisedHeaderTable ≡ defaultHeaderTable : U64} := refl
+def ring-slots-advertised : evidence {ringSlots advertisedHeaderTable ≡ toU64 128 : U64} := refl
+def encoder-cap-zero : evidence {encoderTableCapN 0 ≡ 0 : Nat} := refl
+def encoder-cap-small : evidence {encoderTableCapN 256 ≡ 256 : Nat} := refl
+def encoder-cap-below : evidence {encoderTableCapN 4095 ≡ 4095 : Nat} := refl
+def encoder-cap-exact : evidence {encoderTableCapN 4096 ≡ 4096 : Nat} := refl
+def encoder-cap-above : evidence {encoderTableCapN 4097 ≡ 4096 : Nat} := refl
+def encoder-cap-large : evidence {encoderTableCapN 65536 ≡ 4096 : Nat} := refl
+def encoder-cap-u32max : evidence {encoderTableCapN 4294967295 ≡ 4096 : Nat} := refl
+def encoder-cap-at-zero-limit : evidence {encoderTableCapAtN 4096 0 ≡ 0 : Nat} := refl
+def encoder-cap-at-within : evidence {encoderTableCapAtN 512 1024 ≡ 512 : Nat} := refl
+def encoder-cap-at-exact : evidence {encoderTableCapAtN 1024 1024 ≡ 1024 : Nat} := refl
+def encoder-cap-at-over : evidence {encoderTableCapAtN 8192 1024 ≡ 1024 : Nat} := refl
 
