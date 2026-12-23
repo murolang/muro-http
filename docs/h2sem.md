@@ -183,13 +183,19 @@ recvRelease c held : RecvRel
 
 Given a configured request-body limit `maxBody`, `recvLimit` picks
 `max(satAdd(maxBody, recvHeadroom), 65535)` capped at `2^31-1`, where
-`recvHeadroom` is 16384 (one default `MAX_FRAME_SIZE` frame). Leaving
-16 KiB of flow-control headroom above `maxBody` lets an overflowing
-`DATA` frame arrive and trigger `413` instead of stalling at window 0
-when `maxBody ≥ 65535`. `recvBodyBudget` is `recvLimit maxBody - 16384`,
-the maximum total buffered request-body octets held across all active
-streams on one connection (leaving at least 16384 octets in the
-connection receive window so concurrent streams never deadlock).
+`recvHeadroom` is 16384 (one default `MAX_FRAME_SIZE` frame). When
+`maxBody + 16384` fits in `2^31-1` (`maxBody` at most 2147467263), the
+window keeps 16 KiB above the buffered-body budget, so an overflowing
+`DATA` frame can arrive and trigger `413` instead of stalling at window
+0 when `maxBody` is at least 65535. `recvBodyBudget` is that budget:
+`recvLimit maxBody - 16384` in this range (49151 for a small `maxBody`,
+and `maxBody` itself from 49152 through 2147467263). When
+`maxBody + 16384` is above `2^31-1`, `recvLimit` stays at `2^31-1` and
+the reserved headroom shrinks: `recvBodyBudget` is
+`min(maxBody, 2^31-1)`, so one stream can still buffer a legal body of
+exactly `maxBody` up to 2147483647. The budget is the maximum total
+buffered request-body octets held across all active streams on one
+connection.
 `recvInitialWindow` is the advertised `SETTINGS_INITIAL_WINDOW_SIZE`
 and each new stream's starting receive window; `recvConnRaise` is the
 one-time connection `WINDOW_UPDATE` increment after the preface (`0`
@@ -224,15 +230,18 @@ the connection.
 when its buffered request body is released (after the response is copied
 out, on 413 discard, on `RST_STREAM`, or when the stream slot is
 released), emitting a stream 0 `WINDOW_UPDATE` of `held` when `held > 0`
-and clearing `held` to `0`. Keeping `conn + sum(held) = recvLimit`
-bounds buffered request bodies across the whole connection to at most
-`recvBodyBudget maxBody` while keeping `conn ≥ recvHeadroom`.
+and clearing `held` to `0`. The Nat trace invariant
+(`recv-trace-invariant`, `recv-conn-invariant`) proves
+`conn + sum(held) = recvLimit` in that model. It does not prove a
+headroom bound. The host enforces the headroom by admitting body octets
+through `bodyDataAdmit`, which keeps the buffered total within
+`recvBodyBudget`.
 
 | Function | Meaning |
 |---|---|
 | `maxPick le a b`, `maxWord a b` | the larger of two U64 words; a tie gives `b` |
 | `recvLimit maxBody` | `clamp(satAdd(maxBody, 16384), 65535, 2^31-1)` |
-| `recvBodyBudget maxBody` | `recvLimit maxBody - 16384`, connection buffered-body cap |
+| `recvBodyBudget maxBody` | connection buffered-body cap: `recvLimit - 16384` when `maxBody + 16384 <= 2^31-1`, otherwise `min(maxBody, 2^31-1)` |
 | `recvInitialWindow maxBody` | advertised `SETTINGS_INITIAL_WINDOW_SIZE` (`recvLimit maxBody`) |
 | `recvConnRaise maxBody` | one-time stream 0 `WINDOW_UPDATE` increment (`recvLimit maxBody - 65535`) |
 | `bodyHeaderAdmit hasLen len maxBody endStream` | `baTooLarge` if `hasLen ≠ 0`, `endStream = 0`, and `len > maxBody`, else `baOk` |
@@ -486,14 +495,18 @@ Every proof below holds for all arguments.
     `recv-release-ok`: releasing `0` sends no `WINDOW_UPDATE`, overflow
     or `held > 2^31-1` is a connection `FLOW_CONTROL_ERROR`, and
     otherwise `held` is returned to the connection window and cleared.
-  - `recv-budget-headroom`, `body-header-no-len`, `body-header-end-stream`,
-    `body-header-too-large`, `body-data-zero`, `body-data-stream-over`,
-    `body-data-conn-full`: `recvBodyBudget = recvLimit - 16384`, and
-    header/data admission priority (`baTooLarge` before `baConnFull`).
+  - `recv-budget-headroom`, `recv-budget-ceiling`, `body-header-no-len`,
+    `body-header-end-stream`, `body-header-too-large`, `body-data-zero`,
+    `body-data-stream-over`, `body-data-conn-full`: when
+    `maxBody + 16384 <= 2^31-1`, `recvBodyBudget = recvLimit - 16384`;
+    above that ceiling `recvBodyBudget = min(maxBody, 2^31-1)`. Header
+    and data admission check the stream limit first (`baTooLarge` before
+    `baConnFull`).
   - `stepModel-preserves`, `recv-trace-invariant`, `recv-conn-invariant`:
-    inductive multi-step conservation proof showing `conn + sum(held) =
-    recvLimit maxBody` across any arbitrary trace of stream opens,
-    buffered or rejected `DATA` frames, drops, and body releases.
+    inductive proof that `conn + sum(held) = recvLimit` in the Nat model,
+    across any trace of stream opens, buffered or rejected `DATA` frames,
+    drops, and body releases. Headroom is not part of this theorem. The
+    host keeps it by calling `bodyDataAdmit` before it buffers.
 - **Fields:**
   - `fault-sticks`, `fault-sticks-end`, `fault-sticks-end-with`: once
     set, a fault is never changed by `fieldStep`, `blockEnd`, or

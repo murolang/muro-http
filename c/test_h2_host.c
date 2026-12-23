@@ -2756,8 +2756,14 @@ static void test_recv_window_policy(void) {
     host_h2_free(c);
   }
 
-  /* 2b. Exceeding the actual connection flow-control window (65535 on small
-     max_body with padded frames, or >81919) still gives GOAWAY FLOW_CONTROL_ERROR. */
+  /* 2b. With max_body 65535 the connection window keeps 16384 octets above
+     the body budget (recvLimit 81919, recvBodyBudget 65535). After stream 1
+     holds 40000 and stream 3 holds 25535, that headroom is what remains of
+     the connection window. One more 16384-octet DATA frame on stream 1 fits
+     in the window, so this is not a connection FLOW_CONTROL_ERROR. The
+     assertions are that host_h2_input returns 0 and the connection does not
+     close. The frame is past the body budget (the host refuses that stream);
+     this block does not assert a GOAWAY. */
   c = host_h2_new(handle, NULL, 65535, 16);
   CHECK(c != NULL, "alloc recv flow error");
   if (c) {
@@ -2765,7 +2771,8 @@ static void test_recv_window_policy(void) {
     CHECK(host_h2_input(c, b, n) == 0, "recv flow preface");
     p = host_h2_pending(c, &pn);
     host_h2_consume(c, pn);
-    /* Hold 40000 on stream 1 and 25535 on stream 3 -> recv_conn is 16384. */
+    /* 40000 on stream 1 and 25535 on stream 3 fill the body budget.
+       The connection window is the remaining 16384. */
     n = put_frame(b, sizeof b, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
     n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
     n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
@@ -2774,15 +2781,8 @@ static void test_recv_window_policy(void) {
     n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 16384);
     n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 9151);
     CHECK(host_h2_input(c, b, n) == 0, "flow fill ok");
-    /* Send two frames back-to-back whose combined un-acked flow would fit only
-       within headroom, then violate recv_conn by keeping 0? Here test stream
-       window overflow directly on stream 1 (recv_win = 41919): send 3x16384 > 41919. */
+    /* 16384 more octets fit in the remaining window. */
     n = put_frame(b, sizeof b, 0, 0x00, 1, chunk, 16384);
-    /* First 16384 exceeds stream 1's 40000+16384 <= 65535? Wait: 40000+16384 = 56384 <= 65535,
-       but exceeds conn budget 65535 -> refused. Instead test raw conn window overflow
-       with a peer violating SETTINGS_INITIAL_WINDOW_SIZE when conn is at 16384 via
-       two non-refused streams? No: conn_wu is only emitted on drop, so recv_conn never
-       drops below 16384 for valid <=16384 frames! That's the exact no-stall invariant. */
     CHECK(host_h2_input(c, b, n) == 0, "16384 fits headroom and refuses cleanly");
     CHECK(!host_h2_closing(c), "still no goaway");
     host_h2_free(c);

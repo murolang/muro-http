@@ -317,7 +317,15 @@ static uint64_t ref_recv_limit(uint64_t mb) {
 }
 
 static uint64_t ref_recv_budget(uint64_t mb) {
-  return ref_recv_limit(mb) - (uint64_t)HEADROOM;
+  uint64_t limit = ref_recv_limit(mb);
+  uint64_t full = limit - (uint64_t)HEADROOM;
+  uint64_t cap = mb > (uint64_t)MAXW ? (uint64_t)MAXW : mb;
+  /* Full 16384 headroom while max_body + 16384 <= 2^31-1. Above that the
+     window cannot grow, so the reserved headroom shrinks and the budget
+     is min(max_body, 2^31-1). */
+  if (mb > UINT64_MAX - (uint64_t)HEADROOM || mb + (uint64_t)HEADROOM > (uint64_t)MAXW)
+    return cap;
+  return full;
 }
 
 static uint64_t ref_recv_raise(uint64_t mb) {
@@ -400,7 +408,13 @@ static void check_recv_limit(uint64_t mb) {
         (unsigned long long)gi, (unsigned long long)gr, (unsigned long long)wl,
         (unsigned long long)wb, (unsigned long long)wr);
   CHECK(gl >= 65535u && gl <= (uint64_t)MAXW, "recvLimit range");
-  CHECK(gb + (uint64_t)HEADROOM == gl, "recvBodyBudget + headroom == recvLimit");
+  if (mb <= (uint64_t)MAXW - (uint64_t)HEADROOM) {
+    CHECK(gb + (uint64_t)HEADROOM == gl, "recvBodyBudget + headroom == recvLimit");
+  } else {
+    uint64_t cap = mb > (uint64_t)MAXW ? (uint64_t)MAXW : mb;
+    CHECK(gb == cap && gb <= gl, "ceiling budget %llu limit %llu cap %llu",
+          (unsigned long long)gb, (unsigned long long)gl, (unsigned long long)cap);
+  }
   if (gr > 0) {
     h2sem_Win w = h2sem_windowUpdate(0, h2sem_defaultWindow(), gr);
     CHECK(h2sem_winClass(w) == C_OK && h2sem_winValue(w) == (int64_t)gl,
@@ -443,6 +457,32 @@ static void check_recv_release(int64_t c, uint64_t held) {
         h2sem_rrelConn(g) == r.conn && h2sem_rrelWu(g) == r.wu &&
         h2sem_rrelHeld(g) == r.held,
         "recvRelease(%lld,%llu)", (long long)c, (unsigned long long)held);
+}
+
+/* max_body in [2147467264, 2147483647]: exact max_body on an empty
+   connection is admitted, content-length == max_body is admitted, and
+   content-length == max_body + 1 is too large. */
+static void test_ceiling_single_stream(void) {
+  static const uint64_t edges[] = { 2147467264ull, 2147483647ull };
+  size_t i;
+  for (i = 0; i < N(edges); i++) {
+    uint64_t mb = edges[i];
+    CHECK(h2sem_bodyDataAdmit(0, 0, mb, mb) == h2sem_muro__tag_BodyAdmit_baOk,
+          "empty conn exact max_body %llu", (unsigned long long)mb);
+    CHECK(h2sem_bodyHeaderAdmit(1, mb, mb, 0) == h2sem_muro__tag_BodyAdmit_baOk,
+          "content-length == max_body %llu", (unsigned long long)mb);
+    CHECK(h2sem_bodyHeaderAdmit(1, mb + 1, mb, 0) == h2sem_muro__tag_BodyAdmit_baTooLarge,
+          "content-length == max_body + 1 (%llu)", (unsigned long long)mb);
+    CHECK(h2sem_bodyDataAdmit(0, 0, mb + 1, mb) == h2sem_muro__tag_BodyAdmit_baTooLarge,
+          "DATA max_body + 1 is 413 (%llu)", (unsigned long long)mb);
+  }
+  CHECK(h2sem_recvLimit(2147467263ull) - h2sem_recvBodyBudget(2147467263ull) == 16384ull,
+        "full headroom at 2147467263");
+  CHECK(h2sem_recvBodyBudget(2147467264ull) == 2147467264ull &&
+            h2sem_recvLimit(2147467264ull) == 2147483647ull,
+        "shrunk headroom at 2147467264");
+  CHECK(h2sem_recvBodyBudget(2147483647ull) == 2147483647ull, "budget covers 2^31-1");
+  CHECK(h2sem_recvBodyBudget(2147483648ull) == 2147483647ull, "budget caps above 2^31-1");
 }
 
 static void test_recv_policy(void) {
@@ -919,6 +959,7 @@ int main(void) {
   test_flow_hand();
   test_flow_edges();
   test_flow_random();
+  test_ceiling_single_stream();
   test_recv_policy();
   test_fields_hand();
   test_fields_random();

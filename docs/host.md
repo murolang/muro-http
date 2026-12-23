@@ -527,7 +527,8 @@ half is still open, the server immediately sends `RST_STREAM`
 `NO_ERROR` (RFC 9113 §8.1) to close the stream and free its slot,
 while the connection stays up. Concurrent uploads whose combined
 buffered bytes would exceed `h2sem_recvBodyBudget(max_body)`
-(`recvLimit - 16384`) are refused on the offending stream with
+(`recvLimit - 16384` when `max_body` is at most 2147467263, and
+`min(max_body, 2^31-1)` from 2147467264 through 2147483647) are refused on the offending stream with
 `RST_STREAM` `REFUSED_STREAM` and release their held credit so active
 streams cannot deadlock. An
 allocation failure while copying a decoded field, building the
@@ -536,8 +537,7 @@ the body, copying the handler response, or queueing the
 response is `GOAWAY` `INTERNAL_ERROR`, and the connection
 stops reading. Response `DATA` is split by the
 peer max frame size and by `dataSend` on the connection and stream
-windows, and it resumes when a `WINDOW_UPDATE` arrives. Receive windows start at `h2sem_recvInitialWindow(max_body)` (leaving
-at least 16 KiB of headroom above `max_body`) and are managed by
+windows, and it resumes when a `WINDOW_UPDATE` arrives. Receive windows start at `h2sem_recvInitialWindow(max_body)` (at least 16 KiB above `max_body` when `max_body` is at most 2147467263; from 2147467264 through 2147483647 the window stays at 2^31-1 and that headroom shrinks so the budget still covers `max_body`) and are managed by
 `h2sem_recvData` and `h2sem_recvRelease`: unbuffered octets (padding
 or dropped/413/refused/reset frames) are refunded at once, while
 buffered request-body octets stay charged against the connection

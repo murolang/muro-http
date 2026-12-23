@@ -437,21 +437,31 @@ def initialUpdate : run Π (+ old : U64) → Π (+ new : U64) → Π (+ w : I64)
 -- (RFC 9113 §6.5.2, §6.9).
 
 -- Receive window target for a configured request-body limit maxBody:
--- max(maxBody + recvHeadroom, 65535), capped at 2^31-1. Leaving
--- recvHeadroom (16384, one default MAX_FRAME_SIZE frame) above maxBody
--- lets an overflowing DATA frame arrive and trigger 413 instead of
--- stalling at window 0, and keeps connection headroom open while total
--- buffered request bodies stay within recvBodyBudget maxBody.
+-- max(maxBody + recvHeadroom, 65535), capped at 2^31-1. When that sum
+-- fits under the cap, recvHeadroom (16384, one default MAX_FRAME_SIZE
+-- frame) stays open above the body budget, so an overflowing DATA frame
+-- can arrive and trigger 413 instead of stalling at window 0. At the
+-- cap the budget shrinks that reserved headroom; see recvBodyBudget.
 def recvLimit : run Π (+ maxBody : U64) → U64 :=
   λ (+ maxBody : U64) → minWord (maxWord (addSat maxBody recvHeadroom) defaultWindowWord) maxWindowWord
 
 -- Maximum total buffered request-body octets held across all streams on
--- one connection: recvLimit maxBody - recvHeadroom (49151 for small
--- maxBody, maxBody for 49151..2^31-1-16384, and 2^31-1-16384 at the
--- ceiling). Guarantees at least 16384 octets remain open in the
--- connection receive window while total held bytes stay in budget.
+-- one connection.
+-- When maxBody + recvHeadroom <= 2^31-1 (maxBody <= 2147467263) this is
+-- recvLimit maxBody - recvHeadroom: 49151 for a small maxBody, and
+-- maxBody itself from 49152 through 2147467263. A full 16384 octets of
+-- the connection receive window stay open while held bytes stay in budget.
+-- When maxBody + recvHeadroom > 2^31-1, recvLimit is already 2^31-1.
+-- Subtracting 16384 there would put the budget below a legal maxBody, so
+-- a single-stream upload of exactly maxBody would be baConnFull and could
+-- never succeed. The reserved headroom shrinks instead, and the budget is
+-- min(maxBody, 2^31-1): enough for that upload on an empty connection,
+-- down to 0 octets of headroom at maxBody = 2147483647.
 def recvBodyBudget : run Π (+ maxBody : U64) → U64 :=
-  λ (+ maxBody : U64) → subi (recvLimit maxBody) recvHeadroom
+  λ (+ maxBody : U64) →
+    match (lei (addSat maxBody recvHeadroom) maxWindowWord) motive (λ _ → U64)
+      | wtrue => subi (recvLimit maxBody) recvHeadroom
+      | wfalse => minWord maxBody maxWindowWord
 
 -- Advertised SETTINGS_INITIAL_WINDOW_SIZE (and each stream's initial
 -- receive window) for maxBody.
@@ -1754,8 +1764,20 @@ def initial-shifts : evidence Π (old : U64) → Π (new : U64) → Π (w : I64)
 def recv-limit-at-most-max : evidence Π (+ mb : U64) → AtMost (recvLimit mb) maxWindowWord :=
   λ (+ mb : U64) → min-right (maxWord (addSat mb recvHeadroom) defaultWindowWord) maxWindowWord
 
-def recv-budget-headroom : evidence Π (mb : U64) → {recvBodyBudget mb ≡ subi (recvLimit mb) recvHeadroom : U64} :=
-  λ (mb : U64) → refl
+-- Full 16384 headroom whenever maxBody + recvHeadroom fits in 2^31-1.
+-- This used to be unconditional. That equality is false once recvLimit
+-- clamps to 2^31-1: the budget then rises to min(maxBody, 2^31-1) so a
+-- legal single-stream body still fits. See recv-budget-ceiling.
+def recv-budget-headroom : evidence Π (mb : U64) → Π (h : {lei (addSat mb recvHeadroom) maxWindowWord ≡ wtrue : WBool}) → {recvBodyBudget mb ≡ subi (recvLimit mb) recvHeadroom : U64} :=
+  λ (mb : U64) → λ (h : {lei (addSat mb recvHeadroom) maxWindowWord ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {match z motive (λ _ → U64) | wtrue => subi (recvLimit mb) recvHeadroom | wfalse => minWord mb maxWindowWord ≡ subi (recvLimit mb) recvHeadroom : U64}) in refl
+
+-- At the 2^31-1 ceiling the reserved headroom shrinks. The budget is
+-- min(maxBody, 2^31-1), which is at least a legal single-stream body
+-- and never above the receive window.
+def recv-budget-ceiling : evidence Π (mb : U64) → Π (h : {lei (addSat mb recvHeadroom) maxWindowWord ≡ wfalse : WBool}) → {recvBodyBudget mb ≡ minWord mb maxWindowWord : U64} :=
+  λ (mb : U64) → λ (h : {lei (addSat mb recvHeadroom) maxWindowWord ≡ wfalse : WBool}) →
+    rewrite h motive (λ z → {match z motive (λ _ → U64) | wtrue => subi (recvLimit mb) recvHeadroom | wfalse => minWord mb maxWindowWord ≡ minWord mb maxWindowWord : U64}) in refl
 
 def recv-initial-eq-limit : evidence Π (mb : U64) → {recvInitialWindow mb ≡ recvLimit mb : U64} :=
   λ (mb : U64) → refl
@@ -2541,8 +2563,14 @@ def recv-budget-zero : evidence {recvBodyBudgetN 0 ≡ 49151 : Nat} := refl
 def recv-budget-floor : evidence {recvBodyBudgetN 49151 ≡ 49151 : Nat} := refl
 def recv-budget-default : evidence {recvBodyBudgetN 65535 ≡ 65535 : Nat} := refl
 def recv-budget-8m : evidence {recvBodyBudgetN 8388608 ≡ 8388608 : Nat} := refl
-def recv-budget-max : evidence {recvBodyBudgetN 2147483647 ≡ 2147467263 : Nat} := refl
-def recv-budget-over : evidence {recvBodyBudgetN 2147483648 ≡ 2147467263 : Nat} := refl
+-- Last maxBody that still reserves the full 16384 (limit is 2^31-1).
+def recv-budget-full-top : evidence {recvBodyBudgetN 2147467263 ≡ 2147467263 : Nat} := refl
+-- First maxBody in the ceiling band: headroom shrinks by one octet.
+def recv-budget-ceiling-lo : evidence {recvBodyBudgetN 2147467264 ≡ 2147467264 : Nat} := refl
+-- At 2^31-1 the reserved headroom is 0 and the budget is the whole window.
+def recv-budget-max : evidence {recvBodyBudgetN 2147483647 ≡ 2147483647 : Nat} := refl
+-- Above 2^31-1 the budget stays at the window cap.
+def recv-budget-over : evidence {recvBodyBudgetN 2147483648 ≡ 2147483647 : Nat} := refl
 def recv-init-8m : evidence {recvInitialWindowN 8388608 ≡ 8404992 : Nat} := refl
 def recv-raise-zero : evidence {recvConnRaiseN 0 ≡ 0 : Nat} := refl
 def recv-raise-floor : evidence {recvConnRaiseN 49151 ≡ 0 : Nat} := refl
@@ -2564,6 +2592,19 @@ def body-data-over-stream : evidence {bodyDataAdmitN 8388608 8388608 1 8388608 �
 def body-data-over-conn : evidence {bodyDataAdmitN 3145728 8388608 16384 8388608 ≡ baConnFull : BodyAdmit} := refl
 def body-data-stream-beats-conn : evidence {bodyDataAdmitN 8388608 8388608 16384 8388608 ≡ baTooLarge : BodyAdmit} := refl
 def body-data-small-cap-multi : evidence {bodyDataAdmitN 4 20 4 8 ≡ baOk : BodyAdmit} := refl
+-- Ceiling band, low edge (2147467264) and window cap (2147483647).
+-- A legal single-stream body of exactly maxBody fits on an empty
+-- connection, content-length == maxBody is accepted, and
+-- content-length == maxBody + 1 is 413. One DATA octet past maxBody
+-- is baTooLarge as well (stream limit before the connection budget).
+def body-data-ceiling-lo : evidence {bodyDataAdmitN 0 0 2147467264 2147467264 ≡ baOk : BodyAdmit} := refl
+def body-hdr-ceiling-lo : evidence {bodyHeaderAdmitN 1 2147467264 2147467264 0 ≡ baOk : BodyAdmit} := refl
+def body-hdr-ceiling-lo-over : evidence {bodyHeaderAdmitN 1 2147467265 2147467264 0 ≡ baTooLarge : BodyAdmit} := refl
+def body-data-ceiling-lo-over : evidence {bodyDataAdmitN 0 0 2147467265 2147467264 ≡ baTooLarge : BodyAdmit} := refl
+def body-data-ceiling-hi : evidence {bodyDataAdmitN 0 0 2147483647 2147483647 ≡ baOk : BodyAdmit} := refl
+def body-hdr-ceiling-hi : evidence {bodyHeaderAdmitN 1 2147483647 2147483647 0 ≡ baOk : BodyAdmit} := refl
+def body-hdr-ceiling-hi-over : evidence {bodyHeaderAdmitN 1 2147483648 2147483647 0 ≡ baTooLarge : BodyAdmit} := refl
+def body-data-ceiling-hi-over : evidence {bodyDataAdmitN 0 0 2147483648 2147483647 ≡ baTooLarge : BodyAdmit} := refl
 -- Unpadded DATA held until release: no WINDOW_UPDATE on arrival.
 def recv-data-unpadded : evidence {recvDataN sPos 65535 sPos 65535 0 1000 1000 1 0 ≡ ractres clsOk noError (vPos 64535) (vPos 64535) 0 0 1000 : RecvActRes} := refl
 -- Padded DATA while open: pad-length + padding refunded to both conn and stream.
