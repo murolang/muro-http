@@ -685,12 +685,7 @@ static int count_active(const HostH2 *c) {
   for (i = 0; i < c->nslots; i++) {
     const H2Stream *s = c->streams[i];
     if (!s->used) continue;
-    if (s->st == h2_muro__tag_StreamState_ssOpen ||
-        s->st == h2_muro__tag_StreamState_ssHalfClosedLocal ||
-        s->st == h2_muro__tag_StreamState_ssHalfClosedRemote ||
-        s->st == h2_muro__tag_StreamState_ssReservedLocal ||
-        s->st == h2_muro__tag_StreamState_ssReservedRemote)
-      n++;
+    if (h2_streamCounts(s->st)) n++;
   }
   return n;
 }
@@ -781,15 +776,19 @@ static int state_recv(HostH2 *c, uint64_t ty, uint64_t flags, uint64_t sid, H2St
   h2_StreamState st;
   h2_Fault f;
   H2Stream *s = NULL;
+  uint64_t active;
   if (!recv_event(ty, flags, sid, &ev)) {
     if (out) *out = find_stream(c, sid);
     return 0;
   }
   st = implied_state(c, sid, &s);
   if (out) *out = s;
-  f = h2_faultSid(st, ev, h2_muro__tag_Role_roleServer, sid);
+  active = h2_opensConcurrent(st, ev) ? (uint64_t)count_active(c) : 0;
+  f = h2_faultOpen(st, ev, h2_muro__tag_Role_roleServer, sid, active, (uint64_t)c->max_streams);
   if (f == h2_muro__tag_Fault_fNone) {
-    if (s) s->st = h2_nextSid(s->st, ev, h2_muro__tag_Role_roleServer, sid);
+    if (s)
+      s->st = h2_nextOpen(s->st, ev, h2_muro__tag_Role_roleServer, sid, active,
+                          (uint64_t)c->max_streams);
     return 0;
   }
   if (code) *code = (uint64_t)h2_faultCode(f);
@@ -2511,7 +2510,6 @@ static int refuse_new(HostH2 *c, uint64_t sid, h2_Event ev) {
 static int on_headers_ok(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t *p, uint64_t len) {
   H2Stream *s = find_stream(c, sid);
   int created = 0;
-  int too_many = 0;
   uint64_t code = 0;
   int st;
   int opened;
@@ -2521,8 +2519,6 @@ static int on_headers_ok(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t 
                                       : h2_muro__tag_Event_evRecvHeaders;
     opened = refuse_new(c, sid, ev);
     if (opened != 0) return opened;
-    too_many = count_active(c) >= c->max_streams;
-    if (c->peer_goaway) too_many = 1;
     s = alloc_stream(c, sid);
     if (!s) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
@@ -2541,7 +2537,7 @@ static int on_headers_ok(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t 
     s->block_drop = 1;
     return take_hdr_frag(c, s, flags, p, len, 1);
   }
-  if ((created && too_many) || s->rst_sent) {
+  if ((created && c->peer_goaway) || s->rst_sent) {
     stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_refusedStream);
     s->block_drop = 1;
     return take_hdr_frag(c, s, flags, p, len, 1);
@@ -2797,7 +2793,13 @@ static int drive(HostH2 *c) {
 static int queue_preface_settings(HostH2 *c) {
   uint8_t p[30];
   uint8_t *w = p;
-  uint16_t ids[5] = {1, 2, 3, 4, 5};
+  uint16_t ids[5] = {
+    1,
+    (uint16_t)h2_setEnablePush(),
+    (uint16_t)h2_setMaxConcurrent(),
+    (uint16_t)h2_setInitialWindow(),
+    (uint16_t)h2_setMaxFrame()
+  };
   uint32_t vals[5] = {H2_TABLE, 0, (uint32_t)c->max_streams, 65535, 16384};
   int i;
   for (i = 0; i < 5; i++) {
