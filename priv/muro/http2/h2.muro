@@ -330,18 +330,20 @@ def clearOpen : run Π (+ pre : Preface) → Π (+ peerEnd : U64) → Π (+ idle
 --   openHttp2: exact 24-octet client connection preface.
 --   openWait:  strict prefix of the preface (including empty and
 --              bytes valid as a prefix of both HTTP/2 and HTTP/1.x),
---              or an unterminated line not yet recognizable as
---              HTTP/1.x or a bad HTTP/2 preface.
+--              or an unterminated line that is not a diverged preface
+--              and not yet recognizable as HTTP/1.x.
 --   openHttp1: an HTTP/1.x request line (method SP request-target SP
 --              HTTP/1.DIGIT CRLF) or a valid prefix of one once it
---              diverges from the preface; or a malformed buffer that
---              starts with a known HTTP method followed by SP/HTAB or
---              contains "HTTP/1" before "HTTP/2.0" on its first line.
---   openH2Err: a prefix past "PRI * HTTP/2" that diverged from the
---              preface, a non-HTTP/1.x first line containing
---              "HTTP/2.0" (without a known method), or any other
---              non-HTTP/1.x buffer whose first line has ended
---              (connection PROTOCOL_ERROR).
+--              diverges from the preface; or, when the buffer is not a
+--              diverged preface, a known HTTP method followed by
+--              SP/HTAB, or "HTTP/1" on the first line, so the HTTP/1.1
+--              core can reject a malformed request.
+--   openH2Err: any non-empty preface prefix that then differs
+--              (connection PROTOCOL_ERROR), including one that later
+--              contains "HTTP/1" or "HTTP/2.0"; or any other
+--              non-HTTP/1.x buffer whose first line has ended.
+--              "HTTP/2.0" on a line that is not a diverged preface
+--              does not by itself decide.
 
 def inRange : run Π (+ c : U64) → Π (+ lo : U64) → Π (+ hi : U64) → WBool :=
   λ (+ c : U64) → λ (+ lo : U64) → λ (+ hi : U64) →
@@ -372,13 +374,6 @@ def isVchar : run Π (+ c : U64) → WBool :=
 def isWs : run Π (+ c : U64) → WBool :=
   λ (+ c : U64) → wor (same c (toU64 32)) (same c (toU64 9))
 
-def startsWith : run Π (+ s : Slice) → Π (+ p : Slice) → WBool :=
-  λ (+ s : Slice) → λ (+ p : Slice) →
-    match (lti (sliceLen s) (sliceLen p)) motive (λ _ → WBool)
-      | wtrue => wfalse
-      | wfalse => sliceEq (slice s (toU64 0) (sliceLen p)) p
-
--- True when s begins with method token m followed by SP or HTAB.
 def startsMethodWs : run Π (+ s : Slice) → Π (+ m : Slice) → WBool :=
   λ (+ s : Slice) → λ (+ m : Slice) →
     match (lti (sliceLen s) (addi (sliceLen m) (toU64 1))) motive (λ _ → WBool)
@@ -476,82 +471,101 @@ def isHttp1LinePrefix : run Π (+ s : Slice) → WBool :=
   λ (+ s : Slice) →
     isHttp1LineOf (sliceUntil s (toU8 10)) (lti (sliceLen (sliceUntil s (toU8 10))) (sliceLen s))
 
--- Single-pass Aho-Corasick scan over the first line for the earliest
--- occurrence of "HTTP/1" (locks to 9) or "HTTP/2.0" (locks to 10).
--- States 0..7 track the longest matched prefix ("", "H", "HT", "HTT",
--- "HTTP", "HTTP/", "HTTP/2", "HTTP/2."). Because 'H' appears only at
--- index 0 of both literals, every mismatch transitions to 1 on 'H'
--- and 0 otherwise.
-def verMarkFail : run Π (+ c : U64) → U64 :=
+-- 32 is above the 24-octet preface, so a still-matching count (0..24)
+-- cannot collide with a frozen mismatch (32 + matched).
+def prefaceStop : run U64 := toU64 32
+
+def prefaceByte : run Π (+ i : U64) → U64 :=
+  λ (+ i : U64) →
+    match (sliceGet prefaceBytes i) motive (λ _ → U64)
+      | wsome b => asU64 b
+      | wnone => toU64 0
+
+def prefaceStep : run Π (+ b : U8) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ acc : U64) →
+    match (lti acc prefaceStop) motive (λ _ → U64)
+      | wtrue =>
+          (match (lti acc prefaceLen) motive (λ _ → U64)
+            | wtrue =>
+                (match (same (asU64 b) (prefaceByte acc)) motive (λ _ → U64)
+                  | wtrue => addi acc (toU64 1)
+                  | wfalse => addi acc prefaceStop)
+            | wfalse => acc)
+      | wfalse => acc
+
+def prefaceFold : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    sliceFold U64 (toU64 0)
+      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → prefaceStep b acc)
+      s
+
+-- True when s matches a non-empty proper prefix of the client
+-- connection preface and then differs. A strict prefix, including
+-- empty, is false.
+def prefaceDiverged : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) → lti prefaceStop (prefaceFold s)
+
+-- Single-pass scan for "HTTP/1" on one line. States 0..5 track
+-- "", "H", "HT", "HTT", "HTTP", "HTTP/"; 6 locks. 'H' is only at
+-- index 0, so a mismatch restarts on 'H' and otherwise stays 0.
+-- "HTTP/2.0" does not lock, so a request line that carries both
+-- still reports HTTP/1.
+def http1Fail : run Π (+ c : U64) → U64 :=
   λ (+ c : U64) →
     match (same c (toU64 72)) motive (λ _ → U64)
       | wtrue => toU64 1
       | wfalse => toU64 0
 
-def verMarkStep : run Π (+ st : U64) → Π (+ c : U64) → U64 :=
+def http1Step : run Π (+ st : U64) → Π (+ c : U64) → U64 :=
   λ (+ st : U64) → λ (+ c : U64) →
-    match (wor (same st (toU64 9)) (same st (toU64 10))) motive (λ _ → U64)
+    match (same st (toU64 6)) motive (λ _ → U64)
       | wtrue => st
       | wfalse =>
           (match (same st (toU64 0)) motive (λ _ → U64)
-            | wtrue => verMarkFail c
+            | wtrue => http1Fail c
             | wfalse =>
           (match (same st (toU64 1)) motive (λ _ → U64)
-            | wtrue => (match (same c (toU64 84)) motive (λ _ → U64) | wtrue => toU64 2 | wfalse => verMarkFail c)
+            | wtrue => (match (same c (toU64 84)) motive (λ _ → U64) | wtrue => toU64 2 | wfalse => http1Fail c)
             | wfalse =>
           (match (same st (toU64 2)) motive (λ _ → U64)
-            | wtrue => (match (same c (toU64 84)) motive (λ _ → U64) | wtrue => toU64 3 | wfalse => verMarkFail c)
+            | wtrue => (match (same c (toU64 84)) motive (λ _ → U64) | wtrue => toU64 3 | wfalse => http1Fail c)
             | wfalse =>
           (match (same st (toU64 3)) motive (λ _ → U64)
-            | wtrue => (match (same c (toU64 80)) motive (λ _ → U64) | wtrue => toU64 4 | wfalse => verMarkFail c)
+            | wtrue => (match (same c (toU64 80)) motive (λ _ → U64) | wtrue => toU64 4 | wfalse => http1Fail c)
             | wfalse =>
           (match (same st (toU64 4)) motive (λ _ → U64)
-            | wtrue => (match (same c (toU64 47)) motive (λ _ → U64) | wtrue => toU64 5 | wfalse => verMarkFail c)
+            | wtrue => (match (same c (toU64 47)) motive (λ _ → U64) | wtrue => toU64 5 | wfalse => http1Fail c)
             | wfalse =>
           (match (same st (toU64 5)) motive (λ _ → U64)
-            | wtrue =>
-                (match (same c (toU64 49)) motive (λ _ → U64)
-                  | wtrue => toU64 9
-                  | wfalse => (match (same c (toU64 50)) motive (λ _ → U64) | wtrue => toU64 6 | wfalse => verMarkFail c))
-            | wfalse =>
-          (match (same st (toU64 6)) motive (λ _ → U64)
-            | wtrue => (match (same c (toU64 46)) motive (λ _ → U64) | wtrue => toU64 7 | wfalse => verMarkFail c)
-            | wfalse =>
-          (match (same st (toU64 7)) motive (λ _ → U64)
-            | wtrue => (match (same c (toU64 48)) motive (λ _ → U64) | wtrue => toU64 10 | wfalse => verMarkFail c)
-            | wfalse => verMarkFail c))))))))
+            | wtrue => (match (same c (toU64 49)) motive (λ _ → U64) | wtrue => toU64 6 | wfalse => http1Fail c)
+            | wfalse => http1Fail c))))))
 
-def verMarkScan : run Π (+ line : Slice) → U64 :=
+def http1Scan : run Π (+ line : Slice) → U64 :=
   λ (+ line : Slice) →
     sliceFold U64 (toU64 0)
-      (λ (b : U8) → λ (_r : Slice) → λ (st : U64) → verMarkStep st (asU64 b))
+      (λ (b : U8) → λ (_r : Slice) → λ (st : U64) → http1Step st (asU64 b))
       line
 
-def h2CommitPrefix : run Slice := b"PRI * HTTP/2"
-
-def classifyMark : run Π (+ mk : U64) → Π (+ hasLf : WBool) → OpenAct :=
-  λ (+ mk : U64) → λ (+ hasLf : WBool) →
-    match (same mk (toU64 9)) motive (λ _ → OpenAct)
-      | wtrue => openHttp1
-      | wfalse =>
-          (match (same mk (toU64 10)) motive (λ _ → OpenAct)
-            | wtrue => openH2Err
-            | wfalse =>
-                (match hasLf motive (λ _ → OpenAct)
-                  | wtrue => openH2Err
-                  | wfalse => openWait))
+def hasHttp1 : run Π (+ line : Slice) → WBool :=
+  λ (+ line : Slice) → same (http1Scan line) (toU64 6)
 
 def classifyBadLine : run Π (+ s : Slice) → Π (+ line : Slice) → Π (+ hasLf : WBool) → OpenAct :=
   λ (+ s : Slice) → λ (+ line : Slice) → λ (+ hasLf : WBool) →
     match (isHttp1LineOf line hasLf) motive (λ _ → OpenAct)
       | wtrue => openHttp1
       | wfalse =>
-          (match (startsWith s h2CommitPrefix) motive (λ _ → OpenAct)
+          (match (prefaceDiverged s) motive (λ _ → OpenAct)
             | wtrue => openH2Err
             | wfalse =>
                 (match (hasKnownMethodWs s) motive (λ _ → OpenAct)
                   | wtrue => openHttp1
-                  | wfalse => classifyMark (verMarkScan line) hasLf))
+                  | wfalse =>
+                      (match (hasHttp1 line) motive (λ _ → OpenAct)
+                        | wtrue => openHttp1
+                        | wfalse =>
+                            (match hasLf motive (λ _ → OpenAct)
+                              | wtrue => openH2Err
+                              | wfalse => openWait))))
 
 def classifyBadAt : run Π (+ s : Slice) → Π (+ line : Slice) → OpenAct :=
   λ (+ s : Slice) → λ (+ line : Slice) →
@@ -3636,7 +3650,8 @@ def classify-h1-pri-star-11 : evidence {classifyPreface b"PRI * HTTP/1.1\r\n\r\n
 def classify-h1-lower-method : evidence {classifyPreface b"get / HTTP/1.1\r\nHost: t\r\n\r\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-target-h20 : evidence {classifyPreface b"GET /HTTP/2.0 HTTP/1.1\r\n" ≡ openHttp1 : OpenAct} := refl
 
--- Diverged preface past "PRI * HTTP/2" is PROTOCOL_ERROR (including HTTP/2.0).
+-- A preface prefix that then differs is PROTOCOL_ERROR, even before
+-- LF and even if a later octet is HTTP/1.
 def classify-err-pri-http2x : evidence {classifyPreface b"PRI * HTTP/2X" ≡ openH2Err : OpenAct} := refl
 def classify-err-pri-http21 : evidence {classifyPreface b"PRI * HTTP/2.1" ≡ openH2Err : OpenAct} := refl
 def classify-err-pri-cr-bad : evidence {classifyPreface b"PRI * HTTP/2.0\rX" ≡ openH2Err : OpenAct} := refl
@@ -3645,20 +3660,25 @@ def classify-err-pri-host : evidence {classifyPreface b"PRI * HTTP/2.0\r\nHost: 
 def classify-err-pri-invalid-sm : evidence {classifyPreface b"PRI * HTTP/2.0\r\n\r\nINVALID\r\n\r\n" ≡ openH2Err : OpenAct} := refl
 def classify-err-pri-wrong-last : evidence {classifyPreface b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\r" ≡ openH2Err : OpenAct} := refl
 def classify-err-pri-later-http1 : evidence {classifyPreface b"PRI * HTTP/2.0\r\nX-Foo: HTTP/1.1\r\n\r\n" ≡ openH2Err : OpenAct} := refl
+def classify-err-p-paren : evidence {classifyPreface b"P(OST / " ≡ openH2Err : OpenAct} := refl
+def classify-err-p-nul : evidence {classifyPreface b"P\x00" ≡ openH2Err : OpenAct} := refl
+def classify-err-pri-htx : evidence {classifyPreface b"PRI * HTX" ≡ openH2Err : OpenAct} := refl
+def classify-err-pri-htx-http1 : evidence {classifyPreface b"PRI * HTX HTTP/1.1\r\n" ≡ openH2Err : OpenAct} := refl
 
 -- Malformed requests routed to HTTP/1.1 via known method + SP/HTAB or "HTTP/1".
+-- A diverged preface is already an error, so HTTP/1 later does not rescue it.
 def classify-h1-empty-target : evidence {classifyPreface b"GET  HTTP/1.1\r\nHost: t\r\n\r\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-get-http20 : evidence {classifyPreface b"GET / HTTP/2.0\r\nHost: t\r\n\r\n" ≡ openHttp1 : OpenAct} := refl
-def classify-h1-post-http20 : evidence {classifyPreface b"POST / HTTP/2.0\r\nHost: t\r\n\r\n" ≡ openHttp1 : OpenAct} := refl
+def classify-err-post-http20 : evidence {classifyPreface b"POST / HTTP/2.0\r\nHost: t\r\n\r\n" ≡ openH2Err : OpenAct} := refl
 def classify-h1-get-missing-ver : evidence {classifyPreface b"GET /\r\nHost: t\r\n\r\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-get-tab : evidence {classifyPreface b"GET\t/ HTTP/1.1\r\nHost: t\r\n\r\n" ≡ openHttp1 : OpenAct} := refl
-def classify-h1-put-tab-nover : evidence {classifyPreface b"PUT\t/\r\n" ≡ openHttp1 : OpenAct} := refl
+def classify-err-put-tab : evidence {classifyPreface b"PUT\t/\r\n" ≡ openH2Err : OpenAct} := refl
 def classify-h1-head-http20 : evidence {classifyPreface b"HEAD / HTTP/2.0\r\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-delete-nover : evidence {classifyPreface b"DELETE /\r\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-connect-nover : evidence {classifyPreface b"CONNECT h:443\r\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-options-tab : evidence {classifyPreface b"OPTIONS\t*\r\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-trace-nover : evidence {classifyPreface b"TRACE /\r\n" ≡ openHttp1 : OpenAct} := refl
-def classify-h1-patch-nover : evidence {classifyPreface b"PATCH /\r\n" ≡ openHttp1 : OpenAct} := refl
+def classify-err-patch-nover : evidence {classifyPreface b"PATCH /\r\n" ≡ openH2Err : OpenAct} := refl
 def classify-h1-bare-lf : evidence {classifyPreface b"GET / HTTP/1.1\nHost: t\n\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-ver-extra : evidence {classifyPreface b"GET / HTTP/1.11\r\nHost: t\r\n\r\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-ver-space : evidence {classifyPreface b"GET / HTTP/1.1 \r\nHost: t\r\n\r\n" ≡ openHttp1 : OpenAct} := refl
@@ -3669,13 +3689,12 @@ def classify-h1-kmp-hhttp1 : evidence {classifyPreface b"G(ET / HHTTP/1.1\r\n" �
 def classify-h1-kmp-h2dot-http1 : evidence {classifyPreface b"BAD HTTP/2.HTTP/1.1\r\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-bad-double-sp : evidence {classifyPreface b"BAD  HTTP/1.0\r\n" ≡ openHttp1 : OpenAct} := refl
 def classify-h1-response-line : evidence {classifyPreface b"HTTP/1.1 200 OK\r\n" ≡ openHttp1 : OpenAct} := refl
+def classify-h1-h20-before-h1 : evidence {classifyPreface b"FOO * HTTP/2.0 HTTP/1.1\r\n" ≡ openHttp1 : OpenAct} := refl
 
--- Non-HTTP/1.x lines with "HTTP/2.0" or any other ended first line are PROTOCOL_ERROR.
-def classify-err-foo-http20-nolf : evidence {classifyPreface b"FOO * HTTP/2.0" ≡ openH2Err : OpenAct} := refl
+-- An ended first line that is not a request and not a diverged preface is
+-- PROTOCOL_ERROR. HTTP/2.0 on that line does not decide until it ends.
 def classify-err-foo-http20-full : evidence {classifyPreface b"FOO * HTTP/2.0\r\n\r\nSM\r\n\r\n" ≡ openH2Err : OpenAct} := refl
 def classify-err-qri-http20 : evidence {classifyPreface b"QRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ≡ openH2Err : OpenAct} := refl
-def classify-err-kmp-hhttp20 : evidence {classifyPreface b"FOO * HHTTP/2.0" ≡ openH2Err : OpenAct} := refl
-def classify-err-h20-before-h1 : evidence {classifyPreface b"FOO * HTTP/2.0 HTTP/1.1\r\n" ≡ openH2Err : OpenAct} := refl
 def classify-err-h2spec-352 : evidence {classifyPreface b"INVALID CONNECTION PREFACE\r\n\r\n" ≡ openH2Err : OpenAct} := refl
 def classify-err-h2spec-later-h1 : evidence {classifyPreface b"INVALID CONNECTION PREFACE\r\nHTTP/1.1\r\n" ≡ openH2Err : OpenAct} := refl
 def classify-err-xxx-crlf : evidence {classifyPreface b"XXX\r\n" ≡ openH2Err : OpenAct} := refl
@@ -3686,9 +3705,11 @@ def classify-err-empty-crlf : evidence {classifyPreface b"\r\n" ≡ openH2Err : 
 def classify-err-empty-lf : evidence {classifyPreface b"\n" ≡ openH2Err : OpenAct} := refl
 def classify-err-binary-crlf : evidence {classifyPreface b"\x00\x01\x02\r\n" ≡ openH2Err : OpenAct} := refl
 
--- Unterminated non-HTTP/1.x prefix waits for "HTTP/1", "HTTP/2.0", or LF.
+-- Unterminated non-HTTP/1.x bytes wait for "HTTP/1" or LF.
+-- HTTP/2.0 alone does not end the wait.
 def classify-wait-bad-method-partial : evidence {classifyPreface b"G(ET / " ≡ openWait : OpenAct} := refl
 def classify-wait-nul-method-partial : evidence {classifyPreface b"GE\x00T / " ≡ openWait : OpenAct} := refl
-def classify-wait-p-bad-partial : evidence {classifyPreface b"P(OST / " ≡ openWait : OpenAct} := refl
 def classify-wait-double-sp-partial : evidence {classifyPreface b"BAD  " ≡ openWait : OpenAct} := refl
 def classify-wait-binary-partial : evidence {classifyPreface b"\x00\x01\x02" ≡ openWait : OpenAct} := refl
+def classify-wait-foo-http20 : evidence {classifyPreface b"FOO * HTTP/2.0" ≡ openWait : OpenAct} := refl
+def classify-wait-kmp-hhttp20 : evidence {classifyPreface b"FOO * HHTTP/2.0" ≡ openWait : OpenAct} := refl

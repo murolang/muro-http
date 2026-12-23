@@ -36,14 +36,15 @@ directly to `OpenAct` (`openHttp2`, `openHttp1`, `openWait`, or
 - An HTTP/1.x request line (`method SP request-target SP HTTP/1.DIGIT
   CRLF`) or a valid prefix of one (`isHttp1LinePrefix`), once it
   diverges from the preface, is `openHttp1`.
-- A buffer starting with `PRI * HTTP/2` that has diverged from the
-  preface is `openH2Err` (`PROTOCOL_ERROR`).
-- Otherwise, a buffer starting with a known HTTP method followed by
-  `SP` or `HTAB` (`hasKnownMethodWs`), or whose first line contains
-  `HTTP/1` before `HTTP/2.0` (`verMarkScan`), is `openHttp1` so the
-  HTTP/1.1 core can reject malformed requests.
-- Otherwise, a first line containing `HTTP/2.0` or any ended first
-  line (`LF`) is `openH2Err`; an unterminated line stays `openWait`.
+- A buffer that matches a non-empty preface prefix and then differs
+  is `openH2Err` (`PROTOCOL_ERROR`), even before `LF` and even if
+  a later octet is `HTTP/1` or `HTTP/2.0`.
+- Otherwise, a known HTTP method followed by `SP` or `HTAB`
+  (`hasKnownMethodWs`), or `HTTP/1` on the first line (`hasHttp1`),
+  is `openHttp1` so the HTTP/1.1 core can reject a malformed
+  request.
+- Otherwise an ended first line (`LF`) is `openH2Err`; an
+  unterminated line stays `openWait`. `HTTP/2.0` alone does not decide.
 
 ## Frame header
 

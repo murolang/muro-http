@@ -352,20 +352,28 @@ static int ref_is_h1_line_prefix(const uint8_t *b, size_t n) {
   return i == line_len;
 }
 
-/* Independent naive scan for earliest "HTTP/1" vs "HTTP/2.0" on the first line. */
+/* Matched a non-empty proper prefix of the preface, then differed. */
+static int ref_preface_diverged(const uint8_t *b, size_t n) {
+  size_t i = 0;
+  while (i < n && i < 24 && b[i] == (uint8_t)PREFACE[i]) i++;
+  return i > 0 && i < n && i < 24;
+}
+
+/* Independent naive scan. Order is the #92 stand-in: HTTP/1 line
+   or prefix, then any diverged preface, then known method or HTTP/1
+   on the first line, then an ended line. HTTP/2.0 alone is not an error. */
 static h2_OpenAct ref_classify_preface(const uint8_t *b, size_t n) {
   size_t line_len = 0, i;
   int has_lf;
   if (n >= 24 && memcmp(b, PREFACE, 24) == 0) return h2_muro__tag_OpenAct_openHttp2;
   if (n < 24 && memcmp(b, PREFACE, n) == 0) return h2_muro__tag_OpenAct_openWait;
   if (ref_is_h1_line_prefix(b, n)) return h2_muro__tag_OpenAct_openHttp1;
-  if (n >= 12 && memcmp(b, "PRI * HTTP/2", 12) == 0) return h2_muro__tag_OpenAct_openH2Err;
+  if (ref_preface_diverged(b, n)) return h2_muro__tag_OpenAct_openH2Err;
   if (ref_has_known_method_ws(b, n)) return h2_muro__tag_OpenAct_openHttp1;
   while (line_len < n && b[line_len] != '\n') line_len++;
   has_lf = line_len < n;
   for (i = 0; i < line_len; i++) {
     if (i + 6 <= line_len && memcmp(b + i, "HTTP/1", 6) == 0) return h2_muro__tag_OpenAct_openHttp1;
-    if (i + 8 <= line_len && memcmp(b + i, "HTTP/2.0", 8) == 0) return h2_muro__tag_OpenAct_openH2Err;
   }
   return has_lf ? h2_muro__tag_OpenAct_openH2Err : h2_muro__tag_OpenAct_openWait;
 }
@@ -417,7 +425,7 @@ static void test_classify_preface(void) {
     { "GET /HTTP/2.0 HTTP/1.1\r\n", 24, h2_muro__tag_OpenAct_openHttp1 },
     { "GET  HTTP/1.1\r\nHost: t\r\n\r\n", 26, h2_muro__tag_OpenAct_openHttp1 },
     { "GET / HTTP/2.0\r\nHost: t\r\n\r\n", 27, h2_muro__tag_OpenAct_openHttp1 },
-    { "POST / HTTP/2.0\r\nHost: t\r\n\r\n", 28, h2_muro__tag_OpenAct_openHttp1 },
+    { "POST / HTTP/2.0\r\nHost: t\r\n\r\n", 28, h2_muro__tag_OpenAct_openH2Err },
     { "GET /\r\nHost: t\r\n\r\n", 18, h2_muro__tag_OpenAct_openHttp1 },
     { "GET\t/ HTTP/1.1\r\nHost: t\r\n\r\n", 27, h2_muro__tag_OpenAct_openHttp1 },
     { "GET / HTTP/1.1\nHost: t\n\n", 24, h2_muro__tag_OpenAct_openHttp1 },
@@ -429,13 +437,13 @@ static void test_classify_preface(void) {
     { "G(ET / HHTTP/1.1\r\n", 18, h2_muro__tag_OpenAct_openHttp1 },
     { "BAD HTTP/HTTP/1.1\r\n", 19, h2_muro__tag_OpenAct_openHttp1 },
     { "BAD HTTP/2.HTTP/1.1\r\n", 21, h2_muro__tag_OpenAct_openHttp1 },
-    { "PUT\t/\r\n", 7, h2_muro__tag_OpenAct_openHttp1 },
+    { "PUT\t/\r\n", 7, h2_muro__tag_OpenAct_openH2Err },
     { "HEAD / HTTP/2.0\r\n", 17, h2_muro__tag_OpenAct_openHttp1 },
     { "DELETE /\r\n", 10, h2_muro__tag_OpenAct_openHttp1 },
     { "CONNECT h:443\r\n", 15, h2_muro__tag_OpenAct_openHttp1 },
     { "OPTIONS\t*\r\n", 11, h2_muro__tag_OpenAct_openHttp1 },
     { "TRACE /\r\n", 9, h2_muro__tag_OpenAct_openHttp1 },
-    { "PATCH /\r\n", 9, h2_muro__tag_OpenAct_openHttp1 },
+    { "PATCH /\r\n", 9, h2_muro__tag_OpenAct_openH2Err },
     { "HTTP/1.1 200 OK\r\n", 17, h2_muro__tag_OpenAct_openHttp1 },
     { "PRI * HTTP/2X", 13, h2_muro__tag_OpenAct_openH2Err },
     { "PRI * HTTP/2.1", 14, h2_muro__tag_OpenAct_openH2Err },
@@ -445,11 +453,11 @@ static void test_classify_preface(void) {
     { "PRI * HTTP/2.0\r\n\r\nINVALID\r\n\r\n", 29, h2_muro__tag_OpenAct_openH2Err },
     { "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\r", 24, h2_muro__tag_OpenAct_openH2Err },
     { "PRI * HTTP/2.0\r\nX-Foo: HTTP/1.1\r\n\r\n", 35, h2_muro__tag_OpenAct_openH2Err },
-    { "FOO * HTTP/2.0", 14, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTX", 9, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTX HTTP/1.1\r\n", 20, h2_muro__tag_OpenAct_openH2Err },
+    { "P\x00", 2, h2_muro__tag_OpenAct_openH2Err },
     { "FOO * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, h2_muro__tag_OpenAct_openH2Err },
-    { "FOO * HHTTP/2.0", 15, h2_muro__tag_OpenAct_openH2Err },
-    { "FOO * HTTP/2.HTTP/2.0", 21, h2_muro__tag_OpenAct_openH2Err },
-    { "FOO * HTTP/2.0 HTTP/1.1\r\n", 25, h2_muro__tag_OpenAct_openH2Err },
+    { "FOO * HTTP/2.0 HTTP/1.1\r\n", 25, h2_muro__tag_OpenAct_openHttp1 },
     { "INVALID CONNECTION PREFACE\r\n\r\n", 30, h2_muro__tag_OpenAct_openH2Err },
     { "INVALID CONNECTION PREFACE\r\nHTTP/1.1\r\n", 38, h2_muro__tag_OpenAct_openH2Err },
     { "XXX\r\n", 5, h2_muro__tag_OpenAct_openH2Err },
@@ -461,7 +469,10 @@ static void test_classify_preface(void) {
     { "\x00\x01\x02\r\n", 5, h2_muro__tag_OpenAct_openH2Err },
     { "G(ET / ", 7, h2_muro__tag_OpenAct_openWait },
     { "GE\x00T / ", 7, h2_muro__tag_OpenAct_openWait },
-    { "P(OST / ", 8, h2_muro__tag_OpenAct_openWait },
+    { "P(OST / ", 8, h2_muro__tag_OpenAct_openH2Err },
+    { "FOO * HTTP/2.0", 14, h2_muro__tag_OpenAct_openWait },
+    { "FOO * HHTTP/2.0", 15, h2_muro__tag_OpenAct_openWait },
+    { "FOO * HTTP/2.HTTP/2.0", 21, h2_muro__tag_OpenAct_openWait },
     { "BAD  ", 5, h2_muro__tag_OpenAct_openWait },
     { "\x00\x01\x02", 3, h2_muro__tag_OpenAct_openWait }
   };
