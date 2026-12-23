@@ -25,14 +25,24 @@
 -- connection phase or CONTINUATION context, or longer than maxFrame,
 -- is refused from its header.
 --
--- next and fault are the stream table: one stream, one Event, one
--- state. A refused event keeps the state. The evidence at the end
--- includes properties over every state and event, checked by
--- `mix muro.check` (refused-keeps-state, states-move-forward,
--- blame-matches-direction, closed-absorbs, and others), and closed
--- equations for each frame rule. The header encoding is checked by
--- roundTrip on closed values here, and on random values in
--- c/test_h2.c. There is no proof of roundTrip for every word.
+-- next and fault are the role-free stream table: one stream, one
+-- Event, one state. faultSid and nextSid extend them with the
+-- endpoint's Role and the stream identifier (RFC 9113 §5.1.1, §8.4):
+-- stream 0 is always refused, initiating a stream from ssIdle checks
+-- peer/local parity (odd for client-initiated, even nonzero for
+-- server-initiated; client HEADERS on an even identifier is a
+-- connection PROTOCOL_ERROR), and only a server may push. peerSidOk
+-- and localSidOk expose the §5.1.1 parity predicates directly, and
+-- impliedState gives the state (ssIdle or ssClosed) of a stream not
+-- in the active table from the highest peer and local identifiers.
+-- A refused event keeps the state. The evidence at the end includes
+-- properties over every state, event, role, and stream identifier
+-- class, checked by `mix muro.check` (refused-keeps-state,
+-- states-move-forward, blame-matches-direction, closed-absorbs, and
+-- the SidKind versions), and closed equations for each frame rule.
+-- The header encoding is checked by roundTrip on closed values here,
+-- and on random values in c/test_h2.c. There is no proof of
+-- roundTrip for every word.
 --
 -- Closed stream policy. DATA on a closed stream is a stream error
 -- STREAM_CLOSED (§6.1). HEADERS on a closed stream is a connection
@@ -120,6 +130,15 @@ data OpenAct : Type where
 data ConnPhase : Type where
   cpNeedSettings : ConnPhase
   cpReady : ConnPhase
+
+-- Stream identifier class (§5.1.1).
+-- skNil: stream 0 (connection control, never a stream).
+-- skOdd: odd identifier (client-initiated stream).
+-- skEven: even nonzero identifier (server-initiated stream).
+data SidKind : Type where
+  skNil : SidKind
+  skOdd : SidKind
+  skEven : SidKind
 
 -- RFC 9113 §5.1 stream states.
 data StreamState : Type where
@@ -1245,6 +1264,163 @@ def fault : run Π (+ s : StreamState) → Π (+ e : Event) → Fault :=
             | evSendWindow => fSend
             | evSendPush => fSend)
 
+-- Stream identifier parity and role-aware stream table (§5.1.1, §8.4).
+
+def sidKind : run Π (+ sid : U64) → SidKind :=
+  λ (+ sid : U64) →
+    match (isNil sid) motive (λ _ → SidKind)
+      | wtrue => skNil
+      | wfalse =>
+          (match (has sid (toU64 1)) motive (λ _ → SidKind)
+            | wtrue => skOdd
+            | wfalse => skEven)
+
+def isNilKind : run Π (+ sk : SidKind) → WBool :=
+  λ (+ sk : SidKind) →
+    match sk motive (λ _ → WBool)
+      | skNil => wtrue
+      | skOdd => wfalse
+      | skEven => wfalse
+
+-- Whether sk has the parity of a stream initiated by the peer
+-- (roleServer -> odd client stream; roleClient -> even nonzero server
+-- stream). Stream 0 is never a peer-initiated stream.
+def peerSidKindOk : run Π (+ role : Role) → Π (+ sk : SidKind) → WBool :=
+  λ (+ role : Role) → λ (+ sk : SidKind) →
+    match role motive (λ _ → WBool)
+      | roleServer =>
+          (match sk motive (λ _ → WBool)
+            | skNil => wfalse
+            | skOdd => wtrue
+            | skEven => wfalse)
+      | roleClient =>
+          (match sk motive (λ _ → WBool)
+            | skNil => wfalse
+            | skOdd => wfalse
+            | skEven => wtrue)
+
+-- Whether sk has the parity of a stream initiated by this endpoint
+-- (roleServer -> even nonzero; roleClient -> odd). Stream 0 is never
+-- a locally-initiated stream.
+def localSidKindOk : run Π (+ role : Role) → Π (+ sk : SidKind) → WBool :=
+  λ (+ role : Role) → λ (+ sk : SidKind) →
+    match role motive (λ _ → WBool)
+      | roleServer =>
+          (match sk motive (λ _ → WBool)
+            | skNil => wfalse
+            | skOdd => wfalse
+            | skEven => wtrue)
+      | roleClient =>
+          (match sk motive (λ _ → WBool)
+            | skNil => wfalse
+            | skOdd => wtrue
+            | skEven => wfalse)
+
+def peerSidOk : run Π (+ role : Role) → Π (+ sid : U64) → WBool :=
+  λ (+ role : Role) → λ (+ sid : U64) → peerSidKindOk role (sidKind sid)
+
+def localSidOk : run Π (+ role : Role) → Π (+ sid : U64) → WBool :=
+  λ (+ role : Role) → λ (+ sid : U64) → localSidKindOk role (sidKind sid)
+
+def pickFault : run Π (+ ok : WBool) → Π (+ bad : Fault) → Fault :=
+  λ (+ ok : WBool) → λ (+ bad : Fault) →
+    match ok motive (λ _ → Fault)
+      | wtrue => fNone
+      | wfalse => bad
+
+def idleSidFault : run Π (+ e : Event) → Π (+ role : Role) → Π (+ sk : SidKind) → Fault :=
+  λ (+ e : Event) → λ (+ role : Role) → λ (+ sk : SidKind) →
+    match e motive (λ _ → Fault)
+      | evRecvHeaders => pickFault (peerSidKindOk role sk) fConnProtocol
+      | evRecvHeadersEnd => pickFault (peerSidKindOk role sk) fConnProtocol
+      | evRecvData => fConnProtocol
+      | evRecvDataEnd => fConnProtocol
+      | evRecvRst => fConnProtocol
+      | evRecvPriority => fNone
+      | evRecvWindow => fConnProtocol
+      | evRecvPush => pickFault (wand (isClient role) (peerSidKindOk role sk)) fConnProtocol
+      | evSendHeaders => pickFault (localSidKindOk role sk) fSend
+      | evSendHeadersEnd => pickFault (localSidKindOk role sk) fSend
+      | evSendData => fSend
+      | evSendDataEnd => fSend
+      | evSendRst => fSend
+      | evSendPriority => fNone
+      | evSendWindow => fSend
+      | evSendPush => pickFault (wand (wnot (isClient role)) (localSidKindOk role sk)) fSend
+
+-- Why e is refused in state s on a stream of class sk for this role,
+-- or fNone. RFC 9113 §5.1, §5.1.1, §6.1, §8.4. Stream 0 is always
+-- refused (fConnProtocol on recv, fSend on send). From ssIdle,
+-- initiating a stream checks peer/local parity and push role; PRIORITY
+-- is accepted on any nonzero stream identifier. Past ssIdle, the
+-- role-free fault table governs the transition.
+def faultKind : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sk : SidKind) → Fault :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sk : SidKind) →
+    match (isNilKind sk) motive (λ _ → Fault)
+      | wtrue =>
+          (match (isRecv e) motive (λ _ → Fault)
+            | wtrue => fConnProtocol
+            | wfalse => fSend)
+      | wfalse =>
+          (match s motive (λ _ → Fault)
+            | ssIdle => idleSidFault e role sk
+            | ssReservedLocal => fault ssReservedLocal e
+            | ssReservedRemote => fault ssReservedRemote e
+            | ssOpen => fault ssOpen e
+            | ssHalfClosedLocal => fault ssHalfClosedLocal e
+            | ssHalfClosedRemote => fault ssHalfClosedRemote e
+            | ssClosed => fault ssClosed e)
+
+-- The state after e on a stream of class sk for this role.
+-- A refused event (faultKind is not fNone) keeps s.
+def nextKind : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sk : SidKind) → StreamState :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sk : SidKind) →
+    keepOn (faultKind s e role sk) s (next s e)
+
+def faultSid : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sid : U64) → Fault :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sid : U64) →
+    faultKind s e role (sidKind sid)
+
+def nextSid : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sid : U64) → StreamState :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sid : U64) →
+    nextKind s e role (sidKind sid)
+
+-- State of a stream not in the active table (§5.1.1). Opening a new
+-- stream implicitly closes lower-numbered idle streams that might have
+-- been initiated by the same endpoint, never the other endpoint's
+-- streams. Pass 0 for lastPeerSid or lastLocalSid when none has been
+-- opened by that side.
+def impliedState : run Π (+ role : Role) → Π (+ sid : U64) → Π (+ lastPeerSid : U64) → Π (+ lastLocalSid : U64) → StreamState :=
+  λ (+ role : Role) → λ (+ sid : U64) → λ (+ lastPeerSid : U64) → λ (+ lastLocalSid : U64) →
+    match (peerSidOk role sid) motive (λ _ → StreamState)
+      | wtrue =>
+          (match (lti lastPeerSid sid) motive (λ _ → StreamState)
+            | wtrue => ssIdle
+            | wfalse => ssClosed)
+      | wfalse =>
+          (match (localSidOk role sid) motive (λ _ → StreamState)
+            | wtrue =>
+                (match (lti lastLocalSid sid) motive (λ _ → StreamState)
+                  | wtrue => ssIdle
+                  | wfalse => ssClosed)
+            | wfalse => ssIdle)
+
+-- Nat wrappers for ExUnit.
+def sidKindN : run Π (+ sid : Nat) → SidKind :=
+  λ (+ sid : Nat) → sidKind (toU64 sid)
+
+def faultSidN : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sid : Nat) → Fault :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sid : Nat) →
+    faultSid s e role (toU64 sid)
+
+def nextSidN : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sid : Nat) → StreamState :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sid : Nat) →
+    nextSid s e role (toU64 sid)
+
+def impliedStateN : run Π (+ role : Role) → Π (+ sid : Nat) → Π (+ lastPeerSid : Nat) → Π (+ lastLocalSid : Nat) → StreamState :=
+  λ (+ role : Role) → λ (+ sid : Nat) → λ (+ lastPeerSid : Nat) → λ (+ lastLocalSid : Nat) →
+    impliedState role (toU64 sid) (toU64 lastPeerSid) (toU64 lastLocalSid)
+
 -- Every refused event leaves the state where it was.
 def refused-keeps-state : evidence Π (s : StreamState) → Π (e : Event) → {keepOn (fault s e) s (next s e) ≡ next s e : StreamState} :=
   λ (s : StreamState) → λ (e : Event) →
@@ -1754,6 +1930,338 @@ def ready-delegates : evidence Π (f : Slice) → Π (len : U64) → Π (ty : U6
 
 def check-frame-is-ready : evidence Π (f : Slice) → Π (maxFrame : U64) → Π (role : Role) → Π (expect : U64) → {checkFrame f maxFrame role expect ≡ checkFramePhase f maxFrame role expect cpReady : Verdict} :=
   λ (f : Slice) → λ (maxFrame : U64) → λ (role : Role) → λ (expect : U64) → refl
+
+-- Stream identifier parity and role-aware stream table properties (§5.1.1, §8.4).
+
+def keepOn-idem : evidence Π (f : Fault) → Π (s : StreamState) → Π (t : StreamState) → {keepOn f s (keepOn f s t) ≡ keepOn f s t : StreamState} :=
+  λ (f : Fault) → λ (s : StreamState) → λ (t : StreamState) →
+    match f motive (λ (k : Fault) → {keepOn k s (keepOn k s t) ≡ keepOn k s t : StreamState})
+      | fNone => refl
+      | fStreamClosed => refl
+      | fConnProtocol => refl
+      | fConnStreamClosed => refl
+      | fSend => refl
+
+def rank-refl : evidence Π (s : StreamState) → {lei (rank s) (rank s) ≡ wtrue : WBool} :=
+  λ (s : StreamState) →
+    match s motive (λ (k : StreamState) → {lei (rank k) (rank k) ≡ wtrue : WBool})
+      | ssIdle => refl
+      | ssReservedLocal => refl
+      | ssReservedRemote => refl
+      | ssOpen => refl
+      | ssHalfClosedLocal => refl
+      | ssHalfClosedRemote => refl
+      | ssClosed => refl
+
+def keepOn-forward : evidence Π (f : Fault) → Π (s : StreamState) → Π (t : StreamState) → Π (h : {lei (rank s) (rank t) ≡ wtrue : WBool}) → {lei (rank s) (rank (keepOn f s t)) ≡ wtrue : WBool} :=
+  λ (f : Fault) → λ (s : StreamState) → λ (t : StreamState) → λ (h : {lei (rank s) (rank t) ≡ wtrue : WBool}) →
+    match f motive (λ (k : Fault) → {lei (rank s) (rank (keepOn k s t)) ≡ wtrue : WBool})
+      | fNone => h
+      | fStreamClosed => rank-refl s
+      | fConnProtocol => rank-refl s
+      | fConnStreamClosed => rank-refl s
+      | fSend => rank-refl s
+
+def keepOn-closed : evidence Π (f : Fault) → Π (e : Event) → {keepOn f ssClosed (next ssClosed e) ≡ ssClosed : StreamState} :=
+  λ (f : Fault) → λ (e : Event) →
+    match f motive (λ (k : Fault) → {keepOn k ssClosed (next ssClosed e) ≡ ssClosed : StreamState})
+      | fNone => closed-absorbs e
+      | fStreamClosed => refl
+      | fConnProtocol => refl
+      | fConnStreamClosed => refl
+      | fSend => refl
+
+-- Every refused event under faultKind keeps the state.
+def kind-refused-keeps-state : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → {keepOn (faultKind s e role sk) s (nextKind s e role sk) ≡ nextKind s e role sk : StreamState} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) → λ (sk : SidKind) →
+    keepOn-idem (faultKind s e role sk) s (next s e)
+
+-- No event under nextKind moves a stream back.
+def kind-states-move-forward : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → {lei (rank s) (rank (nextKind s e role sk)) ≡ wtrue : WBool} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) → λ (sk : SidKind) →
+    keepOn-forward (faultKind s e role sk) s (next s e) (states-move-forward s e)
+
+-- Closed is final under nextKind.
+def kind-closed-absorbs : evidence Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → {nextKind ssClosed e role sk ≡ ssClosed : StreamState} :=
+  λ (e : Event) → λ (role : Role) → λ (sk : SidKind) →
+    keepOn-closed (faultKind ssClosed e role sk) e
+
+def idle-blame : evidence Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → {blameOk e (idleSidFault e role sk) ≡ wtrue : WBool} :=
+  λ (e : Event) → λ (role : Role) → λ (sk : SidKind) →
+    match e motive (λ (j : Event) → {blameOk j (idleSidFault j role sk) ≡ wtrue : WBool})
+      | evRecvHeaders =>
+          (match role motive (λ (r : Role) → {blameOk evRecvHeaders (idleSidFault evRecvHeaders r sk) ≡ wtrue : WBool})
+            | roleServer =>
+                (match sk motive (λ (k : SidKind) → {blameOk evRecvHeaders (idleSidFault evRecvHeaders roleServer k) ≡ wtrue : WBool})
+                  | skNil => refl
+                  | skOdd => refl
+                  | skEven => refl)
+            | roleClient =>
+                (match sk motive (λ (k : SidKind) → {blameOk evRecvHeaders (idleSidFault evRecvHeaders roleClient k) ≡ wtrue : WBool})
+                  | skNil => refl
+                  | skOdd => refl
+                  | skEven => refl))
+      | evRecvHeadersEnd =>
+          (match role motive (λ (r : Role) → {blameOk evRecvHeadersEnd (idleSidFault evRecvHeadersEnd r sk) ≡ wtrue : WBool})
+            | roleServer =>
+                (match sk motive (λ (k : SidKind) → {blameOk evRecvHeadersEnd (idleSidFault evRecvHeadersEnd roleServer k) ≡ wtrue : WBool})
+                  | skNil => refl
+                  | skOdd => refl
+                  | skEven => refl)
+            | roleClient =>
+                (match sk motive (λ (k : SidKind) → {blameOk evRecvHeadersEnd (idleSidFault evRecvHeadersEnd roleClient k) ≡ wtrue : WBool})
+                  | skNil => refl
+                  | skOdd => refl
+                  | skEven => refl))
+      | evRecvData => refl
+      | evRecvDataEnd => refl
+      | evRecvRst => refl
+      | evRecvPriority => refl
+      | evRecvWindow => refl
+      | evRecvPush =>
+          (match role motive (λ (r : Role) → {blameOk evRecvPush (idleSidFault evRecvPush r sk) ≡ wtrue : WBool})
+            | roleServer => refl
+            | roleClient =>
+                (match sk motive (λ (k : SidKind) → {blameOk evRecvPush (idleSidFault evRecvPush roleClient k) ≡ wtrue : WBool})
+                  | skNil => refl
+                  | skOdd => refl
+                  | skEven => refl))
+      | evSendHeaders =>
+          (match role motive (λ (r : Role) → {blameOk evSendHeaders (idleSidFault evSendHeaders r sk) ≡ wtrue : WBool})
+            | roleServer =>
+                (match sk motive (λ (k : SidKind) → {blameOk evSendHeaders (idleSidFault evSendHeaders roleServer k) ≡ wtrue : WBool})
+                  | skNil => refl
+                  | skOdd => refl
+                  | skEven => refl)
+            | roleClient =>
+                (match sk motive (λ (k : SidKind) → {blameOk evSendHeaders (idleSidFault evSendHeaders roleClient k) ≡ wtrue : WBool})
+                  | skNil => refl
+                  | skOdd => refl
+                  | skEven => refl))
+      | evSendHeadersEnd =>
+          (match role motive (λ (r : Role) → {blameOk evSendHeadersEnd (idleSidFault evSendHeadersEnd r sk) ≡ wtrue : WBool})
+            | roleServer =>
+                (match sk motive (λ (k : SidKind) → {blameOk evSendHeadersEnd (idleSidFault evSendHeadersEnd roleServer k) ≡ wtrue : WBool})
+                  | skNil => refl
+                  | skOdd => refl
+                  | skEven => refl)
+            | roleClient =>
+                (match sk motive (λ (k : SidKind) → {blameOk evSendHeadersEnd (idleSidFault evSendHeadersEnd roleClient k) ≡ wtrue : WBool})
+                  | skNil => refl
+                  | skOdd => refl
+                  | skEven => refl))
+      | evSendData => refl
+      | evSendDataEnd => refl
+      | evSendRst => refl
+      | evSendPriority => refl
+      | evSendWindow => refl
+      | evSendPush =>
+          (match role motive (λ (r : Role) → {blameOk evSendPush (idleSidFault evSendPush r sk) ≡ wtrue : WBool})
+            | roleServer =>
+                (match sk motive (λ (k : SidKind) → {blameOk evSendPush (idleSidFault evSendPush roleServer k) ≡ wtrue : WBool})
+                  | skNil => refl
+                  | skOdd => refl
+                  | skEven => refl)
+            | roleClient => refl)
+
+-- Blame matches event direction for every role and stream identifier class.
+def kind-blame-matches-direction : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → {blameOk e (faultKind s e role sk) ≡ wtrue : WBool} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) → λ (sk : SidKind) →
+    match sk motive (λ (k : SidKind) → {blameOk e (faultKind s e role k) ≡ wtrue : WBool})
+      | skNil =>
+          (match e motive (λ (j : Event) → {blameOk j (faultKind s j role skNil) ≡ wtrue : WBool})
+            | evRecvHeaders => refl
+            | evRecvHeadersEnd => refl
+            | evRecvData => refl
+            | evRecvDataEnd => refl
+            | evRecvRst => refl
+            | evRecvPriority => refl
+            | evRecvWindow => refl
+            | evRecvPush => refl
+            | evSendHeaders => refl
+            | evSendHeadersEnd => refl
+            | evSendData => refl
+            | evSendDataEnd => refl
+            | evSendRst => refl
+            | evSendPriority => refl
+            | evSendWindow => refl
+            | evSendPush => refl)
+      | skOdd =>
+          (match s motive (λ (st : StreamState) → {blameOk e (faultKind st e role skOdd) ≡ wtrue : WBool})
+            | ssIdle => idle-blame e role skOdd
+            | ssReservedLocal => blame-matches-direction ssReservedLocal e
+            | ssReservedRemote => blame-matches-direction ssReservedRemote e
+            | ssOpen => blame-matches-direction ssOpen e
+            | ssHalfClosedLocal => blame-matches-direction ssHalfClosedLocal e
+            | ssHalfClosedRemote => blame-matches-direction ssHalfClosedRemote e
+            | ssClosed => blame-matches-direction ssClosed e)
+      | skEven =>
+          (match s motive (λ (st : StreamState) → {blameOk e (faultKind st e role skEven) ≡ wtrue : WBool})
+            | ssIdle => idle-blame e role skEven
+            | ssReservedLocal => blame-matches-direction ssReservedLocal e
+            | ssReservedRemote => blame-matches-direction ssReservedRemote e
+            | ssOpen => blame-matches-direction ssOpen e
+            | ssHalfClosedLocal => blame-matches-direction ssHalfClosedLocal e
+            | ssHalfClosedRemote => blame-matches-direction ssHalfClosedRemote e
+            | ssClosed => blame-matches-direction ssClosed e)
+
+-- Stream 0 is refused for every state, event, and role, and keeps the state.
+def zero-sid-refused : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → {isNoFault (faultKind s e role skNil) ≡ wfalse : WBool} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) →
+    match e motive (λ (j : Event) → {isNoFault (faultKind s j role skNil) ≡ wfalse : WBool})
+      | evRecvHeaders => refl
+      | evRecvHeadersEnd => refl
+      | evRecvData => refl
+      | evRecvDataEnd => refl
+      | evRecvRst => refl
+      | evRecvPriority => refl
+      | evRecvWindow => refl
+      | evRecvPush => refl
+      | evSendHeaders => refl
+      | evSendHeadersEnd => refl
+      | evSendData => refl
+      | evSendDataEnd => refl
+      | evSendRst => refl
+      | evSendPriority => refl
+      | evSendWindow => refl
+      | evSendPush => refl
+
+def zero-sid-keeps-state : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → {nextKind s e role skNil ≡ s : StreamState} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) →
+    match e motive (λ (j : Event) → {nextKind s j role skNil ≡ s : StreamState})
+      | evRecvHeaders => refl
+      | evRecvHeadersEnd => refl
+      | evRecvData => refl
+      | evRecvDataEnd => refl
+      | evRecvRst => refl
+      | evRecvPriority => refl
+      | evRecvWindow => refl
+      | evRecvPush => refl
+      | evSendHeaders => refl
+      | evSendHeadersEnd => refl
+      | evSendData => refl
+      | evSendDataEnd => refl
+      | evSendRst => refl
+      | evSendPriority => refl
+      | evSendWindow => refl
+      | evSendPush => refl
+
+-- Peer and local initiator parities are disjoint, and stream 0 is neither.
+def peer-local-sid-disjoint : evidence Π (role : Role) → Π (sk : SidKind) → {wand (peerSidKindOk role sk) (localSidKindOk role sk) ≡ wfalse : WBool} :=
+  λ (role : Role) → λ (sk : SidKind) →
+    match role motive (λ (r : Role) → {wand (peerSidKindOk r sk) (localSidKindOk r sk) ≡ wfalse : WBool})
+      | roleServer =>
+          (match sk motive (λ (k : SidKind) → {wand (peerSidKindOk roleServer k) (localSidKindOk roleServer k) ≡ wfalse : WBool})
+            | skNil => refl
+            | skOdd => refl
+            | skEven => refl)
+      | roleClient =>
+          (match sk motive (λ (k : SidKind) → {wand (peerSidKindOk roleClient k) (localSidKindOk roleClient k) ≡ wfalse : WBool})
+            | skNil => refl
+            | skOdd => refl
+            | skEven => refl)
+
+def zero-sid-never-peer : evidence Π (role : Role) → {peerSidKindOk role skNil ≡ wfalse : WBool} :=
+  λ (role : Role) →
+    match role motive (λ (r : Role) → {peerSidKindOk r skNil ≡ wfalse : WBool})
+      | roleServer => refl
+      | roleClient => refl
+
+def zero-sid-never-local : evidence Π (role : Role) → {localSidKindOk role skNil ≡ wfalse : WBool} :=
+  λ (role : Role) →
+    match role motive (λ (r : Role) → {localSidKindOk r skNil ≡ wfalse : WBool})
+      | roleServer => refl
+      | roleClient => refl
+
+-- PRIORITY is accepted in every state on any nonzero stream identifier (§5.1, §6.3).
+def kind-priority-nonzero-ok : evidence Π (s : StreamState) → Π (role : Role) → Π (sk : SidKind) → {wor (isNilKind sk) (isNoFault (faultKind s evRecvPriority role sk)) ≡ wtrue : WBool} :=
+  λ (s : StreamState) → λ (role : Role) → λ (sk : SidKind) →
+    match sk motive (λ (k : SidKind) → {wor (isNilKind k) (isNoFault (faultKind s evRecvPriority role k)) ≡ wtrue : WBool})
+      | skNil => refl
+      | skOdd =>
+          (match s motive (λ (st : StreamState) → {wor (isNilKind skOdd) (isNoFault (faultKind st evRecvPriority role skOdd)) ≡ wtrue : WBool})
+            | ssIdle => refl
+            | ssReservedLocal => refl
+            | ssReservedRemote => refl
+            | ssOpen => refl
+            | ssHalfClosedLocal => refl
+            | ssHalfClosedRemote => refl
+            | ssClosed => refl)
+      | skEven =>
+          (match s motive (λ (st : StreamState) → {wor (isNilKind skEven) (isNoFault (faultKind st evRecvPriority role skEven)) ≡ wtrue : WBool})
+            | ssIdle => refl
+            | ssReservedLocal => refl
+            | ssReservedRemote => refl
+            | ssOpen => refl
+            | ssHalfClosedLocal => refl
+            | ssHalfClosedRemote => refl
+            | ssClosed => refl)
+
+-- A server never accepts PUSH_PROMISE, and a client never sends one (§8.4).
+def server-never-accepts-push : evidence Π (s : StreamState) → Π (sk : SidKind) → {faultKind s evRecvPush roleServer sk ≡ fConnProtocol : Fault} :=
+  λ (s : StreamState) → λ (sk : SidKind) →
+    match sk motive (λ (k : SidKind) → {faultKind s evRecvPush roleServer k ≡ fConnProtocol : Fault})
+      | skNil => refl
+      | skOdd =>
+          (match s motive (λ (st : StreamState) → {faultKind st evRecvPush roleServer skOdd ≡ fConnProtocol : Fault})
+            | ssIdle => refl
+            | ssReservedLocal => refl
+            | ssReservedRemote => refl
+            | ssOpen => refl
+            | ssHalfClosedLocal => refl
+            | ssHalfClosedRemote => refl
+            | ssClosed => refl)
+      | skEven =>
+          (match s motive (λ (st : StreamState) → {faultKind st evRecvPush roleServer skEven ≡ fConnProtocol : Fault})
+            | ssIdle => refl
+            | ssReservedLocal => refl
+            | ssReservedRemote => refl
+            | ssOpen => refl
+            | ssHalfClosedLocal => refl
+            | ssHalfClosedRemote => refl
+            | ssClosed => refl)
+
+def client-never-sends-push : evidence Π (s : StreamState) → Π (sk : SidKind) → {faultKind s evSendPush roleClient sk ≡ fSend : Fault} :=
+  λ (s : StreamState) → λ (sk : SidKind) →
+    match sk motive (λ (k : SidKind) → {faultKind s evSendPush roleClient k ≡ fSend : Fault})
+      | skNil => refl
+      | skOdd =>
+          (match s motive (λ (st : StreamState) → {faultKind st evSendPush roleClient skOdd ≡ fSend : Fault})
+            | ssIdle => refl
+            | ssReservedLocal => refl
+            | ssReservedRemote => refl
+            | ssOpen => refl
+            | ssHalfClosedLocal => refl
+            | ssHalfClosedRemote => refl
+            | ssClosed => refl)
+      | skEven =>
+          (match s motive (λ (st : StreamState) → {faultKind st evSendPush roleClient skEven ≡ fSend : Fault})
+            | ssIdle => refl
+            | ssReservedLocal => refl
+            | ssReservedRemote => refl
+            | ssOpen => refl
+            | ssHalfClosedLocal => refl
+            | ssHalfClosedRemote => refl
+            | ssClosed => refl)
+
+-- Client HEADERS on an idle even stream identifier is a connection PROTOCOL_ERROR (§5.1.1).
+def server-idle-even-headers-refused : evidence {faultKind ssIdle evRecvHeaders roleServer skEven ≡ fConnProtocol : Fault} := refl
+def server-idle-even-headers-end-refused : evidence {faultKind ssIdle evRecvHeadersEnd roleServer skEven ≡ fConnProtocol : Fault} := refl
+def server-idle-even-headers-keeps-idle : evidence {nextKind ssIdle evRecvHeaders roleServer skEven ≡ ssIdle : StreamState} := refl
+def server-idle-even-headers-end-keeps-idle : evidence {nextKind ssIdle evRecvHeadersEnd roleServer skEven ≡ ssIdle : StreamState} := refl
+def server-idle-odd-headers-ok : evidence {faultKind ssIdle evRecvHeaders roleServer skOdd ≡ fNone : Fault} := refl
+def server-idle-odd-headers-end-ok : evidence {faultKind ssIdle evRecvHeadersEnd roleServer skOdd ≡ fNone : Fault} := refl
+def server-idle-odd-headers-opens : evidence {nextKind ssIdle evRecvHeaders roleServer skOdd ≡ ssOpen : StreamState} := refl
+def server-idle-odd-headers-end-half-closed : evidence {nextKind ssIdle evRecvHeadersEnd roleServer skOdd ≡ ssHalfClosedRemote : StreamState} := refl
+
+def client-idle-odd-headers-refused : evidence {faultKind ssIdle evRecvHeaders roleClient skOdd ≡ fConnProtocol : Fault} := refl
+def client-idle-odd-headers-end-refused : evidence {faultKind ssIdle evRecvHeadersEnd roleClient skOdd ≡ fConnProtocol : Fault} := refl
+def client-idle-even-send-headers-refused : evidence {faultKind ssIdle evSendHeaders roleClient skEven ≡ fSend : Fault} := refl
+def client-idle-odd-send-headers-ok : evidence {faultKind ssIdle evSendHeaders roleClient skOdd ≡ fNone : Fault} := refl
+def client-idle-odd-push-refused : evidence {faultKind ssIdle evRecvPush roleClient skOdd ≡ fConnProtocol : Fault} := refl
+def client-idle-even-push-ok : evidence {faultKind ssIdle evRecvPush roleClient skEven ≡ fNone : Fault} := refl
+def server-idle-odd-send-push-refused : evidence {faultKind ssIdle evSendPush roleServer skOdd ≡ fSend : Fault} := refl
+def server-idle-even-send-push-ok : evidence {faultKind ssIdle evSendPush roleServer skEven ≡ fNone : Fault} := refl
 
 
 -- Evidence. Frame rules: each case names the class and the code.
@@ -2276,3 +2784,67 @@ def next-phase-settings-ack : evidence {nextPhaseN cpNeedSettings 4 1 ≡ cpNeed
 def next-phase-headers : evidence {nextPhaseN cpNeedSettings 1 4 ≡ cpNeedSettings : ConnPhase} := refl
 def next-phase-ready-any : evidence {nextPhaseN cpReady 0 0 ≡ cpReady : ConnPhase} := refl
 def next-phase-ready-ack : evidence {nextPhaseN cpReady 4 1 ≡ cpReady : ConnPhase} := refl
+
+-- Stream identifier parity and role-aware stream table (§5.1.1, §8.4).
+def sid-kind-0 : evidence {sidKindN 0 ≡ skNil : SidKind} := refl
+def sid-kind-1 : evidence {sidKindN 1 ≡ skOdd : SidKind} := refl
+def sid-kind-2 : evidence {sidKindN 2 ≡ skEven : SidKind} := refl
+def sid-kind-3 : evidence {sidKindN 3 ≡ skOdd : SidKind} := refl
+def sid-kind-4 : evidence {sidKindN 4 ≡ skEven : SidKind} := refl
+def sid-kind-max : evidence {sidKindN 2147483647 ≡ skOdd : SidKind} := refl
+
+def peer-sid-server-0 : evidence {peerSidOk roleServer (toU64 0) ≡ wfalse : WBool} := refl
+def peer-sid-server-1 : evidence {peerSidOk roleServer (toU64 1) ≡ wtrue : WBool} := refl
+def peer-sid-server-2 : evidence {peerSidOk roleServer (toU64 2) ≡ wfalse : WBool} := refl
+def peer-sid-server-3 : evidence {peerSidOk roleServer (toU64 3) ≡ wtrue : WBool} := refl
+def peer-sid-client-0 : evidence {peerSidOk roleClient (toU64 0) ≡ wfalse : WBool} := refl
+def peer-sid-client-1 : evidence {peerSidOk roleClient (toU64 1) ≡ wfalse : WBool} := refl
+def peer-sid-client-2 : evidence {peerSidOk roleClient (toU64 2) ≡ wtrue : WBool} := refl
+
+def local-sid-server-0 : evidence {localSidOk roleServer (toU64 0) ≡ wfalse : WBool} := refl
+def local-sid-server-1 : evidence {localSidOk roleServer (toU64 1) ≡ wfalse : WBool} := refl
+def local-sid-server-2 : evidence {localSidOk roleServer (toU64 2) ≡ wtrue : WBool} := refl
+def local-sid-client-0 : evidence {localSidOk roleClient (toU64 0) ≡ wfalse : WBool} := refl
+def local-sid-client-1 : evidence {localSidOk roleClient (toU64 1) ≡ wtrue : WBool} := refl
+def local-sid-client-2 : evidence {localSidOk roleClient (toU64 2) ≡ wfalse : WBool} := refl
+
+def fault-sid-server-headers-even : evidence {faultSidN ssIdle evRecvHeaders roleServer 2 ≡ fConnProtocol : Fault} := refl
+def fault-sid-server-headers-end-even : evidence {faultSidN ssIdle evRecvHeadersEnd roleServer 2 ≡ fConnProtocol : Fault} := refl
+def next-sid-server-headers-even : evidence {nextSidN ssIdle evRecvHeaders roleServer 2 ≡ ssIdle : StreamState} := refl
+def next-sid-server-headers-end-even : evidence {nextSidN ssIdle evRecvHeadersEnd roleServer 2 ≡ ssIdle : StreamState} := refl
+def fault-sid-server-headers-zero : evidence {faultSidN ssIdle evRecvHeaders roleServer 0 ≡ fConnProtocol : Fault} := refl
+def fault-sid-server-headers-odd : evidence {faultSidN ssIdle evRecvHeaders roleServer 1 ≡ fNone : Fault} := refl
+def next-sid-server-headers-odd : evidence {nextSidN ssIdle evRecvHeaders roleServer 1 ≡ ssOpen : StreamState} := refl
+def fault-sid-server-headers-end-odd : evidence {faultSidN ssIdle evRecvHeadersEnd roleServer 3 ≡ fNone : Fault} := refl
+def next-sid-server-headers-end-odd : evidence {nextSidN ssIdle evRecvHeadersEnd roleServer 3 ≡ ssHalfClosedRemote : StreamState} := refl
+def fault-sid-server-priority-even : evidence {faultSidN ssIdle evRecvPriority roleServer 2 ≡ fNone : Fault} := refl
+def next-sid-server-priority-even : evidence {nextSidN ssIdle evRecvPriority roleServer 2 ≡ ssIdle : StreamState} := refl
+def fault-sid-server-priority-zero : evidence {faultSidN ssIdle evRecvPriority roleServer 0 ≡ fConnProtocol : Fault} := refl
+def fault-sid-server-data-even : evidence {faultSidN ssIdle evRecvData roleServer 2 ≡ fConnProtocol : Fault} := refl
+def fault-sid-server-push-even : evidence {faultSidN ssIdle evRecvPush roleServer 2 ≡ fConnProtocol : Fault} := refl
+def fault-sid-server-send-push-odd : evidence {faultSidN ssIdle evSendPush roleServer 1 ≡ fSend : Fault} := refl
+def fault-sid-server-send-push-even : evidence {faultSidN ssIdle evSendPush roleServer 2 ≡ fNone : Fault} := refl
+def next-sid-server-send-push-even : evidence {nextSidN ssIdle evSendPush roleServer 2 ≡ ssReservedLocal : StreamState} := refl
+def fault-sid-client-send-headers-odd : evidence {faultSidN ssIdle evSendHeaders roleClient 1 ≡ fNone : Fault} := refl
+def next-sid-client-send-headers-odd : evidence {nextSidN ssIdle evSendHeaders roleClient 1 ≡ ssOpen : StreamState} := refl
+def fault-sid-client-send-headers-even : evidence {faultSidN ssIdle evSendHeaders roleClient 2 ≡ fSend : Fault} := refl
+def fault-sid-client-recv-headers-odd : evidence {faultSidN ssIdle evRecvHeaders roleClient 1 ≡ fConnProtocol : Fault} := refl
+def fault-sid-client-recv-push-odd : evidence {faultSidN ssIdle evRecvPush roleClient 1 ≡ fConnProtocol : Fault} := refl
+def fault-sid-client-recv-push-even : evidence {faultSidN ssIdle evRecvPush roleClient 2 ≡ fNone : Fault} := refl
+def next-sid-client-recv-push-even : evidence {nextSidN ssIdle evRecvPush roleClient 2 ≡ ssReservedRemote : StreamState} := refl
+def fault-sid-open-response : evidence {faultSidN ssOpen evSendHeaders roleServer 1 ≡ fNone : Fault} := refl
+def fault-sid-closed-headers-odd : evidence {faultSidN ssClosed evRecvHeaders roleServer 1 ≡ fConnStreamClosed : Fault} := refl
+def fault-sid-closed-headers-even : evidence {faultSidN ssClosed evRecvHeaders roleServer 2 ≡ fConnStreamClosed : Fault} := refl
+
+def implied-server-odd-below : evidence {impliedStateN roleServer 1 3 0 ≡ ssClosed : StreamState} := refl
+def implied-server-odd-eq : evidence {impliedStateN roleServer 3 3 0 ≡ ssClosed : StreamState} := refl
+def implied-server-odd-above : evidence {impliedStateN roleServer 5 3 0 ≡ ssIdle : StreamState} := refl
+def implied-server-even-below : evidence {impliedStateN roleServer 2 3 0 ≡ ssIdle : StreamState} := refl
+def implied-server-even-above : evidence {impliedStateN roleServer 4 3 0 ≡ ssIdle : StreamState} := refl
+def implied-server-zero : evidence {impliedStateN roleServer 0 3 0 ≡ ssIdle : StreamState} := refl
+def implied-server-pushed-below : evidence {impliedStateN roleServer 2 3 4 ≡ ssClosed : StreamState} := refl
+def implied-server-pushed-above : evidence {impliedStateN roleServer 6 3 4 ≡ ssIdle : StreamState} := refl
+def implied-client-odd-below : evidence {impliedStateN roleClient 1 2 3 ≡ ssClosed : StreamState} := refl
+def implied-client-odd-above : evidence {impliedStateN roleClient 5 2 3 ≡ ssIdle : StreamState} := refl
+def implied-client-even-below : evidence {impliedStateN roleClient 2 2 3 ≡ ssClosed : StreamState} := refl
+def implied-client-even-above : evidence {impliedStateN roleClient 4 2 3 ≡ ssIdle : StreamState} := refl

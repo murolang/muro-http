@@ -567,9 +567,9 @@ static void stream_rst(HostH2 *c, H2Stream *s, uint64_t code) {
   if (!s) return;
   drop_src(s);
   if (s->rst_out || c->goaway) return;
-  f = h2_fault(s->st, h2_muro__tag_Event_evSendRst);
+  f = h2_faultSid(s->st, h2_muro__tag_Event_evSendRst, h2_muro__tag_Role_roleServer, s->id);
   if (f == h2_muro__tag_Fault_fNone)
-    s->st = h2_next(s->st, h2_muro__tag_Event_evSendRst);
+    s->st = h2_nextSid(s->st, h2_muro__tag_Event_evSendRst, h2_muro__tag_Role_roleServer, s->id);
   else if (f == h2_muro__tag_Fault_fSend && s->st == h2_muro__tag_StreamState_ssIdle)
     s->st = h2_muro__tag_StreamState_ssClosed;
   s->rst_sent = 1;
@@ -579,10 +579,10 @@ static void stream_rst(HostH2 *c, H2Stream *s, uint64_t code) {
 }
 
 static int apply_event(H2Stream *s, h2_Event ev) {
-  h2_Fault f = h2_fault(s->st, ev);
+  h2_Fault f = h2_faultSid(s->st, ev, h2_muro__tag_Role_roleServer, s->id);
   h2_Class cls;
   if (f == h2_muro__tag_Fault_fNone) {
-    s->st = h2_next(s->st, ev);
+    s->st = h2_nextSid(s->st, ev, h2_muro__tag_Role_roleServer, s->id);
     return 0;
   }
   cls = h2_faultClass(f);
@@ -771,8 +771,7 @@ static h2_StreamState implied_state(HostH2 *c, uint64_t sid, H2Stream **out) {
   H2Stream *s = find_stream(c, sid);
   if (out) *out = s;
   if (s) return s->st;
-  if (sid > c->last_sid) return h2_muro__tag_StreamState_ssIdle;
-  return h2_muro__tag_StreamState_ssClosed;
+  return h2_impliedState(h2_muro__tag_Role_roleServer, sid, c->last_sid, 0);
 }
 
 /* 0 ok, 1 stream error, -1 connection error. */
@@ -788,9 +787,9 @@ static int state_recv(HostH2 *c, uint64_t ty, uint64_t flags, uint64_t sid, H2St
   }
   st = implied_state(c, sid, &s);
   if (out) *out = s;
-  f = h2_fault(st, ev);
+  f = h2_faultSid(st, ev, h2_muro__tag_Role_roleServer, sid);
   if (f == h2_muro__tag_Fault_fNone) {
-    if (s) s->st = h2_next(s->st, ev);
+    if (s) s->st = h2_nextSid(s->st, ev, h2_muro__tag_Role_roleServer, sid);
     return 0;
   }
   if (code) *code = (uint64_t)h2_faultCode(f);
@@ -2208,8 +2207,8 @@ static int send_one(HostH2 *c, H2Stream *s) {
       /* Encode only a block that will be written: the check covers
          both events, since a failed encoding falls back to a bodiless
          500 that ends the stream. */
-      if (h2_fault(s->st, h2_muro__tag_Event_evSendHeaders) != h2_muro__tag_Fault_fNone ||
-          h2_fault(s->st, h2_muro__tag_Event_evSendHeadersEnd) != h2_muro__tag_Fault_fNone) {
+      if (h2_faultSid(s->st, h2_muro__tag_Event_evSendHeaders, h2_muro__tag_Role_roleServer, s->id) != h2_muro__tag_Fault_fNone ||
+          h2_faultSid(s->st, h2_muro__tag_Event_evSendHeadersEnd, h2_muro__tag_Role_roleServer, s->id) != h2_muro__tag_Fault_fNone) {
         drop_src(s);
         s->resp_ready = 0;
         return 0;
@@ -2499,7 +2498,7 @@ static int take_hdr_frag(HostH2 *c, H2Stream *s, uint64_t flags, const uint8_t *
 }
 
 static int refuse_new(HostH2 *c, uint64_t sid, h2_Event ev) {
-  h2_Fault f = h2_fault(implied_state(c, sid, NULL), ev);
+  h2_Fault f = h2_faultSid(implied_state(c, sid, NULL), ev, h2_muro__tag_Role_roleServer, sid);
   if (f == h2_muro__tag_Fault_fNone) return 0;
   if (h2_faultClass(f) == h2_muro__tag_Class_clsConn) {
     goaway(c, (uint64_t)h2_faultCode(f));
@@ -2565,13 +2564,6 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
   uint64_t code = 0;
   H2Stream *s = NULL;
   int st;
-  /* RFC 9113 §5.1.1: only a client-initiated stream (HEADERS) must use
-     an odd id. PRIORITY and the other frames follow the book, which
-     allows an idle even id. */
-  if (ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders && sid != 0 && (sid & 1) == 0) {
-    goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
-    return -1;
-  }
   if (cls == h2_muro__tag_Class_clsConn) {
     goaway(c, (uint64_t)ecode);
     return -1;

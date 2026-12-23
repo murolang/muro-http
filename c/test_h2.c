@@ -1142,6 +1142,134 @@ static void test_stream_scenarios(void) {
 #undef ST
 }
 
+/* ---- 9b. stream identifier parity and role-aware table (§5.1.1, §8.4) -- */
+
+static int ref_sid_kind(uint64_t sid) {
+  if (sid == 0) return h2_muro__tag_SidKind_skNil;
+  return (sid & 1u) ? h2_muro__tag_SidKind_skOdd : h2_muro__tag_SidKind_skEven;
+}
+
+static int ref_peer_sid_ok(int role, int sk) {
+  if (sk == h2_muro__tag_SidKind_skNil) return 0;
+  return role == SRV ? (sk == h2_muro__tag_SidKind_skOdd)
+                     : (sk == h2_muro__tag_SidKind_skEven);
+}
+
+static int ref_local_sid_ok(int role, int sk) {
+  if (sk == h2_muro__tag_SidKind_skNil) return 0;
+  return role == SRV ? (sk == h2_muro__tag_SidKind_skEven)
+                     : (sk == h2_muro__tag_SidKind_skOdd);
+}
+
+static void ref_stream_sid(int s, int kind, int recv, int role, int sk, int *next, int *fault) {
+  int bad = recv ? X_CONN_PROTO : X_SEND;
+  if (sk == h2_muro__tag_SidKind_skNil) {
+    *next = s;
+    *fault = bad;
+    return;
+  }
+  ref_stream(s, kind, recv, next, fault);
+  if (s != S_IDLE || *fault != X_NONE) return;
+  if (kind == V_HDR || kind == V_HDR_END) {
+    int ok = recv ? ref_peer_sid_ok(role, sk) : ref_local_sid_ok(role, sk);
+    if (!ok) { *next = s; *fault = bad; }
+  } else if (kind == V_PUSH) {
+    int ok = recv ? (role == CLI && ref_peer_sid_ok(role, sk))
+                  : (role == SRV && ref_local_sid_ok(role, sk));
+    if (!ok) { *next = s; *fault = bad; }
+  }
+}
+
+static int ref_implied_state(int role, uint64_t sid, uint64_t last_peer, uint64_t last_local) {
+  int sk = ref_sid_kind(sid);
+  if (ref_peer_sid_ok(role, sk))
+    return sid > last_peer ? h2_muro__tag_StreamState_ssIdle : h2_muro__tag_StreamState_ssClosed;
+  if (ref_local_sid_ok(role, sk))
+    return sid > last_local ? h2_muro__tag_StreamState_ssIdle : h2_muro__tag_StreamState_ssClosed;
+  return h2_muro__tag_StreamState_ssIdle;
+}
+
+static void test_stream_sid(void) {
+  static const uint64_t sids[] = {
+    0, 1, 2, 3, 4, 5, 6, 100, 101,
+    0x7ffffffeu, 0x7fffffffu, 0x80000000u, 0xffffffffu, 0xfffffffffffffffeull, 0xffffffffffffffffull
+  };
+  static const int kinds[3] = {
+    h2_muro__tag_SidKind_skNil,
+    h2_muro__tag_SidKind_skOdd,
+    h2_muro__tag_SidKind_skEven
+  };
+  static const uint64_t rep_sid[3] = { 0, 3, 2 };
+  static const uint64_t lasts[] = { 0, 1, 2, 3, 4, 5, 0x7ffffffeu, 0x7fffffffu };
+  unsigned i, j, l;
+  int s, k, recv, role, sk_i, entries = 0;
+
+  /* Parity helpers across small and boundary stream identifiers. */
+  for (i = 0; i <= 64; i++) {
+    int want_sk = ref_sid_kind(i);
+    CHECK((int)h2_sidKind(i) == want_sk, "sidKind(%u)", i);
+    CHECK(h2_peerSidOk(h2_muro__tag_Role_roleServer, i) == (uint8_t)ref_peer_sid_ok(SRV, want_sk), "peerSidOk srv %u", i);
+    CHECK(h2_peerSidOk(h2_muro__tag_Role_roleClient, i) == (uint8_t)ref_peer_sid_ok(CLI, want_sk), "peerSidOk cli %u", i);
+    CHECK(h2_localSidOk(h2_muro__tag_Role_roleServer, i) == (uint8_t)ref_local_sid_ok(SRV, want_sk), "localSidOk srv %u", i);
+    CHECK(h2_localSidOk(h2_muro__tag_Role_roleClient, i) == (uint8_t)ref_local_sid_ok(CLI, want_sk), "localSidOk cli %u", i);
+  }
+  for (i = 0; i < sizeof sids / sizeof sids[0]; i++) {
+    uint64_t sid = sids[i];
+    int want_sk = ref_sid_kind(sid);
+    CHECK((int)h2_sidKind(sid) == want_sk, "sidKind boundary %llu", (unsigned long long)sid);
+    CHECK(h2_peerSidOk(h2_muro__tag_Role_roleServer, sid) == (uint8_t)ref_peer_sid_ok(SRV, want_sk), "peerSidOk srv boundary");
+    CHECK(h2_peerSidOk(h2_muro__tag_Role_roleClient, sid) == (uint8_t)ref_peer_sid_ok(CLI, want_sk), "peerSidOk cli boundary");
+    CHECK(h2_localSidOk(h2_muro__tag_Role_roleServer, sid) == (uint8_t)ref_local_sid_ok(SRV, want_sk), "localSidOk srv boundary");
+    CHECK(h2_localSidOk(h2_muro__tag_Role_roleClient, sid) == (uint8_t)ref_local_sid_ok(CLI, want_sk), "localSidOk cli boundary");
+  }
+
+  /* Exhaustive 7 states x 16 events x 2 roles x 3 SidKinds = 672 combinations. */
+  for (s = 0; s < 7; s++)
+    for (recv = 1; recv >= 0; recv--)
+      for (k = 0; k < 8; k++)
+        for (role = 0; role < 2; role++) {
+          h2_Role rtag = role == SRV ? h2_muro__tag_Role_roleServer : h2_muro__tag_Role_roleClient;
+          for (sk_i = 0; sk_i < 3; sk_i++) {
+            int nx, fx;
+            h2_StreamState st_t = (h2_StreamState)state_tag(s);
+            h2_Event ev_t = (h2_Event)ev_of(k, recv);
+            h2_SidKind sk_t = (h2_SidKind)kinds[sk_i];
+            h2_Fault got_fk = h2_faultKind(st_t, ev_t, rtag, sk_t);
+            h2_StreamState got_nk = h2_nextKind(st_t, ev_t, rtag, sk_t);
+            h2_Fault got_fs = h2_faultSid(st_t, ev_t, rtag, rep_sid[sk_i]);
+            h2_StreamState got_ns = h2_nextSid(st_t, ev_t, rtag, rep_sid[sk_i]);
+            ref_stream_sid(s, k, recv, role, kinds[sk_i], &nx, &fx);
+            entries++;
+            CHECK((int)got_fk == fault_tag(fx), "faultKind s=%d ev=%d r=%d sk=%d: got %d want %d",
+                  s, ev_of(k, recv), role, sk_i, (int)got_fk, fault_tag(fx));
+            CHECK((int)got_nk == state_tag(nx), "nextKind s=%d ev=%d r=%d sk=%d: got %d want %d",
+                  s, ev_of(k, recv), role, sk_i, (int)got_nk, state_tag(nx));
+            CHECK(got_fs == got_fk && got_ns == got_nk, "faultSid/nextSid match Kind");
+            if (fx != X_NONE) CHECK((int)got_nk == state_tag(s), "refused keeps state (kind)");
+            CHECK(rank_of(nx) >= rank_of(s), "monotone rank (kind)");
+            if (recv) CHECK(fx != X_SEND, "recv never fSend (kind)");
+            else CHECK(fx == X_NONE || fx == X_SEND, "send only fNone/fSend (kind)");
+            if (s == S_CLOSED) CHECK(nx == S_CLOSED, "closed absorbs (kind)");
+            if (sk_i == 0) CHECK(fx != X_NONE && nx == s, "sid 0 always refused");
+            if (k == V_PRIO && sk_i != 0) CHECK(fx == X_NONE && nx == s, "PRIORITY ok on nonzero sid");
+          }
+        }
+  CHECK(entries == 672, "672 role+sid table entries (%d)", entries);
+
+  /* impliedState over both roles and boundary combinations. */
+  for (role = 0; role < 2; role++) {
+    h2_Role rtag = role == SRV ? h2_muro__tag_Role_roleServer : h2_muro__tag_Role_roleClient;
+    for (i = 0; i < sizeof sids / sizeof sids[0]; i++)
+      for (j = 0; j < sizeof lasts / sizeof lasts[0]; j++)
+        for (l = 0; l < sizeof lasts / sizeof lasts[0]; l++) {
+          h2_StreamState got = h2_impliedState(rtag, sids[i], lasts[j], lasts[l]);
+          int want = ref_implied_state(role, sids[i], lasts[j], lasts[l]);
+          CHECK((int)got == want, "impliedState r=%d sid=%llu lp=%llu ll=%llu",
+                role, (unsigned long long)sids[i], (unsigned long long)lasts[j], (unsigned long long)lasts[l]);
+        }
+  }
+}
+
 int main(void) {
   muro_http_reset();
   test_preface();
@@ -1153,6 +1281,7 @@ int main(void) {
   test_continuation();
   test_phase();
   test_stream_table();
+  test_stream_sid();
   test_stream_scenarios();
   test_random();
   /* The book's functions take and return machine words and enums: no call allocates. */

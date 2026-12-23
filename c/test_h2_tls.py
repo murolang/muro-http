@@ -871,6 +871,18 @@ def test_headers_even_sid(port):
         conn.s.close()
 
 
+def test_headers_even_after_odd(port):
+    conn = open_h2(port, headers(3, req_block(2, b"/"), end_stream=True))
+    try:
+        expect_response(conn, 3, 200, b"hello\n")
+        conn.send(headers(2, req_block(2, b"/"), end_stream=True))
+        ok = conn.until(lambda: conn.goaway is not None, 3)
+        if not ok or conn.goaway != (3, 1):
+            raise Fail("goaway %s" % (conn.goaway,))
+    finally:
+        conn.s.close()
+
+
 def test_body_over_max(tls_bin, cert, key):
     srv = Srv(tls_bin, ["--tls-cert", cert, "--tls-key", key, "--max-body", "8"])
     try:
@@ -1064,6 +1076,7 @@ def main():
         check("h2-trailers-end-stream", lambda: test_trailers_need_end_stream(port))
         check("h2-priority-even-sid", lambda: test_priority_even_sid(port))
         check("h2-headers-even-sid", lambda: test_headers_even_sid(port))
+        check("h2-headers-even-after-odd", lambda: test_headers_even_after_odd(port))
         check("h2-body-over-max", lambda: test_body_over_max(tls_bin, cert, key))
         check("h2-max-concurrent", lambda: test_max_concurrent(port))
         for n in (1, 4, 32, 256):
