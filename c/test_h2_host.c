@@ -2844,12 +2844,101 @@ static void test_recv_window_policy(void) {
   }
 }
 
+/* RFC 9113 §6.5.2 & §10.5.1: server advertises SETTINGS_MAX_HEADER_LIST_SIZE
+   (id 6) == h2_defaultMaxHeaderBlock() (65536), accepts an assembled header
+   block of exact size 65536 across HEADERS + CONTINUATION (plus empty
+   CONTINUATION), and rejects 65537 octets with GOAWAY ENHANCE_YOUR_CALM (11). */
+static void test_header_block_cap(void) {
+  static uint8_t blk[65536];
+  uint8_t b[20000];
+  size_t n, pn = 0;
+  const uint8_t *p;
+  HostH2 *c;
+
+  /* 1. Initial SETTINGS advertises SETTINGS_MAX_HEADER_LIST_SIZE == 65536. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "hdr cap alloc settings");
+  if (c) {
+    p = host_h2_pending(c, &pn);
+    CHECK(p && settings_value(p, pn, 6) == 65536,
+          "advertised SETTINGS_MAX_HEADER_LIST_SIZE %ld want 65536",
+          p ? settings_value(p, pn, 6) : -1);
+    host_h2_free(c);
+  }
+
+  /* Build a valid 65536-byte HPACK block: GET / (3 bytes: 0x82, 0x86, 0x84)
+     plus literal without indexing: name "x" (0x00, 0x01, 'x') + value length
+     65527 (7-bit prefix int: 0x7f, 0xf8, 0xff, 0x03 -> 127 + 120 + 127*128 + 3*16384 = 65527)
+     + 65527 'a' bytes. Total = 3 + 3 + 4 + 65527? Wait: 3+3+4 = 10 -> 65526 'a' bytes!
+     65526 - 127 = 65399 = 0xFF77 = (0x77) + (0x7E << 7) + (0x03 << 14):
+     127 + 119 + 126*128 + 3*16384 = 127 + 119 + 16128 + 49152 = 65526! */
+  blk[0] = 0x82; /* :method GET */
+  blk[1] = 0x86; /* :scheme http */
+  blk[2] = 0x84; /* :path / */
+  blk[3] = 0x00; /* literal without indexing, new name */
+  blk[4] = 0x01; /* name len 1 */
+  blk[5] = 'x';
+  blk[6] = 0x7f; /* value len = 127 + 65399 = 65526 */
+  blk[7] = 0xf7; /* 0x77 | 0x80 */
+  blk[8] = 0xfe; /* 0x7e | 0x80 */
+  blk[9] = 0x03; /* 3 << 14 = 49152 */
+  memset(blk + 10, 'a', 65526);
+
+  /* 2. Exact 65536 octets across HEADERS (16384) + 3 CONTINUATION (16384 each)
+     + empty CONTINUATION(END_HEADERS) -> accepted and served 200. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "hdr cap alloc exact");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "hdr cap exact preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+
+    n = put_frame(b, sizeof b, 1, 0x01, 1, blk, 16384);
+    CHECK(host_h2_input(c, b, n) == 0, "hdr cap exact frag 0");
+    for (size_t off = 16384; off < 65536; off += 16384) {
+      n = put_frame(b, sizeof b, 9, 0x00, 1, blk + off, 16384);
+      CHECK(host_h2_input(c, b, n) == 0, "hdr cap exact frag %zu", off);
+    }
+    /* Empty CONTINUATION with END_HEADERS at exact 65536 -> allowed. */
+    n = put_frame(b, sizeof b, 9, 0x04, 1, NULL, 0);
+    CHECK(host_h2_input(c, b, n) == 0, "hdr cap exact end ok");
+    CHECK(!host_h2_closing(c), "hdr cap exact stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 1) && rst_code(p, pn, 1) < 0, "hdr cap exact served");
+    host_h2_free(c);
+  }
+
+  /* 3. 65537 octets (1 byte past defaultMaxHeaderBlock) -> GOAWAY ENHANCE_YOUR_CALM (11). */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "hdr cap alloc over");
+  if (c) {
+    uint8_t one = 'z';
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "hdr cap over preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+
+    n = put_frame(b, sizeof b, 1, 0x01, 1, blk, 16384);
+    CHECK(host_h2_input(c, b, n) == 0, "hdr cap over frag 0");
+    for (size_t off = 16384; off < 65536; off += 16384) {
+      n = put_frame(b, sizeof b, 9, 0x00, 1, blk + off, 16384);
+      CHECK(host_h2_input(c, b, n) == 0, "hdr cap over frag %zu", off);
+    }
+    n = put_frame(b, sizeof b, 9, 0x04, 1, &one, 1);
+    CHECK(host_h2_input(c, b, n) < 0, "hdr cap 65537 rejected");
+    expect_goaway_code(c, 11, "hdr cap 65537 ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+}
+
 int main(void) {
   test_first_frame_settings();
   test_even_stream_id();
   test_streams_concurrency_edge_cases();
   test_trailer_end_stream();
   test_recv_window_policy();
+  test_header_block_cap();
   test_dyn_decode_oom();
   test_dyn_encode_oom();
   test_body_oom();

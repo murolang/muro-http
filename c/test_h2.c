@@ -1670,6 +1670,50 @@ static void test_stream_concurrency(void) {
   CHECK(entries == 1344, "1344 concurrency table entries (%d)", entries);
 }
 
+static void test_header_block_cap(void) {
+  static const uint64_t vals[] = {
+    0, 1, 2, 16383, 16384, 16385, 49152, 65535, 65536, 65537,
+    UINT64_MAX - 65536, UINT64_MAX - 1, UINT64_MAX
+  };
+  size_t nv = sizeof(vals) / sizeof(vals[0]);
+  CHECK(h2_defaultMaxHeaderBlock() == 65536, "defaultMaxHeaderBlock == 65536");
+  CHECK(h2_setHeaderTable() == 1 && h2_setMaxHeaderList() == 6, "settings 1 and 6");
+  CHECK(h2_codeEnhanceCalm() == E_CALM, "codeEnhanceCalm == 11");
+  for (size_t i = 0; i < nv; i++) {
+    for (size_t j = 0; j < nv; j++) {
+      for (size_t k = 0; k < nv; k++) {
+        uint64_t have = vals[i], frag = vals[j], limit = vals[k];
+        int over = have > limit || frag > limit - have;
+        h2_Verdict v = h2_checkHeaderBlock(have, frag, limit);
+        h2_Class want_c = over ? h2_muro__tag_Class_clsConn : h2_muro__tag_Class_clsOk;
+        h2_ErrCode want_e = over ? h2_muro__tag_ErrCode_enhanceYourCalm : h2_muro__tag_ErrCode_noError;
+        CHECK(h2_classOf(v) == want_c && h2_codeOf(v) == want_e,
+              "checkHeaderBlock(%llu,%llu,%llu): got %d/%d want %d/%d",
+              (unsigned long long)have, (unsigned long long)frag, (unsigned long long)limit,
+              (int)h2_classOf(v), (int)h2_codeOf(v), (int)want_c, (int)want_e);
+      }
+      h2_Verdict vd = h2_checkHeaderBlockDefault(vals[i], vals[j]);
+      h2_Verdict vx = h2_checkHeaderBlock(vals[i], vals[j], 65536);
+      CHECK(h2_classOf(vd) == h2_classOf(vx) && h2_codeOf(vd) == h2_codeOf(vx),
+            "checkHeaderBlockDefault matches 65536");
+    }
+  }
+  uint64_t s = 0x517cc1b727220a95ULL;
+  for (int i = 0; i < 100000; i++) {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    uint64_t have = (i & 3) == 0 ? s : s % 100000;
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    uint64_t frag = (i & 7) == 0 ? s : s % 100000;
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    uint64_t limit = (i & 3) == 0 ? 65536 : ((i & 7) == 1 ? s : s % 100000);
+    int over = have > limit || frag > limit - have;
+    h2_Verdict v = h2_checkHeaderBlock(have, frag, limit);
+    CHECK(h2_classOf(v) == (over ? h2_muro__tag_Class_clsConn : h2_muro__tag_Class_clsOk) &&
+          h2_codeOf(v) == (over ? h2_muro__tag_ErrCode_enhanceYourCalm : h2_muro__tag_ErrCode_noError),
+          "random checkHeaderBlock");
+  }
+}
+
 int main(void) {
   muro_http_reset();
   test_preface();
@@ -1681,6 +1725,7 @@ int main(void) {
   test_prefixes();
   test_continuation();
   test_phase();
+  test_header_block_cap();
   test_stream_table();
   test_stream_sid();
   test_stream_concurrency();

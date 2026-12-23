@@ -251,6 +251,7 @@ def has : run Π (+ flags : U64) → Π (+ bit : U64) → WBool :=
 def prefaceLen : run U64 := toU64 24
 def headerLen : run U64 := toU64 9
 def defaultMaxFrame : run U64 := toU64 16384
+def defaultMaxHeaderBlock : run U64 := toU64 65536
 def maxFrameCeil : run U64 := toU64 16777215
 def maxWindow : run U64 := toU64 2147483647
 def sidMask : run U64 := toU64 2147483647
@@ -262,15 +263,18 @@ def flagEndHeaders : run U64 := toU64 4
 def flagPadded : run U64 := toU64 8
 def flagPriority : run U64 := toU64 32
 
+def setHeaderTable : run U64 := toU64 1
 def setEnablePush : run U64 := toU64 2
 def setMaxConcurrent : run U64 := toU64 3
 def setInitialWindow : run U64 := toU64 4
 def setMaxFrame : run U64 := toU64 5
+def setMaxHeaderList : run U64 := toU64 6
 
 def codeProtocol : run U64 := toU64 1
 def codeFlow : run U64 := toU64 3
 def codeStreamClosed : run U64 := toU64 5
 def codeFrameLen : run U64 := toU64 6
+def codeEnhanceCalm : run U64 := toU64 11
 
 -- Connection preface (§3.4).
 
@@ -1056,6 +1060,31 @@ def checkFrame : run Π (+ f : Slice) → Π (+ maxFrame : U64) → Π (+ role :
   λ (+ f : Slice) → λ (+ maxFrame : U64) → λ (+ role : Role) → λ (+ expect : U64) →
     checkFramePhase f maxFrame role expect cpReady
 
+-- Assembled header-block size cap (HEADERS + CONTINUATION fragments,
+-- RFC 9113 §6.5.2, §10.5.1). Exceeding limit is a connection error of
+-- type ENHANCE_YOUR_CALM (GOAWAY 11) because dropping an incomplete or
+-- un-decoded block would desynchronize HPACK (§4.3).
+def hdrBlockOver : run Π (+ have : U64) → Π (+ frag : U64) → Π (+ limit : U64) → WBool :=
+  λ (+ have : U64) → λ (+ frag : U64) → λ (+ limit : U64) →
+    wor (lti limit have) (lti (subi limit have) frag)
+
+def hdrBlockPick : run Π (+ over : WBool) → Verdict :=
+  λ (+ over : WBool) →
+    match over motive (λ _ → Verdict)
+      | wtrue => verdict (toU64 4) codeEnhanceCalm
+      | wfalse => verdict (toU64 0) (toU64 0)
+
+-- Check whether appending frag octets to an assembled header block of
+-- have octets stays within limit (no U64 wraparound).
+def checkHeaderBlock : run Π (+ have : U64) → Π (+ frag : U64) → Π (+ limit : U64) → Verdict :=
+  λ (+ have : U64) → λ (+ frag : U64) → λ (+ limit : U64) →
+    hdrBlockPick (hdrBlockOver have frag limit)
+
+-- checkHeaderBlock at defaultMaxHeaderBlock (65536 octets).
+def checkHeaderBlockDefault : run Π (+ have : U64) → Π (+ frag : U64) → Verdict :=
+  λ (+ have : U64) → λ (+ frag : U64) →
+    checkHeaderBlock have frag defaultMaxHeaderBlock
+
 -- The stream whose field block is still open after this frame, or 0.
 -- HEADERS and PUSH_PROMISE without END_HEADERS open one; CONTINUATION
 -- with END_HEADERS closes it. Call it only on a frame checkFrame took.
@@ -1175,6 +1204,22 @@ def classAtPhase : run Π (+ f : Slice) → Π (+ role : Role) → Π (+ phase :
 def codeAtPhase : run Π (+ f : Slice) → Π (+ role : Role) → Π (+ phase : ConnPhase) → ErrCode :=
   λ (+ f : Slice) → λ (+ role : Role) → λ (+ phase : ConnPhase) →
     frameCodePhase f defaultMaxFrame role (toU64 0) phase
+
+def hdrBlockClass : run Π (+ have : Nat) → Π (+ frag : Nat) → Π (+ limit : Nat) → Class :=
+  λ (+ have : Nat) → λ (+ frag : Nat) → λ (+ limit : Nat) →
+    classOf (checkHeaderBlock (toU64 have) (toU64 frag) (toU64 limit))
+
+def hdrBlockCode : run Π (+ have : Nat) → Π (+ frag : Nat) → Π (+ limit : Nat) → ErrCode :=
+  λ (+ have : Nat) → λ (+ frag : Nat) → λ (+ limit : Nat) →
+    codeOf (checkHeaderBlock (toU64 have) (toU64 frag) (toU64 limit))
+
+def hdrBlockClassDefault : run Π (+ have : Nat) → Π (+ frag : Nat) → Class :=
+  λ (+ have : Nat) → λ (+ frag : Nat) →
+    classOf (checkHeaderBlockDefault (toU64 have) (toU64 frag))
+
+def hdrBlockCodeDefault : run Π (+ have : Nat) → Π (+ frag : Nat) → ErrCode :=
+  λ (+ have : Nat) → λ (+ frag : Nat) →
+    codeOf (checkHeaderBlockDefault (toU64 have) (toU64 frag))
 
 def nextPhaseN : run Π (+ phase : ConnPhase) → Π (+ ty : Nat) → Π (+ flags : Nat) → ConnPhase :=
   λ (+ phase : ConnPhase) → λ (+ ty : Nat) → λ (+ flags : Nat) →
@@ -2716,6 +2761,41 @@ def server-idle-odd-headers-end-half-closed : evidence {nextKind ssIdle evRecvHe
 def client-idle-odd-headers-refused : evidence {faultKind ssIdle evRecvHeaders roleClient skOdd ≡ fConnProtocol : Fault} := refl
 def client-idle-odd-headers-end-refused : evidence {faultKind ssIdle evRecvHeadersEnd roleClient skOdd ≡ fConnProtocol : Fault} := refl
 
+-- Assembled header-block cap properties (§6.5.2, §10.5.1).
+
+def hdr-block-default-agrees : evidence Π (have : U64) → Π (frag : U64) → {checkHeaderBlockDefault have frag ≡ checkHeaderBlock have frag defaultMaxHeaderBlock : Verdict} :=
+  λ (have : U64) → λ (frag : U64) → refl
+
+def hdr-block-over-have : evidence Π (have : U64) → Π (frag : U64) → Π (limit : U64) → Π (h : {lti limit have ≡ wtrue : WBool}) → {checkHeaderBlock have frag limit ≡ verdict (toU64 4) codeEnhanceCalm : Verdict} :=
+  λ (have : U64) → λ (frag : U64) → λ (limit : U64) → λ (h : {lti limit have ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {hdrBlockPick (wor z (lti (subi limit have) frag)) ≡ verdict (toU64 4) codeEnhanceCalm : Verdict}) in refl
+
+def hdr-block-over-frag : evidence Π (have : U64) → Π (frag : U64) → Π (limit : U64) → Π (h1 : {lti limit have ≡ wfalse : WBool}) → Π (h2 : {lti (subi limit have) frag ≡ wtrue : WBool}) → {checkHeaderBlock have frag limit ≡ verdict (toU64 4) codeEnhanceCalm : Verdict} :=
+  λ (have : U64) → λ (frag : U64) → λ (limit : U64) → λ (h1 : {lti limit have ≡ wfalse : WBool}) → λ (h2 : {lti (subi limit have) frag ≡ wtrue : WBool}) →
+    rewrite h1 motive (λ z → {hdrBlockPick (wor z (lti (subi limit have) frag)) ≡ verdict (toU64 4) codeEnhanceCalm : Verdict}) in
+      rewrite h2 motive (λ y → {hdrBlockPick (wor wfalse y) ≡ verdict (toU64 4) codeEnhanceCalm : Verdict}) in refl
+
+def hdr-block-within : evidence Π (have : U64) → Π (frag : U64) → Π (limit : U64) → Π (h1 : {lti limit have ≡ wfalse : WBool}) → Π (h2 : {lti (subi limit have) frag ≡ wfalse : WBool}) → {checkHeaderBlock have frag limit ≡ verdict (toU64 0) (toU64 0) : Verdict} :=
+  λ (have : U64) → λ (frag : U64) → λ (limit : U64) → λ (h1 : {lti limit have ≡ wfalse : WBool}) → λ (h2 : {lti (subi limit have) frag ≡ wfalse : WBool}) →
+    rewrite h1 motive (λ z → {hdrBlockPick (wor z (lti (subi limit have) frag)) ≡ verdict (toU64 0) (toU64 0) : Verdict}) in
+      rewrite h2 motive (λ y → {hdrBlockPick (wor wfalse y) ≡ verdict (toU64 0) (toU64 0) : Verdict}) in refl
+
+def hdr-block-over-class : evidence Π (have : U64) → Π (frag : U64) → Π (limit : U64) → Π (h : {hdrBlockOver have frag limit ≡ wtrue : WBool}) → {classOf (checkHeaderBlock have frag limit) ≡ clsConn : Class} :=
+  λ (have : U64) → λ (frag : U64) → λ (limit : U64) → λ (h : {hdrBlockOver have frag limit ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {classOf (hdrBlockPick z) ≡ clsConn : Class}) in refl
+
+def hdr-block-over-code : evidence Π (have : U64) → Π (frag : U64) → Π (limit : U64) → Π (h : {hdrBlockOver have frag limit ≡ wtrue : WBool}) → {codeOf (checkHeaderBlock have frag limit) ≡ enhanceYourCalm : ErrCode} :=
+  λ (have : U64) → λ (frag : U64) → λ (limit : U64) → λ (h : {hdrBlockOver have frag limit ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {codeOf (hdrBlockPick z) ≡ enhanceYourCalm : ErrCode}) in refl
+
+def hdr-block-ok-class : evidence Π (have : U64) → Π (frag : U64) → Π (limit : U64) → Π (h : {hdrBlockOver have frag limit ≡ wfalse : WBool}) → {classOf (checkHeaderBlock have frag limit) ≡ clsOk : Class} :=
+  λ (have : U64) → λ (frag : U64) → λ (limit : U64) → λ (h : {hdrBlockOver have frag limit ≡ wfalse : WBool}) →
+    rewrite h motive (λ z → {classOf (hdrBlockPick z) ≡ clsOk : Class}) in refl
+
+def hdr-block-ok-code : evidence Π (have : U64) → Π (frag : U64) → Π (limit : U64) → Π (h : {hdrBlockOver have frag limit ≡ wfalse : WBool}) → {codeOf (checkHeaderBlock have frag limit) ≡ noError : ErrCode} :=
+  λ (have : U64) → λ (frag : U64) → λ (limit : U64) → λ (h : {hdrBlockOver have frag limit ≡ wfalse : WBool}) →
+    rewrite h motive (λ z → {codeOf (hdrBlockPick z) ≡ noError : ErrCode}) in refl
+
 -- Stream concurrency and SETTINGS_MAX_CONCURRENT_STREAMS properties (§5.1.2).
 
 def cap-room-id : evidence Π (f : Fault) → Π (opens : WBool) → Π (recv : WBool) → {capFault f opens capRoom recv ≡ f : Fault} :=
@@ -3713,3 +3793,21 @@ def classify-wait-double-sp-partial : evidence {classifyPreface b"BAD  " ≡ ope
 def classify-wait-binary-partial : evidence {classifyPreface b"\x00\x01\x02" ≡ openWait : OpenAct} := refl
 def classify-wait-foo-http20 : evidence {classifyPreface b"FOO * HTTP/2.0" ≡ openWait : OpenAct} := refl
 def classify-wait-kmp-hhttp20 : evidence {classifyPreface b"FOO * HHTTP/2.0" ≡ openWait : OpenAct} := refl
+
+-- Assembled header-block size cap (§6.5.2, §10.5.1).
+def hdr-block-empty-ok : evidence {hdrBlockClassDefault 0 0 ≡ clsOk : Class} := refl
+def hdr-block-empty-code : evidence {hdrBlockCodeDefault 0 0 ≡ noError : ErrCode} := refl
+def hdr-block-at-default-ok : evidence {hdrBlockClassDefault 0 65536 ≡ clsOk : Class} := refl
+def hdr-block-split-exact-ok : evidence {hdrBlockClassDefault 49152 16384 ≡ clsOk : Class} := refl
+def hdr-block-at-default-empty-cont-ok : evidence {hdrBlockClassDefault 65536 0 ≡ clsOk : Class} := refl
+def hdr-block-over-default-one : evidence {hdrBlockClassDefault 0 65537 ≡ clsConn : Class} := refl
+def hdr-block-over-default-code : evidence {hdrBlockCodeDefault 0 65537 ≡ enhanceYourCalm : ErrCode} := refl
+def hdr-block-cont-over-default : evidence {hdrBlockClassDefault 65536 1 ≡ clsConn : Class} := refl
+def hdr-block-cont-over-code : evidence {hdrBlockCodeDefault 65536 1 ≡ enhanceYourCalm : ErrCode} := refl
+def hdr-block-split-over-default : evidence {hdrBlockClassDefault 49153 16384 ≡ clsConn : Class} := refl
+def hdr-block-have-over-empty : evidence {hdrBlockClassDefault 65537 0 ≡ clsConn : Class} := refl
+def hdr-block-custom-exact : evidence {hdrBlockClass 100 50 150 ≡ clsOk : Class} := refl
+def hdr-block-custom-over : evidence {hdrBlockClass 100 51 150 ≡ clsConn : Class} := refl
+def hdr-block-custom-over-code : evidence {hdrBlockCode 100 51 150 ≡ enhanceYourCalm : ErrCode} := refl
+def hdr-block-zero-limit-empty : evidence {hdrBlockClass 0 0 0 ≡ clsOk : Class} := refl
+def hdr-block-zero-limit-one : evidence {hdrBlockClass 0 1 0 ≡ clsConn : Class} := refl
