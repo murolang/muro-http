@@ -947,21 +947,27 @@ def test_header_table_cap(port):
 
 
 def test_recv_window_policy(tls_bin, cert, key):
-    """--max-body sizes SETTINGS_INITIAL_WINDOW_SIZE and conn raise, and
-    holds connection credit until request bodies are released."""
+    """--max-body sizes SETTINGS_INITIAL_WINDOW_SIZE and conn raise with
+    16 KiB headroom, holds connection credit until release, rejects
+    content-length > max-body at HEADERS and max-body + 1 DATA with
+    413 + RST_STREAM(NO_ERROR) without stalling, and refuses concurrent
+    uploads past the connection body budget with REFUSED_STREAM."""
     limit = 100000
+    win = limit + 16384
     srv = Srv(tls_bin, ["--tls-cert", cert, "--tls-key", key, "--max-body", str(limit)])
     try:
         conn = open_h2(srv.port, settings([(4, 200000)]) + window_update(0, 200000))
         try:
-            if not conn.until(lambda: conn.saw_settings and conn.conn_wu >= limit - 65535, 3):
+            if not conn.until(lambda: conn.saw_settings and conn.conn_wu >= win - 65535, 3):
                 raise Fail("settings %s conn_wu %d" % (conn.server_settings, conn.conn_wu))
-            if conn.server_settings.get(4) != limit:
-                raise Fail("advertised initial window %s want %d" % (conn.server_settings.get(4), limit))
-            if conn.conn_wu != limit - 65535:
-                raise Fail("initial conn_wu %d want %d" % (conn.conn_wu, limit - 65535))
+            if conn.server_settings.get(4) != win:
+                raise Fail("advertised initial window %s want %d" % (conn.server_settings.get(4), win))
+            if conn.conn_wu != win - 65535:
+                raise Fail("initial conn_wu %d want %d" % (conn.conn_wu, win - 65535))
             base_wu = conn.conn_wu
-            # Hold 60000 on stream 1 and 40000 on stream 3 (= limit 100000).
+
+            # 1. Hold 60000 on stream 1 and 40000 on stream 3 (= budget 100000).
+            # Stream 1 finishes -> releases 60000 -> stream 3 finishes cleanly.
             body1 = b"a" * 60000
             body3a = b"b" * 40000
             body3b = b"c" * 10000
@@ -971,17 +977,50 @@ def test_recv_window_policy(tls_bin, cert, key):
             wire += headers(3, req_block(3, b"/echo"), end_stream=False)
             for off in range(0, len(body3a), 16384):
                 wire += data_frame(3, body3a[off : off + 16384], end_stream=False)
-            # Finish stream 1 with empty DATA+END_STREAM at window 0 -> releases 60000.
             wire += data_frame(1, b"", end_stream=True)
             conn.send(wire)
             expect_response(conn, 1, 200, body1)
             if not conn.until(lambda: conn.conn_wu >= base_wu + len(body1), 3):
                 raise Fail("conn_wu after stream 1 %d want %d" % (conn.conn_wu, base_wu + len(body1)))
-            # Stream 3 now has credit to send remaining 10000 bytes + END_STREAM.
             conn.send(data_frame(3, body3b, end_stream=True))
             expect_response(conn, 3, 200, body3a + body3b)
             if not conn.until(lambda: conn.conn_wu == base_wu + len(body1) + len(body3a) + len(body3b), 3):
-                raise Fail("final conn_wu %d" % conn.conn_wu)
+                raise Fail("conn_wu after stream 3 %d" % conn.conn_wu)
+
+            # 2. Upload max_body + 1 (100001) without content-length or END_STREAM:
+            # 16 KiB headroom lets the overflowing frame arrive -> 413 + RST_STREAM(NO_ERROR).
+            over = b"x" * (limit + 1)
+            wire = headers(5, req_block(3, b"/echo"), end_stream=False)
+            for off in range(0, len(over), 16384):
+                wire += data_frame(5, over[off : off + 16384], end_stream=False)
+            conn.send(wire)
+            expect_response(conn, 5, 413, b"")
+            if not conn.until(lambda: conn.stream(5)["rst"] == 0, 3):
+                raise Fail("stream 5 rst %s want 0 (NO_ERROR)" % (conn.stream(5)["rst"],))
+
+            # 3. HEADERS with content-length > max_body (no END_STREAM) -> immediate
+            # 413 + RST_STREAM(NO_ERROR) before any DATA is sent.
+            cl_hdr = req_block(3, b"/echo") + enc_lit_name(b"content-length", str(limit + 1).encode())
+            conn.send(headers(7, cl_hdr, end_stream=False))
+            expect_response(conn, 7, 413, b"")
+            if not conn.until(lambda: conn.stream(7)["rst"] == 0, 3):
+                raise Fail("stream 7 rst %s want 0 (NO_ERROR)" % (conn.stream(7)["rst"],))
+
+            # 4. Concurrent streams exceeding connection body budget (100000):
+            # stream 9 holds 60000, stream 11 holds 40000 then sends 1000 more ->
+            # stream 11 gets REFUSED_STREAM (7) and releases 40000, stream 9 finishes 200.
+            wire = headers(9, req_block(3, b"/echo"), end_stream=False)
+            for off in range(0, 60000, 16384):
+                wire += data_frame(9, body1[off : off + 16384], end_stream=False)
+            wire += headers(11, req_block(3, b"/echo"), end_stream=False)
+            for off in range(0, 40000, 16384):
+                wire += data_frame(11, body3a[off : off + 16384], end_stream=False)
+            wire += data_frame(11, b"z" * 1000, end_stream=False)
+            conn.send(wire)
+            if not conn.until(lambda: conn.stream(11)["rst"] == 7, 3):
+                raise Fail("stream 11 rst %s want 7 (REFUSED_STREAM)" % (conn.stream(11)["rst"],))
+            conn.send(data_frame(9, b"", end_stream=True))
+            expect_response(conn, 9, 200, body1)
             if conn.goaway:
                 raise Fail("goaway %s" % (conn.goaway,))
         finally:

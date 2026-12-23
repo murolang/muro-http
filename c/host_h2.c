@@ -172,6 +172,7 @@ struct HostH2 {
   uint64_t peer_init_window;
   uint64_t recv_init_window;
   int64_t send_conn, recv_conn;
+  uint64_t recv_held_total;
   H2Dyn dec, enc;
   /* Encoder size the peer last saw (enc_ack) and the smallest
      SETTINGS_HEADER_TABLE_SIZE since then (enc_min). enc_sync means
@@ -569,24 +570,32 @@ static int emit_wu(HostH2 *c, uint64_t sid, uint64_t incr) {
    connection window through h2sem_recvRelease. Idempotent. */
 static void release_req_body(HostH2 *c, H2Stream *s) {
   h2sem_RecvRel rel;
+  uint64_t old_held;
   if (!s) return;
   free(s->req_body);
   s->req_body = NULL;
   s->req_len = 0;
   s->req_cap = 0;
-  if (!s->recv_held) return;
+  old_held = s->recv_held;
+  if (!old_held) return;
   if (c->goaway) {
+    c->recv_held_total = c->recv_held_total >= old_held ? c->recv_held_total - old_held : 0;
     s->recv_held = 0;
     return;
   }
-  rel = h2sem_recvRelease(c->recv_conn, s->recv_held);
+  rel = h2sem_recvRelease(c->recv_conn, old_held);
   if (h2sem_rrelClass(rel) == h2sem_clsConnW()) {
     goaway(c, h2sem_rrelCode(rel));
+    c->recv_held_total = c->recv_held_total >= old_held ? c->recv_held_total - old_held : 0;
     s->recv_held = 0;
     return;
   }
   c->recv_conn = h2sem_rrelConn(rel);
   s->recv_held = h2sem_rrelHeld(rel);
+  if (old_held >= s->recv_held) {
+    uint64_t released = old_held - s->recv_held;
+    c->recv_held_total = c->recv_held_total >= released ? c->recv_held_total - released : 0;
+  }
   (void)emit_wu(c, 0, h2sem_rrelWu(rel));
 }
 
@@ -1180,6 +1189,8 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
   return 0;
 }
 
+static int reject_too_large(HostH2 *c, H2Stream *s);
+
 static int finish_block(HostH2 *c, H2Stream *s) {
   int drop;
   int trailer;
@@ -1198,6 +1209,11 @@ static int finish_block(HostH2 *c, H2Stream *s) {
   clear_hdr(s);
   s->block_drop = 0;
   if (rc < 0 || c->goaway || s->rst_sent || drop) return rc < 0 ? rc : 0;
+  if (!trailer && !s->discard && !s->responded &&
+      h2sem_bodyHeaderAdmit(s->has_len, s->length, c->max_body, (uint64_t)s->hdr_es) ==
+          h2sem_muro__tag_BodyAdmit_baTooLarge) {
+    return reject_too_large(c, s);
+  }
   if (s->hdr_es) {
     uint64_t fin;
     s->end_recv = 1;
@@ -2429,6 +2445,27 @@ static int append_body(HostH2 *c, H2Stream *s, const uint8_t *p, size_t n) {
   return 0;
 }
 
+/* Reject an oversized request body with 413, drop any held body bytes,
+   emit the 413 response now, and if the client half is still open send
+   RST_STREAM(NO_ERROR) (RFC 9113 §8.1) so the stream closes and its
+   slot is freed immediately. */
+static int reject_too_large(HostH2 *c, H2Stream *s) {
+  s->discard = 1;
+  release_req_body(c, s);
+  if (c->goaway) return -1;
+  if (queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  if (c->goaway) return -1;
+  (void)send_one(c, s);
+  if (c->goaway) return -1;
+  if (s->st != h2_muro__tag_StreamState_ssClosed) {
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_noError);
+  }
+  return c->goaway ? -1 : 0;
+}
+
 static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const uint8_t *p,
                    uint64_t flen, int drop) {
   size_t pad = 0, skip = 0, data_n;
@@ -2438,7 +2475,7 @@ static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const u
   int es = (flags & h2_flagEndStream()) ? 1 : 0;
   int alive;
   int len_over = 0;
-  int body_over = 0;
+  h2sem_BodyAdmit admit = h2sem_muro__tag_BodyAdmit_baOk;
   int keep;
   h2sem_Body b = h2sem_bodyStart();
   h2sem_RecvAct ra;
@@ -2460,11 +2497,10 @@ static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const u
     b = h2sem_dataStep(s->has_len, s->length, s->got, (uint64_t)data_n);
     if (h2sem_bodyFault(b)) len_over = 1;
   }
-  if (alive && !len_over && data_n &&
-      (data_n > c->max_body || s->req_len > c->max_body - data_n)) {
-    body_over = 1;
+  if (alive && !len_over) {
+    admit = h2sem_bodyDataAdmit(held, c->recv_held_total, (uint64_t)data_n, c->max_body);
   }
-  keep = alive && !len_over && !body_over;
+  keep = alive && !len_over && admit == h2sem_muro__tag_BodyAdmit_baOk;
   ra = h2sem_recvData(c->recv_conn, sw, held, flen, (uint64_t)data_n, (uint64_t)keep, (uint64_t)es);
   cls = h2sem_ractClass(ra);
   if (cls == h2sem_clsConnW()) {
@@ -2480,8 +2516,11 @@ static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const u
   }
   c->recv_conn = h2sem_ractConn(ra);
   if (s) {
+    uint64_t new_held = h2sem_ractHeld(ra);
     s->recv_win = h2sem_ractStream(ra);
-    s->recv_held = h2sem_ractHeld(ra);
+    if (new_held >= s->recv_held) c->recv_held_total += new_held - s->recv_held;
+    else c->recv_held_total -= s->recv_held - new_held;
+    s->recv_held = new_held;
   }
   if (emit_wu(c, 0, h2sem_ractConnWu(ra)) < 0) return -1;
   if (s && emit_wu(c, sid, h2sem_ractStreamWu(ra)) < 0) return -1;
@@ -2493,12 +2532,11 @@ static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const u
     return 0;
   }
   if (!s->len_fault) s->got = h2sem_bodyGot(b);
-  if (body_over) {
-    s->discard = 1;
-    release_req_body(c, s);
-    if (c->goaway) return -1;
-    if (queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway)
-      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+  if (admit == h2sem_muro__tag_BodyAdmit_baTooLarge) {
+    return reject_too_large(c, s);
+  }
+  if (admit == h2sem_muro__tag_BodyAdmit_baConnFull) {
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_refusedStream);
     return c->goaway ? -1 : 0;
   }
   if (append_body(c, s, data, data_n) < 0) return -1;

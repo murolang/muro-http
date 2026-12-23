@@ -96,6 +96,13 @@ data Fault : Type where
   fLengthShort : Fault
   fTrailerNoEnd : Fault
 
+-- Admission verdict for a request body against maxBody and the
+-- connection buffer budget.
+data BodyAdmit : Type where
+  baOk : BodyAdmit
+  baTooLarge : BodyAdmit
+  baConnFull : BodyAdmit
+
 -- The sign of a window in the Nat wrappers.
 data Sign : Type where
   sPos : Sign
@@ -230,12 +237,17 @@ def addSat : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
 def or64 : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
   λ (+ a : U64) → λ (+ b : U64) → ori a b
 
+def overLength : run Π (+ len : U64) → Π (+ got : U64) → Π (+ n : U64) → WBool :=
+  λ (+ len : U64) → λ (+ got : U64) → λ (+ n : U64) →
+    wor (lti len got) (lti (subi len got) n)
+
 -- Constants.
 
 def maxWindow : run I64 := toI64 2147483647
 def minWindow : run I64 := subi (toI64 0) (toI64 2147483648)
 def defaultWindow : run I64 := toI64 65535
 def defaultWindowWord : run U64 := toU64 65535
+def recvHeadroom : run U64 := toU64 16384
 def maxWindowWord : run U64 := toU64 2147483647
 def incrMask : run U64 := toU64 2147483647
 def nilWin : run I64 := toI64 0
@@ -425,12 +437,21 @@ def initialUpdate : run Π (+ old : U64) → Π (+ new : U64) → Π (+ w : I64)
 -- (RFC 9113 §6.5.2, §6.9).
 
 -- Receive window target for a configured request-body limit maxBody:
--- max(maxBody, 65535), capped at 2^31-1. Both the advertised
--- SETTINGS_INITIAL_WINDOW_SIZE and the connection receive window use
--- this limit, so buffered request bodies across a connection stay
--- within recvLimit maxBody.
+-- max(maxBody + recvHeadroom, 65535), capped at 2^31-1. Leaving
+-- recvHeadroom (16384, one default MAX_FRAME_SIZE frame) above maxBody
+-- lets an overflowing DATA frame arrive and trigger 413 instead of
+-- stalling at window 0, and keeps connection headroom open while total
+-- buffered request bodies stay within recvBodyBudget maxBody.
 def recvLimit : run Π (+ maxBody : U64) → U64 :=
-  λ (+ maxBody : U64) → minWord (maxWord maxBody defaultWindowWord) maxWindowWord
+  λ (+ maxBody : U64) → minWord (maxWord (addSat maxBody recvHeadroom) defaultWindowWord) maxWindowWord
+
+-- Maximum total buffered request-body octets held across all streams on
+-- one connection: recvLimit maxBody - recvHeadroom (49151 for small
+-- maxBody, maxBody for 49151..2^31-1-16384, and 2^31-1-16384 at the
+-- ceiling). Guarantees at least 16384 octets remain open in the
+-- connection receive window while total held bytes stay in budget.
+def recvBodyBudget : run Π (+ maxBody : U64) → U64 :=
+  λ (+ maxBody : U64) → subi (recvLimit maxBody) recvHeadroom
 
 -- Advertised SETTINGS_INITIAL_WINDOW_SIZE (and each stream's initial
 -- receive window) for maxBody.
@@ -442,6 +463,35 @@ def recvInitialWindow : run Π (+ maxBody : U64) → U64 :=
 -- recvLimit maxBody. 0 means send no WINDOW_UPDATE frame.
 def recvConnRaise : run Π (+ maxBody : U64) → U64 :=
   λ (+ maxBody : U64) → subi (recvLimit maxBody) defaultWindowWord
+
+-- Check declared content-length at HEADERS against maxBody. When
+-- endStream is non-zero, HEADERS carries no DATA so a non-zero
+-- content-length is left for finishStream (PROTOCOL_ERROR, §8.1.1).
+def bodyHeaderAdmit : run Π (+ hasLen : U64) → Π (+ len : U64) → Π (+ maxBody : U64) → Π (+ endStream : U64) → BodyAdmit :=
+  λ (+ hasLen : U64) → λ (+ len : U64) → λ (+ maxBody : U64) → λ (+ endStream : U64) →
+    match (wor (isNil hasLen) (wnot (isNil endStream))) motive (λ _ → BodyAdmit)
+      | wtrue => baOk
+      | wfalse =>
+          (match (lti maxBody len) motive (λ _ → BodyAdmit)
+            | wtrue => baTooLarge
+            | wfalse => baOk)
+
+-- Check whether buffering dataLen octets on a stream holding streamHeld
+-- octets (out of connHeld across the connection) stays within maxBody
+-- and recvBodyBudget maxBody (no U64 wraparound). Stream maxBody is
+-- checked first (baTooLarge -> 413), then connection budget
+-- (baConnFull -> RST_STREAM REFUSED_STREAM). Zero octets always pass.
+def bodyDataAdmit : run Π (+ streamHeld : U64) → Π (+ connHeld : U64) → Π (+ dataLen : U64) → Π (+ maxBody : U64) → BodyAdmit :=
+  λ (+ streamHeld : U64) → λ (+ connHeld : U64) → λ (+ dataLen : U64) → λ (+ maxBody : U64) →
+    match (isNil dataLen) motive (λ _ → BodyAdmit)
+      | wtrue => baOk
+      | wfalse =>
+          (match (overLength maxBody streamHeld dataLen) motive (λ _ → BodyAdmit)
+            | wtrue => baTooLarge
+            | wfalse =>
+                (match (overLength (recvBodyBudget maxBody) connHeld dataLen) motive (λ _ → BodyAdmit)
+                  | wtrue => baConnFull
+                  | wfalse => baOk))
 
 def addWin : run Π (+ w : I64) → Π (+ n : U64) → I64 :=
   λ (+ w : I64) → λ (+ n : U64) → addi w (asI64 n)
@@ -1164,10 +1214,6 @@ def bodyGot : run Π (+ r : Body) → U64 :=
     match r motive (λ _ → U64)
       | body fault got => got
 
-def overLength : run Π (+ len : U64) → Π (+ got : U64) → Π (+ n : U64) → WBool :=
-  λ (+ len : U64) → λ (+ got : U64) → λ (+ n : U64) →
-    wor (lti len got) (lti (subi len got) n)
-
 -- DATA of n payload octets (padding excluded) after got octets.
 -- hasLen and len are hsHasLength and hsLength of the header block.
 -- Without content-length the count grows (saturating at 2^64-1) and
@@ -1317,11 +1363,22 @@ def initialN : run Π (+ old : Nat) → Π (+ new : Nat) → Π (+ sg : Sign) �
 def recvLimitN : run Π (+ maxBody : Nat) → Nat :=
   λ (+ maxBody : Nat) → toNat (recvLimit (toU64 maxBody))
 
+def recvBodyBudgetN : run Π (+ maxBody : Nat) → Nat :=
+  λ (+ maxBody : Nat) → toNat (recvBodyBudget (toU64 maxBody))
+
 def recvInitialWindowN : run Π (+ maxBody : Nat) → Nat :=
   λ (+ maxBody : Nat) → toNat (recvInitialWindow (toU64 maxBody))
 
 def recvConnRaiseN : run Π (+ maxBody : Nat) → Nat :=
   λ (+ maxBody : Nat) → toNat (recvConnRaise (toU64 maxBody))
+
+def bodyHeaderAdmitN : run Π (+ hasLen : Nat) → Π (+ len : Nat) → Π (+ maxBody : Nat) → Π (+ endStream : Nat) → BodyAdmit :=
+  λ (+ hasLen : Nat) → λ (+ len : Nat) → λ (+ maxBody : Nat) → λ (+ endStream : Nat) →
+    bodyHeaderAdmit (toU64 hasLen) (toU64 len) (toU64 maxBody) (toU64 endStream)
+
+def bodyDataAdmitN : run Π (+ streamHeld : Nat) → Π (+ connHeld : Nat) → Π (+ dataLen : Nat) → Π (+ maxBody : Nat) → BodyAdmit :=
+  λ (+ streamHeld : Nat) → λ (+ connHeld : Nat) → λ (+ dataLen : Nat) → λ (+ maxBody : Nat) →
+    bodyDataAdmit (toU64 streamHeld) (toU64 connHeld) (toU64 dataLen) (toU64 maxBody)
 
 def recvActRes : run Π (+ r : RecvAct) → RecvActRes :=
   λ (+ r : RecvAct) →
@@ -1693,40 +1750,286 @@ def initial-shifts : evidence Π (old : U64) → Π (new : U64) → Π (w : I64)
 
 -- Receive-window sizing and refund policy (§6.5.2, §6.9).
 
--- recvLimit never exceeds 2^31-1 for any maxBody.
+-- recvLimit and recvBodyBudget never exceed 2^31-1 for any maxBody.
 def recv-limit-at-most-max : evidence Π (+ mb : U64) → AtMost (recvLimit mb) maxWindowWord :=
-  λ (+ mb : U64) → min-right (maxWord mb defaultWindowWord) maxWindowWord
+  λ (+ mb : U64) → min-right (maxWord (addSat mb recvHeadroom) defaultWindowWord) maxWindowWord
+
+def recv-budget-headroom : evidence Π (mb : U64) → {recvBodyBudget mb ≡ subi (recvLimit mb) recvHeadroom : U64} :=
+  λ (mb : U64) → refl
 
 def recv-initial-eq-limit : evidence Π (mb : U64) → {recvInitialWindow mb ≡ recvLimit mb : U64} :=
   λ (mb : U64) → refl
 
--- A body limit at or below 65535 uses defaultWindow (65535) and sends
--- no one-time connection WINDOW_UPDATE.
-def recv-limit-small : evidence Π (mb : U64) → Π (h : {lei mb defaultWindowWord ≡ wtrue : WBool}) → {recvLimit mb ≡ defaultWindowWord : U64} :=
-  λ (mb : U64) → λ (h : {lei mb defaultWindowWord ≡ wtrue : WBool}) →
-    rewrite h motive (λ z → {minWord (maxPick z mb defaultWindowWord) maxWindowWord ≡ defaultWindowWord : U64}) in refl
+-- When maxBody + recvHeadroom <= 65535 (maxBody <= 49151), recvLimit is
+-- defaultWindow (65535) and no one-time connection WINDOW_UPDATE is sent.
+def recv-limit-small : evidence Π (mb : U64) → Π (h : {lei (addSat mb recvHeadroom) defaultWindowWord ≡ wtrue : WBool}) → {recvLimit mb ≡ defaultWindowWord : U64} :=
+  λ (mb : U64) → λ (h : {lei (addSat mb recvHeadroom) defaultWindowWord ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {minWord (maxPick z (addSat mb recvHeadroom) defaultWindowWord) maxWindowWord ≡ defaultWindowWord : U64}) in refl
 
-def recv-conn-raise-small : evidence Π (mb : U64) → Π (h : {lei mb defaultWindowWord ≡ wtrue : WBool}) → {recvConnRaise mb ≡ toU64 0 : U64} :=
-  λ (mb : U64) → λ (h : {lei mb defaultWindowWord ≡ wtrue : WBool}) →
-    rewrite h motive (λ z → {subi (minWord (maxPick z mb defaultWindowWord) maxWindowWord) defaultWindowWord ≡ toU64 0 : U64}) in refl
+def recv-conn-raise-small : evidence Π (mb : U64) → Π (h : {lei (addSat mb recvHeadroom) defaultWindowWord ≡ wtrue : WBool}) → {recvConnRaise mb ≡ toU64 0 : U64} :=
+  λ (mb : U64) → λ (h : {lei (addSat mb recvHeadroom) defaultWindowWord ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {subi (minWord (maxPick z (addSat mb recvHeadroom) defaultWindowWord) maxWindowWord) defaultWindowWord ≡ toU64 0 : U64}) in refl
 
--- A body limit between 65535 and 2^31-1 is kept verbatim.
-def recv-limit-mid : evidence Π (mb : U64) → Π (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → Π (h2 : {lei mb maxWindowWord ≡ wtrue : WBool}) → {recvLimit mb ≡ mb : U64} :=
-  λ (mb : U64) → λ (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → λ (h2 : {lei mb maxWindowWord ≡ wtrue : WBool}) →
-    rewrite h1 motive (λ z → {minWord (maxPick z mb defaultWindowWord) maxWindowWord ≡ mb : U64}) in
-      rewrite h2 motive (λ y → {minPick y mb maxWindowWord ≡ mb : U64}) in refl
+-- When 65535 < maxBody + recvHeadroom <= 2^31-1, recvLimit is maxBody + recvHeadroom.
+def recv-limit-mid : evidence Π (mb : U64) → Π (h1 : {lei (addSat mb recvHeadroom) defaultWindowWord ≡ wfalse : WBool}) → Π (h2 : {lei (addSat mb recvHeadroom) maxWindowWord ≡ wtrue : WBool}) → {recvLimit mb ≡ addSat mb recvHeadroom : U64} :=
+  λ (mb : U64) → λ (h1 : {lei (addSat mb recvHeadroom) defaultWindowWord ≡ wfalse : WBool}) → λ (h2 : {lei (addSat mb recvHeadroom) maxWindowWord ≡ wtrue : WBool}) →
+    rewrite h1 motive (λ z → {minWord (maxPick z (addSat mb recvHeadroom) defaultWindowWord) maxWindowWord ≡ addSat mb recvHeadroom : U64}) in
+      rewrite h2 motive (λ y → {minPick y (addSat mb recvHeadroom) maxWindowWord ≡ addSat mb recvHeadroom : U64}) in refl
 
--- A body limit above 2^31-1 clamps to 2^31-1, and the one-time raise
--- brings defaultWindow to maxWindow cleanly.
-def recv-limit-large : evidence Π (mb : U64) → Π (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → Π (h2 : {lei mb maxWindowWord ≡ wfalse : WBool}) → {recvLimit mb ≡ maxWindowWord : U64} :=
-  λ (mb : U64) → λ (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → λ (h2 : {lei mb maxWindowWord ≡ wfalse : WBool}) →
-    rewrite h1 motive (λ z → {minWord (maxPick z mb defaultWindowWord) maxWindowWord ≡ maxWindowWord : U64}) in
-      rewrite h2 motive (λ y → {minPick y mb maxWindowWord ≡ maxWindowWord : U64}) in refl
+-- When maxBody + recvHeadroom > 2^31-1, recvLimit clamps to 2^31-1 and
+-- the one-time connection raise brings defaultWindow to maxWindow cleanly.
+def recv-limit-large : evidence Π (mb : U64) → Π (h1 : {lei (addSat mb recvHeadroom) defaultWindowWord ≡ wfalse : WBool}) → Π (h2 : {lei (addSat mb recvHeadroom) maxWindowWord ≡ wfalse : WBool}) → {recvLimit mb ≡ maxWindowWord : U64} :=
+  λ (mb : U64) → λ (h1 : {lei (addSat mb recvHeadroom) defaultWindowWord ≡ wfalse : WBool}) → λ (h2 : {lei (addSat mb recvHeadroom) maxWindowWord ≡ wfalse : WBool}) →
+    rewrite h1 motive (λ z → {minWord (maxPick z (addSat mb recvHeadroom) defaultWindowWord) maxWindowWord ≡ maxWindowWord : U64}) in
+      rewrite h2 motive (λ y → {minPick y (addSat mb recvHeadroom) maxWindowWord ≡ maxWindowWord : U64}) in refl
 
-def recv-conn-raise-large-ok : evidence Π (mb : U64) → Π (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → Π (h2 : {lei mb maxWindowWord ≡ wfalse : WBool}) → {windowUpdate (toU64 0) defaultWindow (recvConnRaise mb) ≡ win clsOkW codeNone maxWindow : Win} :=
-  λ (mb : U64) → λ (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → λ (h2 : {lei mb maxWindowWord ≡ wfalse : WBool}) →
-    rewrite h1 motive (λ z → {windowUpdate (toU64 0) defaultWindow (subi (minWord (maxPick z mb defaultWindowWord) maxWindowWord) defaultWindowWord) ≡ win clsOkW codeNone maxWindow : Win}) in
-      rewrite h2 motive (λ y → {windowUpdate (toU64 0) defaultWindow (subi (minPick y mb maxWindowWord) defaultWindowWord) ≡ win clsOkW codeNone maxWindow : Win}) in refl
+def recv-conn-raise-large-ok : evidence Π (mb : U64) → Π (h1 : {lei (addSat mb recvHeadroom) defaultWindowWord ≡ wfalse : WBool}) → Π (h2 : {lei (addSat mb recvHeadroom) maxWindowWord ≡ wfalse : WBool}) → {windowUpdate (toU64 0) defaultWindow (recvConnRaise mb) ≡ win clsOkW codeNone maxWindow : Win} :=
+  λ (mb : U64) → λ (h1 : {lei (addSat mb recvHeadroom) defaultWindowWord ≡ wfalse : WBool}) → λ (h2 : {lei (addSat mb recvHeadroom) maxWindowWord ≡ wfalse : WBool}) →
+    rewrite h1 motive (λ z → {windowUpdate (toU64 0) defaultWindow (subi (minWord (maxPick z (addSat mb recvHeadroom) defaultWindowWord) maxWindowWord) defaultWindowWord) ≡ win clsOkW codeNone maxWindow : Win}) in
+      rewrite h2 motive (λ y → {windowUpdate (toU64 0) defaultWindow (subi (minPick y (addSat mb recvHeadroom) maxWindowWord) defaultWindowWord) ≡ win clsOkW codeNone maxWindow : Win}) in refl
+
+-- Body admission at HEADERS and DATA.
+def body-header-no-len : evidence Π (len : U64) → Π (mb : U64) → Π (es : U64) → {bodyHeaderAdmit (toU64 0) len mb es ≡ baOk : BodyAdmit} :=
+  λ (len : U64) → λ (mb : U64) → λ (es : U64) → refl
+
+def body-header-end-stream : evidence Π (hasLen : U64) → Π (len : U64) → Π (mb : U64) → {bodyHeaderAdmit hasLen len mb (toU64 1) ≡ baOk : BodyAdmit} :=
+  λ (hasLen : U64) → λ (len : U64) → λ (mb : U64) →
+    match (isNil hasLen) motive (λ (k : WBool) → {match (wor k wtrue) motive (λ _ → BodyAdmit) | wtrue => baOk | wfalse => (match (lti mb len) motive (λ _ → BodyAdmit) | wtrue => baTooLarge | wfalse => baOk) ≡ baOk : BodyAdmit})
+      | wtrue => refl
+      | wfalse => refl
+
+def body-header-too-large : evidence Π (hasLen : U64) → Π (len : U64) → Π (mb : U64) → Π (h1 : {isNil hasLen ≡ wfalse : WBool}) → Π (h2 : {lti mb len ≡ wtrue : WBool}) → {bodyHeaderAdmit hasLen len mb (toU64 0) ≡ baTooLarge : BodyAdmit} :=
+  λ (hasLen : U64) → λ (len : U64) → λ (mb : U64) → λ (h1 : {isNil hasLen ≡ wfalse : WBool}) → λ (h2 : {lti mb len ≡ wtrue : WBool}) →
+    rewrite h1 motive (λ z → {match (wor z wfalse) motive (λ _ → BodyAdmit) | wtrue => baOk | wfalse => (match (lti mb len) motive (λ _ → BodyAdmit) | wtrue => baTooLarge | wfalse => baOk) ≡ baTooLarge : BodyAdmit}) in
+      rewrite h2 motive (λ y → {match y motive (λ _ → BodyAdmit) | wtrue => baTooLarge | wfalse => baOk ≡ baTooLarge : BodyAdmit}) in refl
+
+def body-data-zero : evidence Π (sh : U64) → Π (ch : U64) → Π (mb : U64) → {bodyDataAdmit sh ch (toU64 0) mb ≡ baOk : BodyAdmit} :=
+  λ (sh : U64) → λ (ch : U64) → λ (mb : U64) → refl
+
+def body-data-stream-over : evidence Π (sh : U64) → Π (ch : U64) → Π (n : U64) → Π (mb : U64) → Π (h0 : {isNil n ≡ wfalse : WBool}) → Π (h1 : {overLength mb sh n ≡ wtrue : WBool}) → {bodyDataAdmit sh ch n mb ≡ baTooLarge : BodyAdmit} :=
+  λ (sh : U64) → λ (ch : U64) → λ (n : U64) → λ (mb : U64) → λ (h0 : {isNil n ≡ wfalse : WBool}) → λ (h1 : {overLength mb sh n ≡ wtrue : WBool}) →
+    rewrite h0 motive (λ e → {match e motive (λ _ → BodyAdmit) | wtrue => baOk | wfalse => (match (overLength mb sh n) motive (λ _ → BodyAdmit) | wtrue => baTooLarge | wfalse => (match (overLength (recvBodyBudget mb) ch n) motive (λ _ → BodyAdmit) | wtrue => baConnFull | wfalse => baOk)) ≡ baTooLarge : BodyAdmit}) in
+      rewrite h1 motive (λ z → {match z motive (λ _ → BodyAdmit) | wtrue => baTooLarge | wfalse => (match (overLength (recvBodyBudget mb) ch n) motive (λ _ → BodyAdmit) | wtrue => baConnFull | wfalse => baOk) ≡ baTooLarge : BodyAdmit}) in refl
+
+def body-data-conn-full : evidence Π (sh : U64) → Π (ch : U64) → Π (n : U64) → Π (mb : U64) → Π (h0 : {isNil n ≡ wfalse : WBool}) → Π (h1 : {overLength mb sh n ≡ wfalse : WBool}) → Π (h2 : {overLength (recvBodyBudget mb) ch n ≡ wtrue : WBool}) → {bodyDataAdmit sh ch n mb ≡ baConnFull : BodyAdmit} :=
+  λ (sh : U64) → λ (ch : U64) → λ (n : U64) → λ (mb : U64) → λ (h0 : {isNil n ≡ wfalse : WBool}) → λ (h1 : {overLength mb sh n ≡ wfalse : WBool}) → λ (h2 : {overLength (recvBodyBudget mb) ch n ≡ wtrue : WBool}) →
+    rewrite h0 motive (λ e → {match e motive (λ _ → BodyAdmit) | wtrue => baOk | wfalse => (match (overLength mb sh n) motive (λ _ → BodyAdmit) | wtrue => baTooLarge | wfalse => (match (overLength (recvBodyBudget mb) ch n) motive (λ _ → BodyAdmit) | wtrue => baConnFull | wfalse => baOk)) ≡ baConnFull : BodyAdmit}) in
+      rewrite h1 motive (λ z → {match z motive (λ _ → BodyAdmit) | wtrue => baTooLarge | wfalse => (match (overLength (recvBodyBudget mb) ch n) motive (λ _ → BodyAdmit) | wtrue => baConnFull | wfalse => baOk) ≡ baConnFull : BodyAdmit}) in
+        rewrite h2 motive (λ y → {match y motive (λ _ → BodyAdmit) | wtrue => baConnFull | wfalse => baOk ≡ baConnFull : BodyAdmit}) in refl
+
+-- Multi-step connection-wide receive-window conservation proof (spec/evidence only).
+-- Proves conn + sum(held) == limit across any arbitrary sequence of stream
+-- opens, padded/unpadded DATA frames (accepted or rejected), dropped/413
+-- frames, and body releases across arbitrarily many concurrent streams.
+
+data HeldList : Type where
+  hNil : HeldList
+  hCons : Π (+ h : Nat) → Π (+ rest : HeldList) → HeldList
+
+data RecvStep : Type where
+  rsOpen : RecvStep
+  rsData : Π (+ idx : Nat) → Π (+ kept : Nat) → RecvStep
+  rsDrop : RecvStep
+  rsRelease : Π (+ idx : Nat) → RecvStep
+
+data RecvTrace : Type where
+  rtNil : RecvTrace
+  rtCons : Π (+ ev : RecvStep) → Π (+ rest : RecvTrace) → RecvTrace
+
+data ConnModel : Type where
+  cmod : Π (+ conn : Nat) → Π (+ hs : HeldList) → ConnModel
+
+data NatSub : Type where
+  nsUnder : NatSub
+  nsOk : Π (+ rem : Nat) → NatSub
+
+def plus-zero : evidence Π (n : Nat) → {plus n 0 ≡ n : Nat} :=
+  λ (n : Nat) →
+    match n motive (λ x → {plus x 0 ≡ x : Nat})
+      | 0 => refl
+      | suc m => rewrite plus-zero m motive (λ z → {suc z ≡ suc m : Nat}) in refl
+
+def plus-assoc : evidence Π (a : Nat) → Π (b : Nat) → Π (c : Nat) → {plus (plus a b) c ≡ plus a (plus b c) : Nat} :=
+  λ (a : Nat) → λ (b : Nat) → λ (c : Nat) →
+    match a motive (λ x → {plus (plus x b) c ≡ plus x (plus b c) : Nat})
+      | 0 => refl
+      | suc a1 => rewrite plus-assoc a1 b c motive (λ z → {suc z ≡ suc (plus a1 (plus b c)) : Nat}) in refl
+
+def plus-comm : evidence Π (a : Nat) → Π (b : Nat) → {plus a b ≡ plus b a : Nat} :=
+  λ (a : Nat) → λ (b : Nat) →
+    match a motive (λ x → {plus x b ≡ plus b x : Nat})
+      | 0 => sym Nat (plus b 0) b (plus-zero b)
+      | suc a1 =>
+          rewrite plus-comm a1 b motive (λ z → {suc z ≡ plus b (suc a1) : Nat}) in
+            sym Nat (plus b (suc a1)) (suc (plus b a1)) (plus_suc b a1)
+
+def natSub : evidence Π (conn : Nat) → Π (kept : Nat) → NatSub :=
+  λ (conn : Nat) → λ (kept : Nat) →
+    match kept motive (λ _ → NatSub)
+      | 0 => nsOk conn
+      | suc k =>
+          (match conn motive (λ _ → NatSub)
+            | 0 => nsUnder
+            | suc c => natSub c k)
+
+def nsRem : evidence Π (r : NatSub) → Nat :=
+  λ (r : NatSub) →
+    match r motive (λ _ → Nat)
+      | nsUnder => 0
+      | nsOk rem => rem
+
+def nsIsOk : spec Π (r : NatSub) → Type :=
+  λ (r : NatSub) →
+    match r motive (λ _ → Type)
+      | nsUnder => Empty
+      | nsOk rem => Unit
+
+def natSub-adds : evidence Π (kept : Nat) → Π (conn : Nat) → Π (rem : Nat) → Π (h : {natSub conn kept ≡ nsOk rem : NatSub}) → {plus kept rem ≡ conn : Nat} :=
+  λ (kept : Nat) →
+    match kept motive (λ k → Π (c : Nat) → Π (rem : Nat) → Π (h : {natSub c k ≡ nsOk rem : NatSub}) → {plus k rem ≡ c : Nat})
+      | 0 => λ (c : Nat) → λ (rem : Nat) → λ (h : {nsOk c ≡ nsOk rem : NatSub}) →
+          rewrite (sym NatSub (nsOk c) (nsOk rem) h) motive (λ z → {nsRem z ≡ c : Nat}) in refl
+      | suc k1 => λ (c : Nat) →
+          match c motive (λ c0 → Π (rem : Nat) → Π (h : {natSub c0 (suc k1) ≡ nsOk rem : NatSub}) → {suc (plus k1 rem) ≡ c0 : Nat})
+            | 0 => λ (rem : Nat) → λ (h : {nsUnder ≡ nsOk rem : NatSub}) →
+                matchEmpty (rewrite h motive (λ z → nsIsOk z) in tt) motive (λ _ → {suc (plus k1 rem) ≡ 0 : Nat})
+            | suc c1 => λ (rem : Nat) → λ (h : {natSub c1 k1 ≡ nsOk rem : NatSub}) →
+                rewrite natSub-adds k1 c1 rem h motive (λ z → {suc z ≡ suc c1 : Nat}) in refl
+
+def sumHeld : evidence Π (hs : HeldList) → Nat :=
+  λ (hs : HeldList) →
+    match hs motive (λ _ → Nat)
+      | hNil => 0
+      | hCons h rest => plus h (sumHeld rest)
+
+def heldAt : evidence Π (idx : Nat) → Π (hs : HeldList) → Nat :=
+  λ (idx : Nat) → λ (hs : HeldList) →
+    match hs motive (λ _ → Nat)
+      | hNil => 0
+      | hCons h rest =>
+          (match idx motive (λ _ → Nat)
+            | 0 => h
+            | suc j => heldAt j rest)
+
+def clearHeld : evidence Π (idx : Nat) → Π (hs : HeldList) → HeldList :=
+  λ (idx : Nat) → λ (hs : HeldList) →
+    match hs motive (λ _ → HeldList)
+      | hNil => hNil
+      | hCons h rest =>
+          (match idx motive (λ _ → HeldList)
+            | 0 => hCons 0 rest
+            | suc j => hCons h (clearHeld j rest))
+
+def addHeld : evidence Π (idx : Nat) → Π (k : Nat) → Π (hs : HeldList) → HeldList :=
+  λ (idx : Nat) → λ (k : Nat) → λ (hs : HeldList) →
+    match hs motive (λ _ → HeldList)
+      | hNil => hNil
+      | hCons h rest =>
+          (match idx motive (λ _ → HeldList)
+            | 0 => hCons (plus k h) rest
+            | suc j => hCons h (addHeld j k rest))
+
+def addHeldDelta : evidence Π (idx : Nat) → Π (k : Nat) → Π (hs : HeldList) → Nat :=
+  λ (idx : Nat) → λ (k : Nat) → λ (hs : HeldList) →
+    match hs motive (λ _ → Nat)
+      | hNil => 0
+      | hCons h rest =>
+          (match idx motive (λ _ → Nat)
+            | 0 => k
+            | suc j => addHeldDelta j k rest)
+
+def add-swap : evidence Π (a : Nat) → Π (b : Nat) → Π (c : Nat) → {plus a (plus b c) ≡ plus b (plus a c) : Nat} :=
+  λ (a : Nat) → λ (b : Nat) → λ (c : Nat) →
+    rewrite (sym Nat (plus (plus a b) c) (plus a (plus b c)) (plus-assoc a b c)) motive (λ z → {z ≡ plus b (plus a c) : Nat}) in
+      rewrite (plus-comm a b) motive (λ z → {plus z c ≡ plus b (plus a c) : Nat}) in
+        plus-assoc b a c
+
+def clearHeld-sum : evidence Π (hs : HeldList) → Π (idx : Nat) → {plus (heldAt idx hs) (sumHeld (clearHeld idx hs)) ≡ sumHeld hs : Nat} :=
+  λ (hs : HeldList) →
+    match hs motive (λ l → Π (i : Nat) → {plus (heldAt i l) (sumHeld (clearHeld i l)) ≡ sumHeld l : Nat})
+      | hNil => λ (i : Nat) → refl
+      | hCons h rest => λ (i : Nat) →
+          match i motive (λ j → {plus (heldAt j (hCons h rest)) (sumHeld (clearHeld j (hCons h rest))) ≡ plus h (sumHeld rest) : Nat})
+            | 0 => refl
+            | suc j =>
+                rewrite (add-swap (heldAt j rest) h (sumHeld (clearHeld j rest))) motive (λ z → {z ≡ plus h (sumHeld rest) : Nat}) in
+                  rewrite (clearHeld-sum rest j) motive (λ z → {plus h z ≡ plus h (sumHeld rest) : Nat}) in refl
+
+def addHeld-sum : evidence Π (hs : HeldList) → Π (idx : Nat) → Π (k : Nat) → {sumHeld (addHeld idx k hs) ≡ plus (addHeldDelta idx k hs) (sumHeld hs) : Nat} :=
+  λ (hs : HeldList) →
+    match hs motive (λ l → Π (i : Nat) → Π (k : Nat) → {sumHeld (addHeld i k l) ≡ plus (addHeldDelta i k l) (sumHeld l) : Nat})
+      | hNil => λ (i : Nat) → λ (k : Nat) → refl
+      | hCons h rest => λ (i : Nat) → λ (k : Nat) →
+          match i motive (λ j → {sumHeld (addHeld j k (hCons h rest)) ≡ plus (addHeldDelta j k (hCons h rest)) (plus h (sumHeld rest)) : Nat})
+            | 0 => plus-assoc k h (sumHeld rest)
+            | suc j =>
+                rewrite (addHeld-sum rest j k) motive (λ z → {plus h z ≡ plus (addHeldDelta j k rest) (plus h (sumHeld rest)) : Nat}) in
+                  add-swap h (addHeldDelta j k rest) (sumHeld rest)
+
+def modelTotal : evidence Π (m : ConnModel) → Nat :=
+  λ (m : ConnModel) →
+    match m motive (λ _ → Nat)
+      | cmod conn hs => plus conn (sumHeld hs)
+
+def stepDataPick : evidence Π (conn : Nat) → Π (hs : HeldList) → Π (idx : Nat) → Π (kept : Nat) → Π (r : NatSub) → ConnModel :=
+  λ (conn : Nat) → λ (hs : HeldList) → λ (idx : Nat) → λ (kept : Nat) → λ (r : NatSub) →
+    match r motive (λ _ → ConnModel)
+      | nsUnder => cmod conn hs
+      | nsOk rem => cmod rem (addHeld idx kept hs)
+
+def stepModel : evidence Π (m : ConnModel) → Π (ev : RecvStep) → ConnModel :=
+  λ (m : ConnModel) → λ (ev : RecvStep) →
+    match m motive (λ _ → ConnModel)
+      | cmod conn hs =>
+          (match ev motive (λ _ → ConnModel)
+            | rsOpen => cmod conn (hCons 0 hs)
+            | rsData idx kept => stepDataPick conn hs idx kept (natSub conn (addHeldDelta idx kept hs))
+            | rsDrop => cmod conn hs
+            | rsRelease idx => cmod (plus conn (heldAt idx hs)) (clearHeld idx hs))
+
+def runTrace : evidence Π (m : ConnModel) → Π (tr : RecvTrace) → ConnModel :=
+  λ (m : ConnModel) → λ (tr : RecvTrace) →
+    match tr motive (λ _ → ConnModel)
+      | rtNil => m
+      | rtCons ev rest => runTrace (stepModel m ev) rest
+
+def stepData-preserves : evidence Π (conn : Nat) → Π (hs : HeldList) → Π (idx : Nat) → Π (kept : Nat) → Π (r : NatSub) → Π (e : {natSub conn (addHeldDelta idx kept hs) ≡ r : NatSub}) → {modelTotal (stepDataPick conn hs idx kept r) ≡ plus conn (sumHeld hs) : Nat} :=
+  λ (conn : Nat) → λ (hs : HeldList) → λ (idx : Nat) → λ (kept : Nat) → λ (r : NatSub) →
+    match r motive (λ r0 → Π (e : {natSub conn (addHeldDelta idx kept hs) ≡ r0 : NatSub}) → {modelTotal (stepDataPick conn hs idx kept r0) ≡ plus conn (sumHeld hs) : Nat})
+      | nsUnder => λ (e : {natSub conn (addHeldDelta idx kept hs) ≡ nsUnder : NatSub}) → refl
+      | nsOk rem => λ (e : {natSub conn (addHeldDelta idx kept hs) ≡ nsOk rem : NatSub}) →
+          rewrite (addHeld-sum hs idx kept) motive (λ z → {plus rem z ≡ plus conn (sumHeld hs) : Nat}) in
+            rewrite (sym Nat (plus (plus rem (addHeldDelta idx kept hs)) (sumHeld hs)) (plus rem (plus (addHeldDelta idx kept hs) (sumHeld hs))) (plus-assoc rem (addHeldDelta idx kept hs) (sumHeld hs))) motive (λ z → {z ≡ plus conn (sumHeld hs) : Nat}) in
+              rewrite (plus-comm rem (addHeldDelta idx kept hs)) motive (λ z → {plus z (sumHeld hs) ≡ plus conn (sumHeld hs) : Nat}) in
+                rewrite (natSub-adds (addHeldDelta idx kept hs) conn rem e) motive (λ z → {plus z (sumHeld hs) ≡ plus conn (sumHeld hs) : Nat}) in refl
+
+def stepModel-preserves : evidence Π (m : ConnModel) → Π (ev : RecvStep) → {modelTotal (stepModel m ev) ≡ modelTotal m : Nat} :=
+  λ (m : ConnModel) → λ (ev : RecvStep) →
+    match m motive (λ m0 → {modelTotal (stepModel m0 ev) ≡ modelTotal m0 : Nat})
+      | cmod conn hs =>
+          (match ev motive (λ ev0 → {modelTotal (stepModel (cmod conn hs) ev0) ≡ plus conn (sumHeld hs) : Nat})
+            | rsOpen => refl
+            | rsData idx kept => stepData-preserves conn hs idx kept (natSub conn (addHeldDelta idx kept hs)) refl
+            | rsDrop => refl
+            | rsRelease idx =>
+                rewrite (plus-assoc conn (heldAt idx hs) (sumHeld (clearHeld idx hs))) motive (λ z → {z ≡ plus conn (sumHeld hs) : Nat}) in
+                  rewrite (clearHeld-sum hs idx) motive (λ z → {plus conn z ≡ plus conn (sumHeld hs) : Nat}) in refl)
+
+-- Connection-wide conservation across any arbitrary trace of transitions.
+def recv-trace-invariant : evidence Π (limit : Nat) → Π (tr : RecvTrace) → Π (m : ConnModel) → Π (inv : {modelTotal m ≡ limit : Nat}) → {modelTotal (runTrace m tr) ≡ limit : Nat} :=
+  λ (limit : Nat) → λ (tr : RecvTrace) →
+    match tr motive (λ t → Π (m0 : ConnModel) → Π (i0 : {modelTotal m0 ≡ limit : Nat}) → {modelTotal (runTrace m0 t) ≡ limit : Nat})
+      | rtNil => λ (m0 : ConnModel) → λ (i0 : {modelTotal m0 ≡ limit : Nat}) → i0
+      | rtCons ev rest => λ (m0 : ConnModel) → λ (i0 : {modelTotal m0 ≡ limit : Nat}) →
+          recv-trace-invariant limit rest (stepModel m0 ev)
+            (rewrite (stepModel-preserves m0 ev) motive (λ z → {z ≡ limit : Nat}) in i0)
+
+-- Starting from recvLimitN maxBody with no streams open, conn + sum(held)
+-- equals recvLimitN maxBody after any trace of opens, DATA frames, drops,
+-- and releases.
+def recv-conn-invariant : evidence Π (maxBody : Nat) → Π (tr : RecvTrace) → {modelTotal (runTrace (cmod (recvLimitN maxBody) hNil) tr) ≡ recvLimitN maxBody : Nat} :=
+  λ (maxBody : Nat) → λ (tr : RecvTrace) →
+    recv-trace-invariant (recvLimitN maxBody) tr (cmod (recvLimitN maxBody) hNil) (plus-zero (recvLimitN maxBody))
 
 -- recvData: an empty DATA frame is always allowed, keeps both windows
 -- and held unchanged, and sends no WINDOW_UPDATE.
@@ -2225,20 +2528,42 @@ def init-from-min : evidence {initialN 1 0 sNeg 2147483648 ≡ wres clsConn flow
 -- Receive-window sizing and refund policy (§6.5.2, §6.9).
 def recv-lim-zero : evidence {recvLimitN 0 ≡ 65535 : Nat} := refl
 def recv-lim-small : evidence {recvLimitN 8 ≡ 65535 : Nat} := refl
-def recv-lim-default : evidence {recvLimitN 65535 ≡ 65535 : Nat} := refl
-def recv-lim-above : evidence {recvLimitN 65536 ≡ 65536 : Nat} := refl
-def recv-lim-8m : evidence {recvLimitN 8388608 ≡ 8388608 : Nat} := refl
+def recv-lim-floor-edge : evidence {recvLimitN 49151 ≡ 65535 : Nat} := refl
+def recv-lim-above-floor : evidence {recvLimitN 49152 ≡ 65536 : Nat} := refl
+def recv-lim-default : evidence {recvLimitN 65535 ≡ 81919 : Nat} := refl
+def recv-lim-above : evidence {recvLimitN 65536 ≡ 81920 : Nat} := refl
+def recv-lim-8m : evidence {recvLimitN 8388608 ≡ 8404992 : Nat} := refl
+def recv-lim-near-max : evidence {recvLimitN 2147467263 ≡ 2147483647 : Nat} := refl
 def recv-lim-max : evidence {recvLimitN 2147483647 ≡ 2147483647 : Nat} := refl
 def recv-lim-over : evidence {recvLimitN 2147483648 ≡ 2147483647 : Nat} := refl
 def recv-lim-u32max : evidence {recvLimitN 4294967295 ≡ 2147483647 : Nat} := refl
-def recv-init-8m : evidence {recvInitialWindowN 8388608 ≡ 8388608 : Nat} := refl
+def recv-budget-zero : evidence {recvBodyBudgetN 0 ≡ 49151 : Nat} := refl
+def recv-budget-floor : evidence {recvBodyBudgetN 49151 ≡ 49151 : Nat} := refl
+def recv-budget-default : evidence {recvBodyBudgetN 65535 ≡ 65535 : Nat} := refl
+def recv-budget-8m : evidence {recvBodyBudgetN 8388608 ≡ 8388608 : Nat} := refl
+def recv-budget-max : evidence {recvBodyBudgetN 2147483647 ≡ 2147467263 : Nat} := refl
+def recv-budget-over : evidence {recvBodyBudgetN 2147483648 ≡ 2147467263 : Nat} := refl
+def recv-init-8m : evidence {recvInitialWindowN 8388608 ≡ 8404992 : Nat} := refl
 def recv-raise-zero : evidence {recvConnRaiseN 0 ≡ 0 : Nat} := refl
-def recv-raise-default : evidence {recvConnRaiseN 65535 ≡ 0 : Nat} := refl
-def recv-raise-one : evidence {recvConnRaiseN 65536 ≡ 1 : Nat} := refl
-def recv-raise-8m : evidence {recvConnRaiseN 8388608 ≡ 8323073 : Nat} := refl
+def recv-raise-floor : evidence {recvConnRaiseN 49151 ≡ 0 : Nat} := refl
+def recv-raise-one : evidence {recvConnRaiseN 49152 ≡ 1 : Nat} := refl
+def recv-raise-default : evidence {recvConnRaiseN 65535 ≡ 16384 : Nat} := refl
+def recv-raise-8m : evidence {recvConnRaiseN 8388608 ≡ 8339457 : Nat} := refl
 def recv-raise-max : evidence {recvConnRaiseN 2147483647 ≡ 2147418112 : Nat} := refl
 def recv-raise-over : evidence {recvConnRaiseN 2147483648 ≡ 2147418112 : Nat} := refl
-def recv-raise-8m-applies : evidence {updateN 0 sPos 65535 8323073 ≡ wres clsOk noError (vPos 8388608) : WinRes} := refl
+def recv-raise-8m-applies : evidence {updateN 0 sPos 65535 8339457 ≡ wres clsOk noError (vPos 8404992) : WinRes} := refl
+-- Body admission at HEADERS and DATA.
+def body-hdr-no-len : evidence {bodyHeaderAdmitN 0 999999 8 0 ≡ baOk : BodyAdmit} := refl
+def body-hdr-exact : evidence {bodyHeaderAdmitN 1 8388608 8388608 0 ≡ baOk : BodyAdmit} := refl
+def body-hdr-over : evidence {bodyHeaderAdmitN 1 8388609 8388608 0 ≡ baTooLarge : BodyAdmit} := refl
+def body-hdr-over-es : evidence {bodyHeaderAdmitN 1 8388609 8388608 1 ≡ baOk : BodyAdmit} := refl
+def body-hdr-zero-max : evidence {bodyHeaderAdmitN 1 1 0 0 ≡ baTooLarge : BodyAdmit} := refl
+def body-data-zero-ok : evidence {bodyDataAdmitN 8388608 8388608 0 8388608 ≡ baOk : BodyAdmit} := refl
+def body-data-exact-ok : evidence {bodyDataAdmitN 8372224 8372224 16384 8388608 ≡ baOk : BodyAdmit} := refl
+def body-data-over-stream : evidence {bodyDataAdmitN 8388608 8388608 1 8388608 ≡ baTooLarge : BodyAdmit} := refl
+def body-data-over-conn : evidence {bodyDataAdmitN 3145728 8388608 16384 8388608 ≡ baConnFull : BodyAdmit} := refl
+def body-data-stream-beats-conn : evidence {bodyDataAdmitN 8388608 8388608 16384 8388608 ≡ baTooLarge : BodyAdmit} := refl
+def body-data-small-cap-multi : evidence {bodyDataAdmitN 4 20 4 8 ≡ baOk : BodyAdmit} := refl
 -- Unpadded DATA held until release: no WINDOW_UPDATE on arrival.
 def recv-data-unpadded : evidence {recvDataN sPos 65535 sPos 65535 0 1000 1000 1 0 ≡ ractres clsOk noError (vPos 64535) (vPos 64535) 0 0 1000 : RecvActRes} := refl
 -- Padded DATA while open: pad-length + padding refunded to both conn and stream.

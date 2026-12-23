@@ -307,14 +307,35 @@ static void test_flow_random(void) {
 
 /* ---- reference: receive-window policy (§6.5.2, §6.9) ------------------ */
 
+enum { HEADROOM = 16384 };
+
 static uint64_t ref_recv_limit(uint64_t mb) {
-  if (mb < 65535u) return 65535u;
-  if (mb > (uint64_t)MAXW) return (uint64_t)MAXW;
-  return mb;
+  uint64_t target = mb > UINT64_MAX - (uint64_t)HEADROOM ? UINT64_MAX : mb + (uint64_t)HEADROOM;
+  if (target < 65535u) return 65535u;
+  if (target > (uint64_t)MAXW) return (uint64_t)MAXW;
+  return target;
+}
+
+static uint64_t ref_recv_budget(uint64_t mb) {
+  return ref_recv_limit(mb) - (uint64_t)HEADROOM;
 }
 
 static uint64_t ref_recv_raise(uint64_t mb) {
   return ref_recv_limit(mb) - 65535u;
+}
+
+static h2sem_BodyAdmit ref_body_header_admit(uint64_t has_len, uint64_t len, uint64_t mb,
+                                             uint64_t es) {
+  if (!has_len || es) return h2sem_muro__tag_BodyAdmit_baOk;
+  return len > mb ? h2sem_muro__tag_BodyAdmit_baTooLarge : h2sem_muro__tag_BodyAdmit_baOk;
+}
+
+static h2sem_BodyAdmit ref_body_data_admit(uint64_t sh, uint64_t ch, uint64_t n, uint64_t mb) {
+  uint64_t budget = ref_recv_budget(mb);
+  if (n == 0) return h2sem_muro__tag_BodyAdmit_baOk;
+  if (sh > mb || n > mb - sh) return h2sem_muro__tag_BodyAdmit_baTooLarge;
+  if (ch > budget || n > budget - ch) return h2sem_muro__tag_BodyAdmit_baConnFull;
+  return h2sem_muro__tag_BodyAdmit_baOk;
 }
 
 typedef struct {
@@ -367,20 +388,38 @@ static RRecvRel ref_recv_release(int64_t c, uint64_t held) {
 
 static void check_recv_limit(uint64_t mb) {
   uint64_t wl = ref_recv_limit(mb);
+  uint64_t wb = ref_recv_budget(mb);
   uint64_t wr = ref_recv_raise(mb);
   uint64_t gl = h2sem_recvLimit(mb);
+  uint64_t gb = h2sem_recvBodyBudget(mb);
   uint64_t gi = h2sem_recvInitialWindow(mb);
   uint64_t gr = h2sem_recvConnRaise(mb);
-  CHECK(gl == wl && gi == wl && gr == wr,
-        "recvLimit/Raise(%llu): got %llu/%llu/%llu want %llu/%llu",
-        (unsigned long long)mb, (unsigned long long)gl, (unsigned long long)gi,
-        (unsigned long long)gr, (unsigned long long)wl, (unsigned long long)wr);
+  CHECK(gl == wl && gb == wb && gi == wl && gr == wr && h2sem_recvHeadroom() == (uint64_t)HEADROOM,
+        "recvLimit/Budget/Raise(%llu): got %llu/%llu/%llu/%llu want %llu/%llu/%llu",
+        (unsigned long long)mb, (unsigned long long)gl, (unsigned long long)gb,
+        (unsigned long long)gi, (unsigned long long)gr, (unsigned long long)wl,
+        (unsigned long long)wb, (unsigned long long)wr);
   CHECK(gl >= 65535u && gl <= (uint64_t)MAXW, "recvLimit range");
+  CHECK(gb + (uint64_t)HEADROOM == gl, "recvBodyBudget + headroom == recvLimit");
   if (gr > 0) {
     h2sem_Win w = h2sem_windowUpdate(0, h2sem_defaultWindow(), gr);
     CHECK(h2sem_winClass(w) == C_OK && h2sem_winValue(w) == (int64_t)gl,
           "recvConnRaise applies cleanly");
   }
+}
+
+static void check_body_admit(uint64_t sh, uint64_t ch, uint64_t n, uint64_t mb,
+                             uint64_t has_len, uint64_t len, uint64_t es) {
+  h2sem_BodyAdmit gh = h2sem_bodyHeaderAdmit(has_len, len, mb, es);
+  h2sem_BodyAdmit wh = ref_body_header_admit(has_len, len, mb, es);
+  CHECK(gh == wh, "bodyHeaderAdmit(%llu,%llu,%llu,%llu): got %d want %d",
+        (unsigned long long)has_len, (unsigned long long)len,
+        (unsigned long long)mb, (unsigned long long)es, (int)gh, (int)wh);
+  h2sem_BodyAdmit gd = h2sem_bodyDataAdmit(sh, ch, n, mb);
+  h2sem_BodyAdmit wd = ref_body_data_admit(sh, ch, n, mb);
+  CHECK(gd == wd, "bodyDataAdmit(%llu,%llu,%llu,%llu): got %d want %d",
+        (unsigned long long)sh, (unsigned long long)ch,
+        (unsigned long long)n, (unsigned long long)mb, (int)gd, (int)wd);
 }
 
 static void check_recv_data(int64_t c, int64_t s, uint64_t held, uint64_t flen,
@@ -408,10 +447,18 @@ static void check_recv_release(int64_t c, uint64_t held) {
 
 static void test_recv_policy(void) {
   static const uint64_t mbs[] = {
-    0, 1, 8, 1024, 65534, 65535, 65536, 100000, 1048576, 8388608,
-    0x7ffffffeu, 0x7fffffffu, 0x80000000u, 0xffffffffu, UINT64_MAX - 1, UINT64_MAX
+    0, 1, 8, 1024, 49151, 49152, 65534, 65535, 65536, 100000, 1048576, 8388608,
+    0x7fffbfffu, 0x7fffc000u, 0x7ffffffeu, 0x7fffffffu, 0x80000000u, 0xffffffffu,
+    UINT64_MAX - 16384u, UINT64_MAX - 1, UINT64_MAX
   };
   for (size_t i = 0; i < N(mbs); i++) check_recv_limit(mbs[i]);
+  for (size_t i = 0; i < N(mbs); i++) {
+    for (size_t j = 0; j < N(mbs); j++) {
+      check_body_admit(mbs[i], mbs[j], 0, mbs[i], 0, mbs[j], 0);
+      check_body_admit(mbs[i], mbs[j], 1, mbs[j], 1, mbs[i], 0);
+      check_body_admit(mbs[i], mbs[j], 16384, mbs[j], 1, mbs[i], 1);
+    }
+  }
   for (size_t i = 0; i < N(edgesW); i++)
     for (size_t j = 0; j < N(edgesI); j++)
       check_recv_release(edgesW[i], edgesI[j]);
@@ -423,14 +470,18 @@ static void test_recv_policy(void) {
     uint64_t flen = rand_len();
     uint64_t dlen = below(3) ? flen : (below(2) ? (flen ? below(flen + 1) : 0) : rand_len());
     uint64_t held = below(3) ? edgesI[below(N(edgesI))] : below(1ULL << 31);
+    uint64_t cheld = below(3) ? edgesI[below(N(edgesI))] : below(1ULL << 31);
     check_recv_data(c, s, held, flen, dlen, below(3), below(3));
     check_recv_release(c, held);
+    check_body_admit(held, cheld, dlen, mb, below(3), below(3) ? mb + below(3) : next64(), below(3));
   }
-  /* Multi-stream connection invariant simulation: conn + sum(held) == L,
+  /* Multi-stream connection invariant simulation with bodyDataAdmit:
+     conn + sum(held) == L, sum(held) <= B, conn >= 16384 (never stalls),
      and stream + held == L for every open stream regardless of padding. */
   for (int trial = 0; trial < 2000; trial++) {
-    uint64_t mb = trial % 4 == 0 ? 65535 : (trial % 4 == 1 ? 100000 : (trial % 4 == 2 ? 0 : 8388608));
+    uint64_t mb = trial % 5 == 0 ? 65535 : (trial % 5 == 1 ? 100000 : (trial % 5 == 2 ? 0 : (trial % 5 == 3 ? 49152 : 8388608)));
     uint64_t L = h2sem_recvLimit(mb);
+    uint64_t B = h2sem_recvBodyBudget(mb);
     uint64_t raise = h2sem_recvConnRaise(mb);
     int64_t cw = h2sem_defaultWindow();
     if (raise) {
@@ -453,26 +504,43 @@ static void test_recv_policy(void) {
         sw[k] = (int64_t)h2sem_recvInitialWindow(mb);
         open[k] = 1;
       } else {
+        uint64_t total_before = hd[0] + hd[1] + hd[2] + hd[3];
         uint64_t room = cw < sw[k] ? (uint64_t)cw : (uint64_t)sw[k];
-        uint64_t flen = room ? below(room < 4096 ? room + 1 : 4097) : 0;
+        if (room > 16384) room = 16384;
+        uint64_t flen = room ? below(room + 1) : 0;
         uint64_t pad = flen ? below(flen < 256 ? flen + 1 : 256) : 0;
         uint64_t dlen = flen - pad;
-        uint64_t keep = below(5) ? 1 : 0;
+        h2sem_BodyAdmit adm = h2sem_bodyDataAdmit(hd[k], total_before, dlen, mb);
+        uint64_t keep = (adm == h2sem_muro__tag_BodyAdmit_baOk) ? 1 : 0;
         uint64_t es = below(6) ? 0 : 1;
         h2sem_RecvAct ra = h2sem_recvData(cw, sw[k], hd[k], flen, dlen, keep, es);
         CHECK(h2sem_ractClass(ra) == C_OK, "sim data ok");
         cw = h2sem_ractConn(ra);
         sw[k] = h2sem_ractStream(ra);
         hd[k] = h2sem_ractHeld(ra);
-        if (!keep || es) open[k] = 0;
+        if (!keep) {
+          /* Host releases rejected stream (413 or REFUSED_STREAM) right away. */
+          h2sem_RecvRel rel = h2sem_recvRelease(cw, hd[k]);
+          CHECK(h2sem_rrelClass(rel) == C_OK && h2sem_rrelHeld(rel) == 0, "sim reject release ok");
+          cw = h2sem_rrelConn(rel);
+          hd[k] = 0;
+          open[k] = 0;
+        } else if (es) {
+          open[k] = 0;
+        }
       }
       uint64_t total_held = hd[0] + hd[1] + hd[2] + hd[3];
       CHECK((uint64_t)cw + total_held == L, "sim conn invariant %lld + %llu != %llu",
             (long long)cw, (unsigned long long)total_held, (unsigned long long)L);
-      CHECK(total_held <= L, "sim buffered bound");
+      CHECK(total_held <= B, "sim buffered bound %llu > %llu",
+            (unsigned long long)total_held, (unsigned long long)B);
+      CHECK(cw >= (int64_t)HEADROOM, "sim conn headroom %lld < %d", (long long)cw, HEADROOM);
       for (int j = 0; j < 4; j++)
-        if (open[j])
+        if (open[j]) {
           CHECK((uint64_t)sw[j] + hd[j] == L, "sim stream invariant");
+          CHECK(hd[j] <= mb, "sim stream maxBody");
+          CHECK(sw[j] >= (int64_t)HEADROOM, "sim stream headroom");
+        }
     }
   }
 }
