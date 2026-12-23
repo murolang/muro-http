@@ -2638,11 +2638,218 @@ static void test_trailer_end_stream(void) {
   }
 }
 
+/* Sum of WINDOW_UPDATE increments on stream sid in p[0..n). */
+static uint64_t wu_sum(const uint8_t *p, size_t n, uint32_t sid) {
+  size_t i = 0;
+  uint64_t total = 0;
+  while (i + 9 <= n) {
+    uint32_t len = ((uint32_t)p[i] << 16) | ((uint32_t)p[i + 1] << 8) | p[i + 2];
+    uint8_t ty = p[i + 3];
+    uint32_t id = (((uint32_t)p[i + 5] & 0x7fu) << 24) | ((uint32_t)p[i + 6] << 16) |
+                  ((uint32_t)p[i + 7] << 8) | p[i + 8];
+    if (i + 9 + len > n) break;
+    if (ty == 8 && len == 4 && id == sid) {
+      uint32_t inc = (((uint32_t)p[i + 9] & 0x7fu) << 24) | ((uint32_t)p[i + 10] << 16) |
+                     ((uint32_t)p[i + 11] << 8) | p[i + 12];
+      total += inc;
+    }
+    i += 9 + len;
+  }
+  return total;
+}
+
+/* RFC 9113 §6.5.2 & §6.9 receive-window policy: sizing from max_body,
+   one-time connection raise, hold-until-release connection bound,
+   refund on handler completion / peer RST / 413 discard, and immediate
+   padding refund on both connection and stream windows. */
+static void test_recv_window_policy(void) {
+  static const uint8_t POST_BLOCK[] = {0x83, 0x86, 0x84};
+  static uint8_t chunk[16384];
+  uint8_t b[131072];
+  size_t n, pn = 0;
+  const uint8_t *p;
+  HostH2 *c;
+  memset(chunk, 'a', sizeof chunk);
+
+  /* 1. Sizing: small max_body advertises 65535 and sends no initial conn WU;
+     larger max_body advertises max_body and sends one-time raise (max_body - 65535). */
+  {
+    static const uint64_t caps[] = {0, 8, 65535, 100000, 8388608};
+    for (size_t k = 0; k < sizeof(caps) / sizeof(caps[0]); k++) {
+      uint64_t want = caps[k] < 65535 ? 65535 : caps[k];
+      uint64_t want_raise = want - 65535;
+      c = host_h2_new(handle, NULL, caps[k], 16);
+      CHECK(c != NULL, "recv policy alloc %llu", (unsigned long long)caps[k]);
+      if (!c) continue;
+      p = host_h2_pending(c, &pn);
+      CHECK(p && settings_value(p, pn, 4) == (long)want,
+            "max_body %llu advertised initial window %ld want %llu",
+            (unsigned long long)caps[k], p ? settings_value(p, pn, 4) : -1,
+            (unsigned long long)want);
+      host_h2_consume(c, pn);
+      n = preface_settings(b, sizeof b);
+      CHECK(host_h2_input(c, b, n) == 0, "recv policy preface %llu", (unsigned long long)caps[k]);
+      p = host_h2_pending(c, &pn);
+      CHECK(wu_sum(p, pn, 0) == want_raise,
+            "max_body %llu conn raise %llu want %llu",
+            (unsigned long long)caps[k], (unsigned long long)wu_sum(p, pn, 0),
+            (unsigned long long)want_raise);
+      host_h2_free(c);
+    }
+  }
+
+  /* 2. Hold-until-release & connection bound: two streams fill all 65535
+     bytes with no WU emitted; 1 more byte triggers GOAWAY FLOW_CONTROL_ERROR (3). */
+  c = host_h2_new(handle, NULL, 65535, 16);
+  CHECK(c != NULL, "alloc recv bound");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "recv bound preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+
+    n = put_frame(b, sizeof b, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 7232); /* 40000 on stream 1 */
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 3, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 9151); /* 25535 on stream 3; total 65535 */
+    CHECK(host_h2_input(c, b, n) == 0, "recv bound fill 65535 ok");
+    CHECK(!host_h2_closing(c), "recv bound stays open at 65535");
+    p = host_h2_pending(c, &pn);
+    CHECK(wu_sum(p, pn, 0) == 0 && wu_sum(p, pn, 1) == 0 && wu_sum(p, pn, 3) == 0,
+          "no WU while bodies held: c=%llu s1=%llu s3=%llu",
+          (unsigned long long)wu_sum(p, pn, 0), (unsigned long long)wu_sum(p, pn, 1),
+          (unsigned long long)wu_sum(p, pn, 3));
+
+    /* 1 byte past connection window -> GOAWAY FLOW_CONTROL_ERROR (3). */
+    n = put_frame(b, sizeof b, 0, 0x01, 3, chunk, 1);
+    CHECK(host_h2_input(c, b, n) < 0, "recv bound over 65535 rejected");
+    expect_goaway_code(c, 3, "recv bound over 65535");
+    host_h2_free(c);
+  }
+
+  /* 3. Refund on handler completion: finishing stream 1 returns 40000 to
+     conn window, letting stream 3 finish cleanly and return 35535. */
+  c = host_h2_new(handle, NULL, 65535, 16);
+  CHECK(c != NULL, "alloc recv refund");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "recv refund preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+
+    n = put_frame(b, sizeof b, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 7232); /* 40000 */
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 3, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 9151); /* 25535 */
+    CHECK(host_h2_input(c, b, n) == 0, "recv refund fill ok");
+    /* Finish stream 1 with empty DATA+END_STREAM at window 0. */
+    n = put_frame(b, sizeof b, 0, 0x01, 1, NULL, 0);
+    CHECK(host_h2_input(c, b, n) == 0, "recv refund end stream 1");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 1), "stream 1 answered");
+    CHECK(wu_sum(p, pn, 0) == 40000, "stream 1 release refunded %llu want 40000",
+          (unsigned long long)wu_sum(p, pn, 0));
+    host_h2_consume(c, pn);
+
+    /* Now stream 3 sends 10000 more bytes + END_STREAM. */
+    n = put_frame(b, sizeof b, 0, 0x01, 3, chunk, 10000);
+    CHECK(host_h2_input(c, b, n) == 0, "stream 3 after refund ok");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 3), "stream 3 answered");
+    CHECK(wu_sum(p, pn, 0) == 35535, "stream 3 release refunded %llu want 35535",
+          (unsigned long long)wu_sum(p, pn, 0));
+    host_h2_free(c);
+  }
+
+  /* 4. Refund on peer RST_STREAM and on 413 body discard. */
+  c = host_h2_new(handle, NULL, 100, 16);
+  CHECK(c != NULL, "alloc recv rst+413");
+  if (c) {
+    static const uint8_t rst_cancel[4] = {0, 0, 0, 8};
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "rst+413 preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+
+    /* Stream 1 holds 80 bytes, then peer sends RST_STREAM -> 80 refunded. */
+    n = put_frame(b, sizeof b, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 80);
+    CHECK(host_h2_input(c, b, n) == 0, "rst hold 80");
+    p = host_h2_pending(c, &pn);
+    CHECK(wu_sum(p, pn, 0) == 0, "no WU before peer RST");
+    n = put_frame(b, sizeof b, 3, 0x00, 1, rst_cancel, 4);
+    CHECK(host_h2_input(c, b, n) == 0, "peer RST input");
+    p = host_h2_pending(c, &pn);
+    CHECK(wu_sum(p, pn, 0) == 80, "peer RST refunded %llu want 80",
+          (unsigned long long)wu_sum(p, pn, 0));
+    host_h2_consume(c, pn);
+
+    /* Stream 3 holds 60 bytes, then receives 60 more (> max_body 100) -> 413 and 120 refunded. */
+    n = put_frame(b, sizeof b, 1, 0x04, 3, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 60);
+    CHECK(host_h2_input(c, b, n) == 0, "413 hold 60");
+    p = host_h2_pending(c, &pn);
+    CHECK(wu_sum(p, pn, 0) == 0, "no WU before 413");
+    n = put_frame(b, sizeof b, 0, 0x01, 3, chunk, 60);
+    CHECK(host_h2_input(c, b, n) == 0, "413 over max_body");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && contains(p, pn, "413"), "413 queued");
+    CHECK(wu_sum(p, pn, 0) == 120, "413 refunded %llu want 120",
+          (unsigned long long)wu_sum(p, pn, 0));
+    host_h2_free(c);
+  }
+
+  /* 5. Heavy padding refunded to stream and connection: 400 padded frames
+     of 2 bytes body + 200 bytes padding (81200 wire bytes > 65535 window,
+     800 body bytes <= max_body 1024) succeed without FLOW_CONTROL_ERROR. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "alloc recv padding");
+  if (c) {
+    uint8_t padded[1 + 2 + 200];
+    uint64_t total_cwu = 0, total_swu = 0;
+    padded[0] = 200;
+    padded[1] = 'x';
+    padded[2] = 'y';
+    memset(padded + 3, 0, 200);
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "padding open");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int f = 0; f < 400; f++) {
+      uint8_t fl = (uint8_t)(0x08 | (f == 399 ? 0x01 : 0x00));
+      n = put_frame(b, sizeof b, 0, fl, 1, padded, sizeof padded);
+      CHECK(host_h2_input(c, b, n) == 0, "padded frame %d ok", f);
+      p = host_h2_pending(c, &pn);
+      if (p) {
+        total_cwu += wu_sum(p, pn, 0);
+        total_swu += wu_sum(p, pn, 1);
+        if (f == 399) CHECK(headers_on(p, pn, 1) && rst_code(p, pn, 1) < 0, "padded stream served");
+        host_h2_consume(c, pn);
+      }
+    }
+    CHECK(!host_h2_closing(c), "padding conn open");
+    CHECK(total_cwu == 400ULL * sizeof(padded), "padding conn WU %llu want %llu",
+          (unsigned long long)total_cwu, (unsigned long long)(400ULL * sizeof(padded)));
+    /* 399 open frames refunded 201 bytes padding each; final END_STREAM frame sends no stream WU. */
+    CHECK(total_swu == 399ULL * 201ULL, "padding stream WU %llu want %llu",
+          (unsigned long long)total_swu, (unsigned long long)(399ULL * 201ULL));
+    host_h2_free(c);
+  }
+}
+
 int main(void) {
   test_first_frame_settings();
   test_even_stream_id();
   test_streams_concurrency_edge_cases();
   test_trailer_end_stream();
+  test_recv_window_policy();
   test_dyn_decode_oom();
   test_dyn_encode_oom();
   test_body_oom();

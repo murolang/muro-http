@@ -114,6 +114,14 @@ data WinRes : Type where
 data AcctRes : Type where
   ares : Π (c : Class) → Π (e : ErrCode) → Π (conn : SVal) → Π (stream : SVal) → AcctRes
 
+-- Result of recvData as the ExUnit suite sees it.
+data RecvActRes : Type where
+  ractres : Π (c : Class) → Π (e : ErrCode) → Π (conn : SVal) → Π (stream : SVal) → Π (connWu : Nat) → Π (streamWu : Nat) → Π (held : Nat) → RecvActRes
+
+-- Result of recvRelease as the ExUnit suite sees it.
+data RecvRelRes : Type where
+  rrelres : Π (c : Class) → Π (e : ErrCode) → Π (conn : SVal) → Π (wu : Nat) → Π (held : Nat) → RecvRelRes
+
 -- DATA counted against content-length.
 data BodyRes : Type where
   bres : Π (f : Fault) → Π (got : Nat) → BodyRes
@@ -132,6 +140,23 @@ unboxed data Win : Type where
 -- The connection and stream windows after DATA.
 unboxed data Acct : Type where
   acct : Π (+ cls : U64) → Π (+ code : U64) → Π (+ conn : I64) → Π (+ stream : I64) → Acct
+
+-- Receive-window policy result for one received DATA frame. cls and
+-- code match Acct (0 ok, 2 stream FLOW_CONTROL_ERROR, 3 connection
+-- FLOW_CONTROL_ERROR). conn and stream are the receive windows after
+-- applying connWu and streamWu (WINDOW_UPDATE increments to send, 0
+-- for none). held is the stream's new held request-body byte count.
+unboxed data RecvAct : Type where
+  ract : Π (+ cls : U64) → Π (+ code : U64) → Π (+ conn : I64) → Π (+ stream : I64) → Π (+ connWu : U64) → Π (+ streamWu : U64) → Π (+ held : U64) → RecvAct
+
+-- Receive-window policy result for releasing a stream's held request
+-- body back to the connection window. cls and code match Win (0 ok,
+-- 3 connection FLOW_CONTROL_ERROR if held > 2^31-1 or conn + held >
+-- 2^31-1). conn is the updated connection window, wu the stream 0
+-- WINDOW_UPDATE increment to send (0 for none), and held the
+-- remaining held count (0 once released).
+unboxed data RecvRel : Type where
+  rrel : Π (+ cls : U64) → Π (+ code : U64) → Π (+ conn : I64) → Π (+ wu : U64) → Π (+ held : U64) → RecvRel
 
 -- The field block so far. fault: the first Fault word (0 none). seen:
 -- the pseudo-header fields seen (bits 1 :method, 2 :scheme,
@@ -196,6 +221,12 @@ def has : run Π (+ bits : U64) → Π (+ bit : U64) → WBool :=
 def plus64 : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
   λ (+ a : U64) → λ (+ b : U64) → addi a b
 
+def addSat : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) →
+    match (addc a b) motive (λ _ → U64)
+      | wsome c => c
+      | wnone => noti (toU64 0)
+
 def or64 : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
   λ (+ a : U64) → λ (+ b : U64) → ori a b
 
@@ -204,6 +235,7 @@ def or64 : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
 def maxWindow : run I64 := toI64 2147483647
 def minWindow : run I64 := subi (toI64 0) (toI64 2147483648)
 def defaultWindow : run I64 := toI64 65535
+def defaultWindowWord : run U64 := toU64 65535
 def maxWindowWord : run U64 := toU64 2147483647
 def incrMask : run U64 := toU64 2147483647
 def nilWin : run I64 := toI64 0
@@ -271,6 +303,16 @@ def minPick : run Π (+ le : WBool) → Π (+ a : U64) → Π (+ b : U64) → U6
 -- The smaller of two words; on a tie, the first.
 def minWord : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
   λ (+ a : U64) → λ (+ b : U64) → minPick (lei a b) a b
+
+def maxPick : run Π (+ le : WBool) → Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ le : WBool) → λ (+ a : U64) → λ (+ b : U64) →
+    match le motive (λ _ → U64)
+      | wtrue => b
+      | wfalse => a
+
+-- The larger of two words; on a tie, the second.
+def maxWord : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → maxPick (lei a b) a b
 
 def sendPick : run Π (+ c : I64) → Π (+ s : I64) → Π (+ maxFrame : U64) → Π (+ cBlocked : WBool) → Π (+ sBlocked : WBool) → U64 :=
   λ (+ c : I64) → λ (+ s : I64) → λ (+ maxFrame : U64) → λ (+ cBlocked : WBool) → λ (+ sBlocked : WBool) →
@@ -379,6 +421,101 @@ def initialUpdate : run Π (+ old : U64) → Π (+ new : U64) → Π (+ w : I64)
   λ (+ old : U64) → λ (+ new : U64) → λ (+ w : I64) →
     initialPick old new w (initialTooBig new) (initialOver old new w) (initialUnder old new w)
 
+-- Receive-window sizing and refund policy for buffered request bodies
+-- (RFC 9113 §6.5.2, §6.9).
+
+-- Receive window target for a configured request-body limit maxBody:
+-- max(maxBody, 65535), capped at 2^31-1. Both the advertised
+-- SETTINGS_INITIAL_WINDOW_SIZE and the connection receive window use
+-- this limit, so buffered request bodies across a connection stay
+-- within recvLimit maxBody.
+def recvLimit : run Π (+ maxBody : U64) → U64 :=
+  λ (+ maxBody : U64) → minWord (maxWord maxBody defaultWindowWord) maxWindowWord
+
+-- Advertised SETTINGS_INITIAL_WINDOW_SIZE (and each stream's initial
+-- receive window) for maxBody.
+def recvInitialWindow : run Π (+ maxBody : U64) → U64 :=
+  λ (+ maxBody : U64) → recvLimit maxBody
+
+-- One-time connection WINDOW_UPDATE increment after the preface to
+-- raise the connection receive window from defaultWindow (65535) to
+-- recvLimit maxBody. 0 means send no WINDOW_UPDATE frame.
+def recvConnRaise : run Π (+ maxBody : U64) → U64 :=
+  λ (+ maxBody : U64) → subi (recvLimit maxBody) defaultWindowWord
+
+def addWin : run Π (+ w : I64) → Π (+ n : U64) → I64 :=
+  λ (+ w : I64) → λ (+ n : U64) → addi w (asI64 n)
+
+-- Octets of a DATA frame of flow-controlled length flen retained in
+-- memory: 0 when keep is 0, else min(dataLen, flen).
+def recvKept : run Π (+ flen : U64) → Π (+ dataLen : U64) → Π (+ keep : U64) → U64 :=
+  λ (+ flen : U64) → λ (+ dataLen : U64) → λ (+ keep : U64) →
+    match (isNil keep) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse => minWord dataLen flen
+
+-- Stream WINDOW_UPDATE increment for unkept (padding) octets: 0 when
+-- not keeping (discarded/reset stream) or when END_STREAM is set, else
+-- unkept (flen - kept). Returning padding credit to the stream prevents
+-- heavy padding from exhausting the stream window before maxBody.
+def recvStreamRefund : run Π (+ unkept : U64) → Π (+ keep : U64) → Π (+ endStream : U64) → U64 :=
+  λ (+ unkept : U64) → λ (+ keep : U64) → λ (+ endStream : U64) →
+    match (wor (isNil keep) (wnot (isNil endStream))) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse => unkept
+
+def recvDataOk : run Π (+ c : I64) → Π (+ s : I64) → Π (+ held : U64) → Π (+ flen : U64) → Π (+ kept : U64) → Π (+ keep : U64) → Π (+ endStream : U64) → RecvAct :=
+  λ (+ c : I64) → λ (+ s : I64) → λ (+ held : U64) → λ (+ flen : U64) → λ (+ kept : U64) → λ (+ keep : U64) → λ (+ endStream : U64) →
+    ract clsOkW codeNone
+      (takeLen c kept)
+      (addWin (takeLen s flen) (recvStreamRefund (subi flen kept) keep endStream))
+      (subi flen kept)
+      (recvStreamRefund (subi flen kept) keep endStream)
+      (addSat held kept)
+
+def recvDataPick : run Π (+ c : I64) → Π (+ s : I64) → Π (+ held : U64) → Π (+ flen : U64) → Π (+ dataLen : U64) → Π (+ keep : U64) → Π (+ endStream : U64) → Π (+ empty : WBool) → Π (+ cOver : WBool) → Π (+ sOver : WBool) → RecvAct :=
+  λ (+ c : I64) → λ (+ s : I64) → λ (+ held : U64) → λ (+ flen : U64) → λ (+ dataLen : U64) → λ (+ keep : U64) → λ (+ endStream : U64) → λ (+ empty : WBool) → λ (+ cOver : WBool) → λ (+ sOver : WBool) →
+    match empty motive (λ _ → RecvAct)
+      | wtrue => ract clsOkW codeNone c s (toU64 0) (toU64 0) held
+      | wfalse =>
+          (match cOver motive (λ _ → RecvAct)
+            | wtrue => ract clsConnW codeFlow c s (toU64 0) (toU64 0) held
+            | wfalse =>
+                (match sOver motive (λ _ → RecvAct)
+                  | wtrue => ract clsStreamW codeFlow c s flen (toU64 0) held
+                  | wfalse => recvDataOk c s held flen (recvKept flen dataLen keep) keep endStream))
+
+-- Account one received DATA frame of flen flow-controlled octets
+-- carrying dataLen body octets (flen - dataLen is pad-length + padding)
+-- under the receive-window policy. keep is non-zero when the host
+-- buffers dataLen octets on the stream and 0 when the frame is dropped
+-- (reset, 413, content-length fault, or stream error). endStream is
+-- non-zero when END_STREAM is set on the DATA frame. Buffered octets
+-- stay charged until recvRelease; unbuffered octets (padding or dropped
+-- frames) are refunded at once.
+def recvData : run Π (+ c : I64) → Π (+ s : I64) → Π (+ held : U64) → Π (+ flen : U64) → Π (+ dataLen : U64) → Π (+ keep : U64) → Π (+ endStream : U64) → RecvAct :=
+  λ (+ c : I64) → λ (+ s : I64) → λ (+ held : U64) → λ (+ flen : U64) → λ (+ dataLen : U64) → λ (+ keep : U64) → λ (+ endStream : U64) →
+    recvDataPick c s held flen dataLen keep endStream (isNil flen) (exceeds c flen) (exceeds s flen)
+
+def recvReleasePick : run Π (+ c : I64) → Π (+ held : U64) → Π (+ nilHeld : WBool) → Π (+ tooBig : WBool) → Π (+ over : WBool) → RecvRel :=
+  λ (+ c : I64) → λ (+ held : U64) → λ (+ nilHeld : WBool) → λ (+ tooBig : WBool) → λ (+ over : WBool) →
+    match nilHeld motive (λ _ → RecvRel)
+      | wtrue => rrel clsOkW codeNone c (toU64 0) (toU64 0)
+      | wfalse =>
+          (match tooBig motive (λ _ → RecvRel)
+            | wtrue => rrel clsConnW codeFlow c (toU64 0) held
+            | wfalse =>
+                (match over motive (λ _ → RecvRel)
+                  | wtrue => rrel clsConnW codeFlow c (toU64 0) held
+                  | wfalse => rrel clsOkW codeNone (addWin c held) held (toU64 0)))
+
+-- Release held octets of buffered request body on a stream back to the
+-- connection receive window (after the response is copied, on 413
+-- discard, on RST_STREAM, or when the stream slot is released).
+def recvRelease : run Π (+ c : I64) → Π (+ held : U64) → RecvRel :=
+  λ (+ c : I64) → λ (+ held : U64) →
+    recvReleasePick c held (isNil held) (lti maxWindowWord held) (lti maxWindow (addWin c held))
+
 -- Getters.
 
 def winClass : run Π (+ r : Win) → U64 :=
@@ -415,6 +552,66 @@ def acctStream : run Π (+ r : Acct) → I64 :=
   λ (+ r : Acct) →
     match r motive (λ _ → I64)
       | acct cls code conn stream => stream
+
+def ractClass : run Π (+ r : RecvAct) → U64 :=
+  λ (+ r : RecvAct) →
+    match r motive (λ _ → U64)
+      | ract cls code conn stream connWu streamWu held => cls
+
+def ractCode : run Π (+ r : RecvAct) → U64 :=
+  λ (+ r : RecvAct) →
+    match r motive (λ _ → U64)
+      | ract cls code conn stream connWu streamWu held => code
+
+def ractConn : run Π (+ r : RecvAct) → I64 :=
+  λ (+ r : RecvAct) →
+    match r motive (λ _ → I64)
+      | ract cls code conn stream connWu streamWu held => conn
+
+def ractStream : run Π (+ r : RecvAct) → I64 :=
+  λ (+ r : RecvAct) →
+    match r motive (λ _ → I64)
+      | ract cls code conn stream connWu streamWu held => stream
+
+def ractConnWu : run Π (+ r : RecvAct) → U64 :=
+  λ (+ r : RecvAct) →
+    match r motive (λ _ → U64)
+      | ract cls code conn stream connWu streamWu held => connWu
+
+def ractStreamWu : run Π (+ r : RecvAct) → U64 :=
+  λ (+ r : RecvAct) →
+    match r motive (λ _ → U64)
+      | ract cls code conn stream connWu streamWu held => streamWu
+
+def ractHeld : run Π (+ r : RecvAct) → U64 :=
+  λ (+ r : RecvAct) →
+    match r motive (λ _ → U64)
+      | ract cls code conn stream connWu streamWu held => held
+
+def rrelClass : run Π (+ r : RecvRel) → U64 :=
+  λ (+ r : RecvRel) →
+    match r motive (λ _ → U64)
+      | rrel cls code conn wu held => cls
+
+def rrelCode : run Π (+ r : RecvRel) → U64 :=
+  λ (+ r : RecvRel) →
+    match r motive (λ _ → U64)
+      | rrel cls code conn wu held => code
+
+def rrelConn : run Π (+ r : RecvRel) → I64 :=
+  λ (+ r : RecvRel) →
+    match r motive (λ _ → I64)
+      | rrel cls code conn wu held => conn
+
+def rrelWu : run Π (+ r : RecvRel) → U64 :=
+  λ (+ r : RecvRel) →
+    match r motive (λ _ → U64)
+      | rrel cls code conn wu held => wu
+
+def rrelHeld : run Π (+ r : RecvRel) → U64 :=
+  λ (+ r : RecvRel) →
+    match r motive (λ _ → U64)
+      | rrel cls code conn wu held => held
 
 -- Words and names.
 
@@ -967,12 +1164,6 @@ def bodyGot : run Π (+ r : Body) → U64 :=
     match r motive (λ _ → U64)
       | body fault got => got
 
-def addSat : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
-  λ (+ a : U64) → λ (+ b : U64) →
-    match (addc a b) motive (λ _ → U64)
-      | wsome c => c
-      | wnone => noti (toU64 0)
-
 def overLength : run Π (+ len : U64) → Π (+ got : U64) → Π (+ n : U64) → WBool :=
   λ (+ len : U64) → λ (+ got : U64) → λ (+ n : U64) →
     wor (lti len got) (lti (subi len got) n)
@@ -1122,6 +1313,33 @@ def recvN : run Π (+ cs : Sign) → Π (+ c : Nat) → Π (+ ss : Sign) → Π 
 def initialN : run Π (+ old : Nat) → Π (+ new : Nat) → Π (+ sg : Sign) → Π (+ w : Nat) → WinRes :=
   λ (+ old : Nat) → λ (+ new : Nat) → λ (+ sg : Sign) → λ (+ w : Nat) →
     winRes (initialUpdate (toU64 old) (toU64 new) (winOf sg w))
+
+def recvLimitN : run Π (+ maxBody : Nat) → Nat :=
+  λ (+ maxBody : Nat) → toNat (recvLimit (toU64 maxBody))
+
+def recvInitialWindowN : run Π (+ maxBody : Nat) → Nat :=
+  λ (+ maxBody : Nat) → toNat (recvInitialWindow (toU64 maxBody))
+
+def recvConnRaiseN : run Π (+ maxBody : Nat) → Nat :=
+  λ (+ maxBody : Nat) → toNat (recvConnRaise (toU64 maxBody))
+
+def recvActRes : run Π (+ r : RecvAct) → RecvActRes :=
+  λ (+ r : RecvAct) →
+    ractres (classOf (ractClass r)) (errOf (ractCode r)) (svalOf (ractConn r)) (svalOf (ractStream r))
+      (toNat (ractConnWu r)) (toNat (ractStreamWu r)) (toNat (ractHeld r))
+
+def recvRelRes : run Π (+ r : RecvRel) → RecvRelRes :=
+  λ (+ r : RecvRel) →
+    rrelres (classOf (rrelClass r)) (errOf (rrelCode r)) (svalOf (rrelConn r))
+      (toNat (rrelWu r)) (toNat (rrelHeld r))
+
+def recvDataN : run Π (+ cs : Sign) → Π (+ c : Nat) → Π (+ ss : Sign) → Π (+ s : Nat) → Π (+ held : Nat) → Π (+ flen : Nat) → Π (+ dataLen : Nat) → Π (+ keep : Nat) → Π (+ endStream : Nat) → RecvActRes :=
+  λ (+ cs : Sign) → λ (+ c : Nat) → λ (+ ss : Sign) → λ (+ s : Nat) → λ (+ held : Nat) → λ (+ flen : Nat) → λ (+ dataLen : Nat) → λ (+ keep : Nat) → λ (+ endStream : Nat) →
+    recvActRes (recvData (winOf cs c) (winOf ss s) (toU64 held) (toU64 flen) (toU64 dataLen) (toU64 keep) (toU64 endStream))
+
+def recvReleaseN : run Π (+ cs : Sign) → Π (+ c : Nat) → Π (+ held : Nat) → RecvRelRes :=
+  λ (+ cs : Sign) → λ (+ c : Nat) → λ (+ held : Nat) →
+    recvRelRes (recvRelease (winOf cs c) (toU64 held))
 
 -- A test block: each field is one octet of name length, the name, one
 -- octet of value length, and the value. A length past the end reads as
@@ -1472,6 +1690,107 @@ def initial-shifts : evidence Π (old : U64) → Π (new : U64) → Π (w : I64)
     rewrite h1 motive (λ z → {initialPick old new w z (initialOver old new w) (initialUnder old new w) ≡ win clsOkW codeNone (shiftWindow old new w) : Win}) in
       rewrite h2 motive (λ y → {initialPick old new w wfalse y (initialUnder old new w) ≡ win clsOkW codeNone (shiftWindow old new w) : Win}) in
         rewrite h3 motive (λ x → {initialPick old new w wfalse wfalse x ≡ win clsOkW codeNone (shiftWindow old new w) : Win}) in refl
+
+-- Receive-window sizing and refund policy (§6.5.2, §6.9).
+
+-- recvLimit never exceeds 2^31-1 for any maxBody.
+def recv-limit-at-most-max : evidence Π (+ mb : U64) → AtMost (recvLimit mb) maxWindowWord :=
+  λ (+ mb : U64) → min-right (maxWord mb defaultWindowWord) maxWindowWord
+
+def recv-initial-eq-limit : evidence Π (mb : U64) → {recvInitialWindow mb ≡ recvLimit mb : U64} :=
+  λ (mb : U64) → refl
+
+-- A body limit at or below 65535 uses defaultWindow (65535) and sends
+-- no one-time connection WINDOW_UPDATE.
+def recv-limit-small : evidence Π (mb : U64) → Π (h : {lei mb defaultWindowWord ≡ wtrue : WBool}) → {recvLimit mb ≡ defaultWindowWord : U64} :=
+  λ (mb : U64) → λ (h : {lei mb defaultWindowWord ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {minWord (maxPick z mb defaultWindowWord) maxWindowWord ≡ defaultWindowWord : U64}) in refl
+
+def recv-conn-raise-small : evidence Π (mb : U64) → Π (h : {lei mb defaultWindowWord ≡ wtrue : WBool}) → {recvConnRaise mb ≡ toU64 0 : U64} :=
+  λ (mb : U64) → λ (h : {lei mb defaultWindowWord ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {subi (minWord (maxPick z mb defaultWindowWord) maxWindowWord) defaultWindowWord ≡ toU64 0 : U64}) in refl
+
+-- A body limit between 65535 and 2^31-1 is kept verbatim.
+def recv-limit-mid : evidence Π (mb : U64) → Π (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → Π (h2 : {lei mb maxWindowWord ≡ wtrue : WBool}) → {recvLimit mb ≡ mb : U64} :=
+  λ (mb : U64) → λ (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → λ (h2 : {lei mb maxWindowWord ≡ wtrue : WBool}) →
+    rewrite h1 motive (λ z → {minWord (maxPick z mb defaultWindowWord) maxWindowWord ≡ mb : U64}) in
+      rewrite h2 motive (λ y → {minPick y mb maxWindowWord ≡ mb : U64}) in refl
+
+-- A body limit above 2^31-1 clamps to 2^31-1, and the one-time raise
+-- brings defaultWindow to maxWindow cleanly.
+def recv-limit-large : evidence Π (mb : U64) → Π (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → Π (h2 : {lei mb maxWindowWord ≡ wfalse : WBool}) → {recvLimit mb ≡ maxWindowWord : U64} :=
+  λ (mb : U64) → λ (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → λ (h2 : {lei mb maxWindowWord ≡ wfalse : WBool}) →
+    rewrite h1 motive (λ z → {minWord (maxPick z mb defaultWindowWord) maxWindowWord ≡ maxWindowWord : U64}) in
+      rewrite h2 motive (λ y → {minPick y mb maxWindowWord ≡ maxWindowWord : U64}) in refl
+
+def recv-conn-raise-large-ok : evidence Π (mb : U64) → Π (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → Π (h2 : {lei mb maxWindowWord ≡ wfalse : WBool}) → {windowUpdate (toU64 0) defaultWindow (recvConnRaise mb) ≡ win clsOkW codeNone maxWindow : Win} :=
+  λ (mb : U64) → λ (h1 : {lei mb defaultWindowWord ≡ wfalse : WBool}) → λ (h2 : {lei mb maxWindowWord ≡ wfalse : WBool}) →
+    rewrite h1 motive (λ z → {windowUpdate (toU64 0) defaultWindow (subi (minWord (maxPick z mb defaultWindowWord) maxWindowWord) defaultWindowWord) ≡ win clsOkW codeNone maxWindow : Win}) in
+      rewrite h2 motive (λ y → {windowUpdate (toU64 0) defaultWindow (subi (minPick y mb maxWindowWord) defaultWindowWord) ≡ win clsOkW codeNone maxWindow : Win}) in refl
+
+-- recvData: an empty DATA frame is always allowed, keeps both windows
+-- and held unchanged, and sends no WINDOW_UPDATE.
+def recv-data-empty : evidence Π (c : I64) → Π (s : I64) → Π (held : U64) → Π (dataLen : U64) → Π (keep : U64) → Π (es : U64) → {recvData c s held (toU64 0) dataLen keep es ≡ ract clsOkW codeNone c s (toU64 0) (toU64 0) held : RecvAct} :=
+  λ (c : I64) → λ (s : I64) → λ (held : U64) → λ (dataLen : U64) → λ (keep : U64) → λ (es : U64) → refl
+
+-- Over the connection window: connection FLOW_CONTROL_ERROR, nothing changes.
+def recv-data-conn-over : evidence Π (c : I64) → Π (s : I64) → Π (held : U64) → Π (flen : U64) → Π (dataLen : U64) → Π (keep : U64) → Π (es : U64) → Π (h0 : {isNil flen ≡ wfalse : WBool}) → Π (h : {exceeds c flen ≡ wtrue : WBool}) → {recvData c s held flen dataLen keep es ≡ ract clsConnW codeFlow c s (toU64 0) (toU64 0) held : RecvAct} :=
+  λ (c : I64) → λ (s : I64) → λ (held : U64) → λ (flen : U64) → λ (dataLen : U64) → λ (keep : U64) → λ (es : U64) → λ (h0 : {isNil flen ≡ wfalse : WBool}) → λ (h : {exceeds c flen ≡ wtrue : WBool}) →
+    rewrite h0 motive (λ e → {recvDataPick c s held flen dataLen keep es e (exceeds c flen) (exceeds s flen) ≡ ract clsConnW codeFlow c s (toU64 0) (toU64 0) held : RecvAct}) in
+      rewrite h motive (λ z → {recvDataPick c s held flen dataLen keep es wfalse z (exceeds s flen) ≡ ract clsConnW codeFlow c s (toU64 0) (toU64 0) held : RecvAct}) in refl
+
+-- Over only the stream window: stream FLOW_CONTROL_ERROR, connection
+-- credit refunded by flen, stream window and held unchanged.
+def recv-data-stream-over : evidence Π (c : I64) → Π (s : I64) → Π (held : U64) → Π (flen : U64) → Π (dataLen : U64) → Π (keep : U64) → Π (es : U64) → Π (h0 : {isNil flen ≡ wfalse : WBool}) → Π (h1 : {exceeds c flen ≡ wfalse : WBool}) → Π (h2 : {exceeds s flen ≡ wtrue : WBool}) → {recvData c s held flen dataLen keep es ≡ ract clsStreamW codeFlow c s flen (toU64 0) held : RecvAct} :=
+  λ (c : I64) → λ (s : I64) → λ (held : U64) → λ (flen : U64) → λ (dataLen : U64) → λ (keep : U64) → λ (es : U64) → λ (h0 : {isNil flen ≡ wfalse : WBool}) → λ (h1 : {exceeds c flen ≡ wfalse : WBool}) → λ (h2 : {exceeds s flen ≡ wtrue : WBool}) →
+    rewrite h0 motive (λ e → {recvDataPick c s held flen dataLen keep es e (exceeds c flen) (exceeds s flen) ≡ ract clsStreamW codeFlow c s flen (toU64 0) held : RecvAct}) in
+      rewrite h1 motive (λ z → {recvDataPick c s held flen dataLen keep es wfalse z (exceeds s flen) ≡ ract clsStreamW codeFlow c s flen (toU64 0) held : RecvAct}) in
+        rewrite h2 motive (λ y → {recvDataPick c s held flen dataLen keep es wfalse wfalse y ≡ ract clsStreamW codeFlow c s flen (toU64 0) held : RecvAct}) in refl
+
+-- Within both windows and dropped (keep = 0): full flen refunded to
+-- connection, 0 to stream, held unchanged.
+def recv-data-drop : evidence Π (c : I64) → Π (s : I64) → Π (held : U64) → Π (flen : U64) → Π (dataLen : U64) → Π (es : U64) → Π (h0 : {isNil flen ≡ wfalse : WBool}) → Π (h1 : {exceeds c flen ≡ wfalse : WBool}) → Π (h2 : {exceeds s flen ≡ wfalse : WBool}) → {recvData c s held flen dataLen (toU64 0) es ≡ ract clsOkW codeNone (takeLen c (toU64 0)) (addWin (takeLen s flen) (toU64 0)) (subi flen (toU64 0)) (toU64 0) (addSat held (toU64 0)) : RecvAct} :=
+  λ (c : I64) → λ (s : I64) → λ (held : U64) → λ (flen : U64) → λ (dataLen : U64) → λ (es : U64) → λ (h0 : {isNil flen ≡ wfalse : WBool}) → λ (h1 : {exceeds c flen ≡ wfalse : WBool}) → λ (h2 : {exceeds s flen ≡ wfalse : WBool}) →
+    rewrite h0 motive (λ e → {recvDataPick c s held flen dataLen (toU64 0) es e (exceeds c flen) (exceeds s flen) ≡ ract clsOkW codeNone (takeLen c (toU64 0)) (addWin (takeLen s flen) (toU64 0)) (subi flen (toU64 0)) (toU64 0) (addSat held (toU64 0)) : RecvAct}) in
+      rewrite h1 motive (λ z → {recvDataPick c s held flen dataLen (toU64 0) es wfalse z (exceeds s flen) ≡ ract clsOkW codeNone (takeLen c (toU64 0)) (addWin (takeLen s flen) (toU64 0)) (subi flen (toU64 0)) (toU64 0) (addSat held (toU64 0)) : RecvAct}) in
+        rewrite h2 motive (λ y → {recvDataPick c s held flen dataLen (toU64 0) es wfalse wfalse y ≡ ract clsOkW codeNone (takeLen c (toU64 0)) (addWin (takeLen s flen) (toU64 0)) (subi flen (toU64 0)) (toU64 0) (addSat held (toU64 0)) : RecvAct}) in refl
+
+-- Stream padding refund: 0 when END_STREAM is set; unkept when open
+-- and buffering.
+def recv-stream-refund-es : evidence Π (unkept : U64) → Π (keep : U64) → Π (es : U64) → Π (h : {isNil es ≡ wfalse : WBool}) → {recvStreamRefund unkept keep es ≡ toU64 0 : U64} :=
+  λ (unkept : U64) → λ (keep : U64) → λ (es : U64) → λ (h : {isNil es ≡ wfalse : WBool}) →
+    rewrite h motive (λ z → {match (wor (isNil keep) (wnot z)) motive (λ _ → U64) | wtrue => toU64 0 | wfalse => unkept ≡ toU64 0 : U64}) in
+      (match (isNil keep) motive (λ (k : WBool) → {match (wor k wtrue) motive (λ _ → U64) | wtrue => toU64 0 | wfalse => unkept ≡ toU64 0 : U64})
+        | wtrue => refl
+        | wfalse => refl)
+
+def recv-stream-refund-open : evidence Π (unkept : U64) → Π (keep : U64) → Π (es : U64) → Π (h1 : {isNil keep ≡ wfalse : WBool}) → Π (h2 : {isNil es ≡ wtrue : WBool}) → {recvStreamRefund unkept keep es ≡ unkept : U64} :=
+  λ (unkept : U64) → λ (keep : U64) → λ (es : U64) → λ (h1 : {isNil keep ≡ wfalse : WBool}) → λ (h2 : {isNil es ≡ wtrue : WBool}) →
+    rewrite h1 motive (λ z → {match (wor z (wnot (isNil es))) motive (λ _ → U64) | wtrue => toU64 0 | wfalse => unkept ≡ unkept : U64}) in
+      rewrite h2 motive (λ y → {match (wor wfalse (wnot y)) motive (λ _ → U64) | wtrue => toU64 0 | wfalse => unkept ≡ unkept : U64}) in refl
+
+-- recvRelease: releasing 0 octets sends no WINDOW_UPDATE and keeps c.
+def recv-release-zero : evidence Π (c : I64) → {recvRelease c (toU64 0) ≡ rrel clsOkW codeNone c (toU64 0) (toU64 0) : RecvRel} :=
+  λ (c : I64) → refl
+
+-- Releasing held > 2^31-1 or past maxWindow is connection FLOW_CONTROL_ERROR.
+def recv-release-too-big : evidence Π (c : I64) → Π (held : U64) → Π (h1 : {isNil held ≡ wfalse : WBool}) → Π (h2 : {lti maxWindowWord held ≡ wtrue : WBool}) → {recvRelease c held ≡ rrel clsConnW codeFlow c (toU64 0) held : RecvRel} :=
+  λ (c : I64) → λ (held : U64) → λ (h1 : {isNil held ≡ wfalse : WBool}) → λ (h2 : {lti maxWindowWord held ≡ wtrue : WBool}) →
+    rewrite h1 motive (λ z → {recvReleasePick c held z (lti maxWindowWord held) (lti maxWindow (addWin c held)) ≡ rrel clsConnW codeFlow c (toU64 0) held : RecvRel}) in
+      rewrite h2 motive (λ y → {recvReleasePick c held wfalse y (lti maxWindow (addWin c held)) ≡ rrel clsConnW codeFlow c (toU64 0) held : RecvRel}) in refl
+
+def recv-release-over : evidence Π (c : I64) → Π (held : U64) → Π (h1 : {isNil held ≡ wfalse : WBool}) → Π (h2 : {lti maxWindowWord held ≡ wfalse : WBool}) → Π (h3 : {lti maxWindow (addWin c held) ≡ wtrue : WBool}) → {recvRelease c held ≡ rrel clsConnW codeFlow c (toU64 0) held : RecvRel} :=
+  λ (c : I64) → λ (held : U64) → λ (h1 : {isNil held ≡ wfalse : WBool}) → λ (h2 : {lti maxWindowWord held ≡ wfalse : WBool}) → λ (h3 : {lti maxWindow (addWin c held) ≡ wtrue : WBool}) →
+    rewrite h1 motive (λ z → {recvReleasePick c held z (lti maxWindowWord held) (lti maxWindow (addWin c held)) ≡ rrel clsConnW codeFlow c (toU64 0) held : RecvRel}) in
+      rewrite h2 motive (λ y → {recvReleasePick c held wfalse y (lti maxWindow (addWin c held)) ≡ rrel clsConnW codeFlow c (toU64 0) held : RecvRel}) in
+        rewrite h3 motive (λ x → {recvReleasePick c held wfalse wfalse x ≡ rrel clsConnW codeFlow c (toU64 0) held : RecvRel}) in refl
+
+-- Otherwise recvRelease refunds held to the connection window and clears held.
+def recv-release-ok : evidence Π (c : I64) → Π (held : U64) → Π (h1 : {isNil held ≡ wfalse : WBool}) → Π (h2 : {lti maxWindowWord held ≡ wfalse : WBool}) → Π (h3 : {lti maxWindow (addWin c held) ≡ wfalse : WBool}) → {recvRelease c held ≡ rrel clsOkW codeNone (addWin c held) held (toU64 0) : RecvRel} :=
+  λ (c : I64) → λ (held : U64) → λ (h1 : {isNil held ≡ wfalse : WBool}) → λ (h2 : {lti maxWindowWord held ≡ wfalse : WBool}) → λ (h3 : {lti maxWindow (addWin c held) ≡ wfalse : WBool}) →
+    rewrite h1 motive (λ z → {recvReleasePick c held z (lti maxWindowWord held) (lti maxWindow (addWin c held)) ≡ rrel clsOkW codeNone (addWin c held) held (toU64 0) : RecvRel}) in
+      rewrite h2 motive (λ y → {recvReleasePick c held wfalse y (lti maxWindow (addWin c held)) ≡ rrel clsOkW codeNone (addWin c held) held (toU64 0) : RecvRel}) in
+        rewrite h3 motive (λ x → {recvReleasePick c held wfalse wfalse x ≡ rrel clsOkW codeNone (addWin c held) held (toU64 0) : RecvRel}) in refl
 
 -- Fields (§8). A fault is final: fieldStep and blockEnd keep a state
 -- that holds one, for every mode, name, and value.
@@ -1902,3 +2221,43 @@ def init-to-min : evidence {initialN 1 0 sNeg 2147483647 ≡ wres clsOk noError 
 def init-at-min-plus : evidence {initialN 0 0 sNeg 2147483647 ≡ wres clsOk noError (vNeg 2147483647) : WinRes} := refl
 -- Shrinking the minimum window itself falls below -2^31.
 def init-from-min : evidence {initialN 1 0 sNeg 2147483648 ≡ wres clsConn flowControlError (vNeg 2147483648) : WinRes} := refl
+
+-- Receive-window sizing and refund policy (§6.5.2, §6.9).
+def recv-lim-zero : evidence {recvLimitN 0 ≡ 65535 : Nat} := refl
+def recv-lim-small : evidence {recvLimitN 8 ≡ 65535 : Nat} := refl
+def recv-lim-default : evidence {recvLimitN 65535 ≡ 65535 : Nat} := refl
+def recv-lim-above : evidence {recvLimitN 65536 ≡ 65536 : Nat} := refl
+def recv-lim-8m : evidence {recvLimitN 8388608 ≡ 8388608 : Nat} := refl
+def recv-lim-max : evidence {recvLimitN 2147483647 ≡ 2147483647 : Nat} := refl
+def recv-lim-over : evidence {recvLimitN 2147483648 ≡ 2147483647 : Nat} := refl
+def recv-lim-u32max : evidence {recvLimitN 4294967295 ≡ 2147483647 : Nat} := refl
+def recv-init-8m : evidence {recvInitialWindowN 8388608 ≡ 8388608 : Nat} := refl
+def recv-raise-zero : evidence {recvConnRaiseN 0 ≡ 0 : Nat} := refl
+def recv-raise-default : evidence {recvConnRaiseN 65535 ≡ 0 : Nat} := refl
+def recv-raise-one : evidence {recvConnRaiseN 65536 ≡ 1 : Nat} := refl
+def recv-raise-8m : evidence {recvConnRaiseN 8388608 ≡ 8323073 : Nat} := refl
+def recv-raise-max : evidence {recvConnRaiseN 2147483647 ≡ 2147418112 : Nat} := refl
+def recv-raise-over : evidence {recvConnRaiseN 2147483648 ≡ 2147418112 : Nat} := refl
+def recv-raise-8m-applies : evidence {updateN 0 sPos 65535 8323073 ≡ wres clsOk noError (vPos 8388608) : WinRes} := refl
+-- Unpadded DATA held until release: no WINDOW_UPDATE on arrival.
+def recv-data-unpadded : evidence {recvDataN sPos 65535 sPos 65535 0 1000 1000 1 0 ≡ ractres clsOk noError (vPos 64535) (vPos 64535) 0 0 1000 : RecvActRes} := refl
+-- Padded DATA while open: pad-length + padding refunded to both conn and stream.
+def recv-data-padded-open : evidence {recvDataN sPos 65535 sPos 65535 1000 251 50 1 0 ≡ ractres clsOk noError (vPos 65485) (vPos 65485) 201 201 1050 : RecvActRes} := refl
+-- Padded DATA with END_STREAM: padding refunded to conn only, not closed stream.
+def recv-data-padded-end : evidence {recvDataN sPos 65535 sPos 65535 1000 251 50 1 1 ≡ ractres clsOk noError (vPos 65485) (vPos 65284) 201 0 1050 : RecvActRes} := refl
+-- Discarded or reset stream (keep = 0): full frame refunded to conn only.
+def recv-data-dropped : evidence {recvDataN sPos 65535 sPos 65535 500 1000 1000 0 0 ≡ ractres clsOk noError (vPos 65535) (vPos 64535) 1000 0 500 : RecvActRes} := refl
+-- dataLen clamped to flen if caller passes dataLen > flen.
+def recv-data-clamp : evidence {recvDataN sPos 65535 sPos 65535 0 100 200 1 0 ≡ ractres clsOk noError (vPos 65435) (vPos 65435) 0 0 100 : RecvActRes} := refl
+-- Empty DATA allowed even with negative windows; no WINDOW_UPDATE.
+def recv-data-empty-neg : evidence {recvDataN sNeg 5 sNeg 3 10 0 0 1 1 ≡ ractres clsOk noError (vNeg 5) (vNeg 3) 0 0 10 : RecvActRes} := refl
+-- Stream window exceeded: stream FLOW_CONTROL_ERROR, conn refunded flen.
+def recv-data-stream-fc : evidence {recvDataN sPos 1000 sPos 100 50 101 101 1 0 ≡ ractres clsStream flowControlError (vPos 1000) (vPos 100) 101 0 50 : RecvActRes} := refl
+-- Connection window exceeded: connection FLOW_CONTROL_ERROR, no WU.
+def recv-data-conn-fc : evidence {recvDataN sPos 100 sPos 1000 50 101 101 1 0 ≡ ractres clsConn flowControlError (vPos 100) (vPos 1000) 0 0 50 : RecvActRes} := refl
+-- Releasing held body credit back to the connection window.
+def recv-rel-zero : evidence {recvReleaseN sPos 65535 0 ≡ rrelres clsOk noError (vPos 65535) 0 0 : RecvRelRes} := refl
+def recv-rel-ok : evidence {recvReleaseN sPos 0 65535 ≡ rrelres clsOk noError (vPos 65535) 65535 0 : RecvRelRes} := refl
+def recv-rel-to-max : evidence {recvReleaseN sPos 0 2147483647 ≡ rrelres clsOk noError (vPos 2147483647) 2147483647 0 : RecvRelRes} := refl
+def recv-rel-over : evidence {recvReleaseN sPos 1 2147483647 ≡ rrelres clsConn flowControlError (vPos 1) 0 2147483647 : RecvRelRes} := refl
+def recv-rel-too-big : evidence {recvReleaseN sPos 0 2147483648 ≡ rrelres clsConn flowControlError (vPos 0) 0 2147483648 : RecvRelRes} := refl

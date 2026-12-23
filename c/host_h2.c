@@ -22,7 +22,6 @@ enum {
   H2_HDR_MAX = 65536,
   H2_OUT_PAUSE = 1 << 20,
   H2_TABLE = 4096,
-  H2_CONN_WU = 1048576,
   H2_IN_MAX = 256 * 1024,
   /* Stream table bound: 2 * HOST_H2_MAX_STREAMS slots. */
   H2_MAX_SLOTS = 2 * HOST_H2_MAX_STREAMS,
@@ -89,6 +88,7 @@ typedef struct H2Stream {
   uint64_t id;
   h2_StreamState st;
   int64_t send_win, recv_win;
+  uint64_t recv_held;
   int used;
   int headers_done;
   int hdr_es;
@@ -172,6 +172,7 @@ struct HostH2 {
   uint64_t peer_max_frame;
   uint64_t our_max_frame;
   uint64_t peer_init_window;
+  uint64_t recv_init_window;
   int64_t send_conn, recv_conn;
   H2Dyn dec, enc;
   /* Encoder size the peer last saw (enc_ack) and the smallest
@@ -555,6 +556,42 @@ static void emit_rst(HostH2 *c, uint64_t sid, uint64_t code) {
   (void)put_frame(c, 4, (uint64_t)h2_muro__tag_FrameType_ftRstStream, 0, sid, p);
 }
 
+static int emit_wu(HostH2 *c, uint64_t sid, uint64_t incr) {
+  uint8_t p[4];
+  if (!incr) return 0;
+  put_u31(p, incr);
+  if (put_frame(c, 4, (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate, 0, sid, p) < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  return 0;
+}
+
+/* Drop s->req_body and return its held receive-window credit to the
+   connection window through h2sem_recvRelease. Idempotent. */
+static void release_req_body(HostH2 *c, H2Stream *s) {
+  h2sem_RecvRel rel;
+  if (!s) return;
+  free(s->req_body);
+  s->req_body = NULL;
+  s->req_len = 0;
+  s->req_cap = 0;
+  if (!s->recv_held) return;
+  if (c->goaway) {
+    s->recv_held = 0;
+    return;
+  }
+  rel = h2sem_recvRelease(c->recv_conn, s->recv_held);
+  if (h2sem_rrelClass(rel) == h2sem_clsConnW()) {
+    goaway(c, h2sem_rrelCode(rel));
+    s->recv_held = 0;
+    return;
+  }
+  c->recv_conn = h2sem_rrelConn(rel);
+  s->recv_held = h2sem_rrelHeld(rel);
+  (void)emit_wu(c, 0, h2sem_rrelWu(rel));
+}
+
 /* fSend from idle or closed means the book will not take evSendRst.
    A stream error on a closed stream still needs RST_STREAM on the
    wire (RFC 9113 5.4.2), and the state stays where fault left it.
@@ -566,6 +603,7 @@ static void stream_rst(HostH2 *c, H2Stream *s, uint64_t code) {
   h2_Fault f;
   if (!s) return;
   drop_src(s);
+  release_req_body(c, s);
   if (s->rst_out || c->goaway) return;
   f = h2_faultSid(s->st, h2_muro__tag_Event_evSendRst, h2_muro__tag_Role_roleServer, s->id);
   if (f == h2_muro__tag_Fault_fNone)
@@ -661,6 +699,7 @@ static void slot_busy(HostH2 *c, int i, int on) {
 
 /* Release a used stream and free its slot. */
 static void slot_release(HostH2 *c, H2Stream *s) {
+  release_req_body(c, s);
   slot_busy(c, s->slot, 0);
   ix_del(c, s);
   stream_release(s);
@@ -730,7 +769,8 @@ static H2Stream *alloc_stream(HostH2 *c, uint64_t id) {
   s->id = id;
   s->st = h2_muro__tag_StreamState_ssIdle;
   s->send_win = (int64_t)c->peer_init_window;
-  s->recv_win = h2sem_defaultWindow();
+  s->recv_win = (int64_t)c->recv_init_window;
+  s->recv_held = 0;
   slot_busy(c, s->slot, 1);
   ix_put(c, s);
   return s;
@@ -810,19 +850,13 @@ static int wu_apply(uint64_t sid, int64_t *w, uint64_t incr, uint64_t *code) {
 static int send_wu(HostH2 *c, uint64_t sid, int64_t *w, uint64_t incr) {
   uint64_t code = 0;
   int rc;
-  uint8_t p[4];
   if (!incr) return 0;
   rc = wu_apply(sid, w, incr, &code);
   if (rc != 0) {
     if (rc < 0) goaway(c, code);
     return rc;
   }
-  put_u31(p, incr);
-  if (put_frame(c, 4, (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate, 0, sid, p) < 0) {
-    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
-    return -1;
-  }
-  return 0;
+  return emit_wu(c, sid, incr);
 }
 
 static int enc_int(uint8_t *dst, size_t cap, size_t *u, uint64_t v, uint64_t nbits, uint64_t tag) {
@@ -1365,6 +1399,16 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     }
   }
   muro_http_reset();
+  release_req_body(c, s);
+  if (c->goaway) {
+    if (!ended) {
+      ended = 1;
+      if (pull_end) pull_end(pull_user);
+    }
+    keep_or_free(&c->xh, &c->xh_cap);
+    keep_or_free(&c->xb, &c->xb_cap);
+    return;
+  }
   if (rc < 0) {
     if (!ended) {
       ended = 1;
@@ -2375,12 +2419,6 @@ static int on_settings(HostH2 *c, const uint8_t *p, uint64_t len, uint64_t flags
 
 static int append_body(HostH2 *c, H2Stream *s, const uint8_t *p, size_t n) {
   if (!n || s->discard || s->rst_sent || s->responded) return 0;
-  if (n > c->max_body || s->req_len > c->max_body - n) {
-    s->discard = 1;
-    if (queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway)
-      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
-    return c->goaway ? -1 : 0;
-  }
 #ifdef MURO_H2_TEST_HOOKS
   if (fail_nth(&h2_fail_body)) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -2395,11 +2433,18 @@ static int append_body(HostH2 *c, H2Stream *s, const uint8_t *p, size_t n) {
 }
 
 static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const uint8_t *p,
-                   uint64_t flen) {
+                   uint64_t flen, int drop) {
   size_t pad = 0, skip = 0, data_n;
   const uint8_t *data;
   int64_t sw;
-  h2sem_Acct a;
+  uint64_t held;
+  int es = (flags & h2_flagEndStream()) ? 1 : 0;
+  int alive;
+  int len_over = 0;
+  int body_over = 0;
+  int keep;
+  h2sem_Body b = h2sem_bodyStart();
+  h2sem_RecvAct ra;
   uint64_t cls;
   if (flags & h2_flagPadded()) {
     pad = p[0];
@@ -2411,40 +2456,57 @@ static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const u
   }
   data = p + skip;
   data_n = (size_t)flen - skip - pad;
-  sw = s ? s->recv_win : h2sem_defaultWindow();
-  a = h2sem_dataRecv(c->recv_conn, sw, flen);
-  cls = h2sem_acctClass(a);
+  sw = s ? s->recv_win : (int64_t)c->recv_init_window;
+  held = s ? s->recv_held : 0;
+  alive = s && !drop && !s->rst_sent && !s->discard && !s->responded;
+  if (alive && !s->len_fault) {
+    b = h2sem_dataStep(s->has_len, s->length, s->got, (uint64_t)data_n);
+    if (h2sem_bodyFault(b)) len_over = 1;
+  }
+  if (alive && !len_over && data_n &&
+      (data_n > c->max_body || s->req_len > c->max_body - data_n)) {
+    body_over = 1;
+  }
+  keep = alive && !len_over && !body_over;
+  ra = h2sem_recvData(c->recv_conn, sw, held, flen, (uint64_t)data_n, (uint64_t)keep, (uint64_t)es);
+  cls = h2sem_ractClass(ra);
   if (cls == h2sem_clsConnW()) {
-    goaway(c, h2sem_acctCode(a));
+    goaway(c, h2sem_ractCode(ra));
     return -1;
   }
   if (cls == h2sem_clsStreamW()) {
-    c->recv_conn = h2sem_acctConn(a);
-    if (send_wu(c, 0, &c->recv_conn, flen) < 0) return -1;
-    if (s) stream_rst(c, s, h2sem_acctCode(a));
-    else emit_rst(c, sid, h2sem_acctCode(a));
+    c->recv_conn = h2sem_ractConn(ra);
+    if (emit_wu(c, 0, h2sem_ractConnWu(ra)) < 0) return -1;
+    if (s) stream_rst(c, s, h2sem_ractCode(ra));
+    else emit_rst(c, sid, h2sem_ractCode(ra));
     return 0;
   }
-  c->recv_conn = h2sem_acctConn(a);
-  if (s) s->recv_win = h2sem_acctStream(a);
-  if (flen && send_wu(c, 0, &c->recv_conn, flen) < 0) return -1;
-  /* A reset stream has no window left to advertise. The connection
-     window above is still required. */
-  if (s && !s->rst_sent && flen && send_wu(c, sid, &s->recv_win, flen) < 0) return -1;
-  if (s && s->rst_sent) return 0;
-  if (s && !s->len_fault && !s->discard) {
-    h2sem_Body b = h2sem_dataStep(s->has_len, s->length, s->got, (uint64_t)data_n);
-    uint64_t bf = h2sem_bodyFault(b);
-    s->got = h2sem_bodyGot(b);
-    if (bf) {
-      s->len_fault = 1;
-      stream_rst(c, s, h2sem_faultCode(bf));
-      return 0;
-    }
+  c->recv_conn = h2sem_ractConn(ra);
+  if (s) {
+    s->recv_win = h2sem_ractStream(ra);
+    s->recv_held = h2sem_ractHeld(ra);
   }
-  if (s && append_body(c, s, data, data_n) < 0) return -1;
-  if (s && (flags & h2_flagEndStream())) s->end_recv = 1;
-  if (s && s->end_recv && s->headers_done && !s->rst_sent && !s->discard && !s->responded) {
+  if (emit_wu(c, 0, h2sem_ractConnWu(ra)) < 0) return -1;
+  if (s && emit_wu(c, sid, h2sem_ractStreamWu(ra)) < 0) return -1;
+  if (!alive) return 0;
+  if (len_over) {
+    s->got = h2sem_bodyGot(b);
+    s->len_fault = 1;
+    stream_rst(c, s, h2sem_faultCode(h2sem_bodyFault(b)));
+    return 0;
+  }
+  if (!s->len_fault) s->got = h2sem_bodyGot(b);
+  if (body_over) {
+    s->discard = 1;
+    release_req_body(c, s);
+    if (c->goaway) return -1;
+    if (queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway)
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return c->goaway ? -1 : 0;
+  }
+  if (append_body(c, s, data, data_n) < 0) return -1;
+  if (es) s->end_recv = 1;
+  if (s->end_recv && s->headers_done && !s->rst_sent && !s->discard && !s->responded) {
     uint64_t fin = h2sem_finishStream(s->has_len, s->length, s->got);
     if (h2sem_faultCode(fin)) {
       stream_rst(c, s, h2sem_faultCode(fin));
@@ -2635,15 +2697,15 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
       return -1;
     }
     if (st > 0) {
-      /* Count the frame against the connection window, then RST.
-         evSendRst from closed is fSend; stream_rst still sends it. */
-      int rc = on_data(c, s, sid, flags, p, len);
+      /* Count the frame against the connection window (without buffering),
+         then RST. evSendRst from closed is fSend; stream_rst still sends it. */
+      int rc = on_data(c, s, sid, flags, p, len, 1);
       if (c->goaway) return -1;
       if (s) stream_rst(c, s, code);
       else emit_rst(c, sid, code);
       return rc;
     }
-    return on_data(c, s, sid, flags, p, len);
+    return on_data(c, s, sid, flags, p, len, 0);
   }
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftRstStream) {
     st = state_recv(c, ty, flags, sid, &s, &code);
@@ -2655,6 +2717,7 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
       drop_src(s);
       s->rst_sent = 1;
       s->resp_ready = 0;
+      release_req_body(c, s);
     }
     return 0;
   }
@@ -2675,7 +2738,7 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
 
 static size_t in_have(const HostH2 *c) { return c->in_len - c->in_off; }
 
-static const uint8_t *in_at(const HostH2 *c) { return c->inb + c->in_off; }
+static const uint8_t *in_at(const HostH2 *c) { return c->inb ? c->inb + c->in_off : (const uint8_t *)""; }
 
 static void in_compact(HostH2 *c) {
   size_t have;
@@ -2726,8 +2789,9 @@ static int process_in(HostH2 *c) {
       consume_in(c, (size_t)h2_prefaceLen());
       c->preface_ok = 1;
       if (!c->conn_wu_sent) {
+        uint64_t raise = h2sem_recvConnRaise(c->max_body);
         c->conn_wu_sent = 1;
-        if (send_wu(c, 0, &c->recv_conn, H2_CONN_WU) < 0) return -1;
+        if (raise && send_wu(c, 0, &c->recv_conn, raise) < 0) return -1;
       }
       continue;
     }
@@ -2795,7 +2859,7 @@ static int queue_preface_settings(HostH2 *c) {
     (uint16_t)h2_setInitialWindow(),
     (uint16_t)h2_setMaxFrame()
   };
-  uint32_t vals[5] = {H2_TABLE, 0, (uint32_t)c->max_streams, 65535, 16384};
+  uint32_t vals[5] = {H2_TABLE, 0, (uint32_t)c->max_streams, (uint32_t)c->recv_init_window, 16384};
   int i;
   for (i = 0; i < 5; i++) {
     w[0] = (uint8_t)(ids[i] >> 8);
@@ -2829,6 +2893,7 @@ HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body, int 
   c->peer_max_frame = h2_defaultMaxFrame();
   c->our_max_frame = h2_defaultMaxFrame();
   c->peer_init_window = (uint64_t)h2sem_defaultWindow();
+  c->recv_init_window = h2sem_recvInitialWindow(max_body);
   c->send_conn = h2sem_defaultWindow();
   c->recv_conn = h2sem_defaultWindow();
   dyn_init(&c->dec, H2_TABLE);

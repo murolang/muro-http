@@ -307,6 +307,7 @@ class H2:
         self.settings_ack = False
         self.saw_settings = False
         self.server_settings = {}
+        self.conn_wu = 0
         self.pings = []
 
     def stream(self, sid):
@@ -364,6 +365,8 @@ class H2:
             self.goaway = (last, code)
             return
         if ty == 8:
+            if sid == 0 and len(payload) == 4:
+                self.conn_wu += int.from_bytes(payload, "big") & 0x7FFFFFFF
             return
         st = self.stream(sid)
         if ty in (1, 9):
@@ -883,6 +886,53 @@ def test_headers_even_after_odd(port):
         conn.s.close()
 
 
+def test_recv_window_policy(tls_bin, cert, key):
+    """--max-body sizes SETTINGS_INITIAL_WINDOW_SIZE and conn raise, and
+    holds connection credit until request bodies are released."""
+    limit = 100000
+    srv = Srv(tls_bin, ["--tls-cert", cert, "--tls-key", key, "--max-body", str(limit)])
+    try:
+        conn = open_h2(srv.port, settings([(4, 200000)]) + window_update(0, 200000))
+        try:
+            if not conn.until(lambda: conn.saw_settings and conn.conn_wu >= limit - 65535, 3):
+                raise Fail("settings %s conn_wu %d" % (conn.server_settings, conn.conn_wu))
+            if conn.server_settings.get(4) != limit:
+                raise Fail("advertised initial window %s want %d" % (conn.server_settings.get(4), limit))
+            if conn.conn_wu != limit - 65535:
+                raise Fail("initial conn_wu %d want %d" % (conn.conn_wu, limit - 65535))
+            base_wu = conn.conn_wu
+            # Hold 60000 on stream 1 and 40000 on stream 3 (= limit 100000).
+            body1 = b"a" * 60000
+            body3a = b"b" * 40000
+            body3b = b"c" * 10000
+            wire = headers(1, req_block(3, b"/echo"), end_stream=False)
+            for off in range(0, len(body1), 16384):
+                wire += data_frame(1, body1[off : off + 16384], end_stream=False)
+            wire += headers(3, req_block(3, b"/echo"), end_stream=False)
+            for off in range(0, len(body3a), 16384):
+                wire += data_frame(3, body3a[off : off + 16384], end_stream=False)
+            # Finish stream 1 with empty DATA+END_STREAM at window 0 -> releases 60000.
+            wire += data_frame(1, b"", end_stream=True)
+            conn.send(wire)
+            expect_response(conn, 1, 200, body1)
+            if not conn.until(lambda: conn.conn_wu >= base_wu + len(body1), 3):
+                raise Fail("conn_wu after stream 1 %d want %d" % (conn.conn_wu, base_wu + len(body1)))
+            # Stream 3 now has credit to send remaining 10000 bytes + END_STREAM.
+            conn.send(data_frame(3, body3b, end_stream=True))
+            expect_response(conn, 3, 200, body3a + body3b)
+            if not conn.until(lambda: conn.conn_wu == base_wu + len(body1) + len(body3a) + len(body3b), 3):
+                raise Fail("final conn_wu %d" % conn.conn_wu)
+            if conn.goaway:
+                raise Fail("goaway %s" % (conn.goaway,))
+        finally:
+            conn.s.close()
+    finally:
+        srv.stop()
+        bad = srv.fault()
+        if bad and sys.exc_info()[0] is None:
+            raise Fail(bad)
+
+
 def test_body_over_max(tls_bin, cert, key):
     srv = Srv(tls_bin, ["--tls-cert", cert, "--tls-key", key, "--max-body", "8"])
     try:
@@ -1116,6 +1166,7 @@ def main():
         check("h2-priority-even-sid", lambda: test_priority_even_sid(port))
         check("h2-headers-even-sid", lambda: test_headers_even_sid(port))
         check("h2-headers-even-after-odd", lambda: test_headers_even_after_odd(port))
+        check("h2-recv-window-policy", lambda: test_recv_window_policy(tls_bin, cert, key))
         check("h2-body-over-max", lambda: test_body_over_max(tls_bin, cert, key))
         check("h2-max-concurrent", lambda: test_max_concurrent(port))
         check("h2-trailers-at-max-concurrent",

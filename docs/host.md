@@ -500,9 +500,9 @@ rewritten first, the same way as HTTP/1.1. `HEAD`, 204, and 304 send no `DATA`. 
 `close_after` does not close the HTTP/2 connection.
 
 The server's first flight is a non-ACK `SETTINGS` (header table
-4096, push disabled, `h2_max_streams` concurrent streams (default 100, 1 through 256, set with `--h2-max-streams`), initial window 65535,
-max frame 16384). After a valid preface it adds a connection
-`WINDOW_UPDATE` of 1048576 octets. Client `SETTINGS` is acked.
+4096, push disabled, `h2_max_streams` concurrent streams (default 100, 1 through 256, set with `--h2-max-streams`), initial window `h2sem_recvInitialWindow(max_body)` (`clamp(max_body, 65535, 2^31-1)`),
+max frame 16384). After a valid preface it adds a one-time connection
+`WINDOW_UPDATE` of `h2sem_recvConnRaise(max_body)` octets when `max_body > 65535`. Client `SETTINGS` is acked.
 `SETTINGS_INITIAL_WINDOW_SIZE` adjusts every existing stream send
 window through `initialUpdate` and is the window for streams opened
 later. `SETTINGS_MAX_FRAME_SIZE` caps each `DATA` frame the server
@@ -522,9 +522,14 @@ the body, copying the handler response, or queueing the
 response is `GOAWAY` `INTERNAL_ERROR`, and the connection
 stops reading. Response `DATA` is split by the
 peer max frame size and by `dataSend` on the connection and stream
-windows, and it resumes when a `WINDOW_UPDATE` arrives. Receive
-windows start at 65535 and are replenished by the length of each
-accepted `DATA` frame.
+windows, and it resumes when a `WINDOW_UPDATE` arrives. Receive windows start at `h2sem_recvInitialWindow(max_body)` and are
+managed by `h2sem_recvData` and `h2sem_recvRelease`: unbuffered
+octets (padding or dropped/413/reset frames) are refunded at once,
+while buffered request-body octets stay charged against the
+connection window until the body is released (after the handler
+response is copied, on 413 discard, on `RST_STREAM`, or on slot
+release), bounding buffered request bodies across a connection to
+`h2sem_recvLimit(max_body)`.
 
 A response `pull` is not capped by `max_body`. That limit applies
 to the request body only. The host calls `pull` with the number of
