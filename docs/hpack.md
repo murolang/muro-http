@@ -66,6 +66,13 @@ connection error `COMPRESSION_ERROR` (RFC 7541 §3.1, RFC 9113 §4.3);
   length and `huffShorter` says whether Huffman pays.
 - `staticName`, `staticValue`, `staticFull`, and `staticNameIx` are the
   61-entry static table, by index and by name or name and value.
+- `defaultHeaderTable` (4096, RFC 9113 §6.5.2) and
+  `advertisedHeaderTable` (4096) are the `SETTINGS_HEADER_TABLE_SIZE`
+  the endpoint advertises for decoding and its maximum encoder dynamic
+  table size (RFC 7541 §4.2). `encoderTableCap peer` returns
+  `min(peer, advertisedHeaderTable)` (via `encoderTableCapAt peer
+  limit`), keeping the encoder dynamic table within both the peer's
+  `SETTINGS_HEADER_TABLE_SIZE` and the server's own cap.
 - `entryOctets` is `len(name) + len(value) + 32`. `mustEvict`,
   `entryFits`, `overCap`, and `evictOne` are the §4.3 and §4.4 rules,
   and `ringSlots`, `ringNext`, `ringSlot`, and `ringOldest` size and
@@ -88,11 +95,17 @@ the pattern and the prefix share no bit and fit one octet
 (`tag-prefix-fits`, `tag-octet`), that only a size update is not a
 field (`update-is-not-field`), and that only a field adds
 (`adds-is-field`). It also proves that the status words and the
-representation codes round-trip, and two lemmas on `Nat`:
-`entry-overhead` (an entry costs at least 32) and `evict-shrinks`.
+representation codes round-trip, four lemmas on `Nat`
+(`entry-overhead`, `evict-shrinks`, `encoder-cap-le-peer`, and
+`encoder-cap-le-limit`), and word proofs on `encoderTableCapAt` /
+`encoderTableCap` (`encoder-cap-within`, `encoder-cap-clamped`,
+`encoder-cap-default-within`, `encoder-cap-default-clamped`,
+`encoder-cap-clamped-update-ok`, and `encoder-cap-default-update-ok`,
+which connect the clamped cap directly to `fldUpdate`).
 The rest is closed equations: the RFC 7541 Appendix C.1 integers, the
 C.2 literals, every Huffman string of C.4 and C.6 (decode, encode, and
-length), all 61 static entries, and each status word.
+length), all 61 static entries, the advertised table size and encoder
+cap boundaries, and each status word.
 
 There is no proof that `decodeInt` inverts `intOctet` for every word;
 `c/test_hpack.c` checks that on exhaustive and random values.
@@ -126,5 +139,8 @@ It checks:
   strict prefix of the first block of each example is either a cut at a
   representation boundary or a truncation; and 200,000 mutated blocks
   decode to a status in 0..9;
-- the §6.3 and §4.2 errors by hand, and `muro_http_allocs()` equal to
-  zero after all of the above.
+- the §6.3 and §4.2 errors by hand, `defaultHeaderTable` /
+  `advertisedHeaderTable` / `encoderTableCap` / `encoderTableCapAt`
+  across boundary words and 100,000 random pairs (including verifying
+  each capped size update decodes cleanly under `parseField`), and
+  `muro_http_allocs()` equal to zero after all of the above.
