@@ -26,6 +26,25 @@ on this book.
 `prefacePartial` when fewer arrived and every one of them matches
 (none included), and `prefaceBad` as soon as one octet is wrong.
 
+`classifyPreface s` resolves a buffer on a shared cleartext port
+directly to `OpenAct` (`openHttp2`, `openHttp1`, `openWait`, or
+`openH2Err`):
+
+- A matching 24-octet preface is `openHttp2`.
+- Any strict prefix of the preface (including empty and prefixes valid
+  for both HTTP/2 and HTTP/1.x) is `openWait`.
+- An HTTP/1.x request line (`method SP request-target SP HTTP/1.DIGIT
+  CRLF`) or a valid prefix of one (`isHttp1LinePrefix`), once it
+  diverges from the preface, is `openHttp1`.
+- A buffer starting with `PRI * HTTP/2` that has diverged from the
+  preface is `openH2Err` (`PROTOCOL_ERROR`).
+- Otherwise, a buffer starting with a known HTTP method followed by
+  `SP` or `HTAB` (`hasKnownMethodWs`), or whose first line contains
+  `HTTP/1` before `HTTP/2.0` (`verMarkScan`), is `openHttp1` so the
+  HTTP/1.1 core can reject malformed requests.
+- Otherwise, a first line containing `HTTP/2.0` or any ended first
+  line (`LF`) is `openH2Err`; an unterminated line stays `openWait`.
+
 ## Frame header
 
 `parseHeader s` reads the nine-octet header (RFC 9113 4.1) into
@@ -202,6 +221,10 @@ file, on hand-built vectors for every rule above and on 1.5 million
 seeded random frames, and checks:
 
 - every preface prefix, and a wrong octet at each of the 24 positions
+- `classifyPreface`, `isHttp1LinePrefix`, `hasKnownMethodWs`, and
+  character classes across all 256 octets, all 24×255 single-byte
+  preface corruptions, hand-built HTTP/1.x/HTTP/2/h2spec vectors with
+  prefixes and monotonicity tails, and 50,000 seeded random buffers
 - encode and parse round trips on boundaries and random words, the
   reserved bit, and the 24-bit and 31-bit limits
 - growing prefixes of each frame type, which stay `more` until whole
