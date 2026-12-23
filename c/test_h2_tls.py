@@ -946,6 +946,45 @@ def test_max_concurrent(port, limit=DEFAULT_STREAMS):
         conn.s.close()
 
 
+def test_trailers_at_max_concurrent(tls_bin, cert, key):
+    """At max_streams=1, trailers on the open stream succeed while a new stream is refused."""
+    srv = Srv(tls_bin, ["--tls-cert", cert, "--tls-key", key, "--h2-max-streams", "1"])
+    try:
+        trailer = enc_inc_name(b"x-trail", b"yes")
+        conn = open_h2(
+            srv.port,
+            headers(1, req_block(3, b"/echo"), end_stream=False)
+            + headers(3, req_block(2, b"/"), end_stream=True)
+            + data_frame(1, b"body-ok", end_stream=False)
+            + headers(1, trailer, end_stream=True),
+        )
+        try:
+            ok = conn.until(
+                lambda: (conn.streams.get(3) or {}).get("rst") == 7
+                and (conn.streams.get(1) or {}).get("end")
+                and (conn.streams.get(1) or {}).get("headers"),
+                5,
+            )
+            if not ok:
+                raise Fail("streams %r goaway %s" % (conn.streams, conn.goaway))
+            expect_response(conn, 1, 200, b"body-ok")
+            if (conn.streams.get(3) or {}).get("rst") != 7:
+                raise Fail("stream 3 rst %s" % ((conn.streams.get(3) or {}).get("rst"),))
+            if conn.goaway:
+                raise Fail("goaway %s" % (conn.goaway,))
+            conn.send(headers(5, req_block(2, b"/"), end_stream=True))
+            expect_response(conn, 5, 200, b"hello\n")
+            if conn.goaway:
+                raise Fail("goaway after reuse %s" % (conn.goaway,))
+        finally:
+            conn.s.close()
+    finally:
+        srv.stop()
+        bad = srv.fault()
+        if bad and sys.exc_info()[0] is None:
+            raise Fail(bad)
+
+
 def test_max_concurrent_flag(tls_bin, cert, key, limit, flag="--h2-max-streams", env=None):
     args = ["--tls-cert", cert, "--tls-key", key]
     if flag:
@@ -1079,6 +1118,8 @@ def main():
         check("h2-headers-even-after-odd", lambda: test_headers_even_after_odd(port))
         check("h2-body-over-max", lambda: test_body_over_max(tls_bin, cert, key))
         check("h2-max-concurrent", lambda: test_max_concurrent(port))
+        check("h2-trailers-at-max-concurrent",
+              lambda: test_trailers_at_max_concurrent(tls_bin, cert, key))
         for n in (1, 4, 32, 256):
             check("h2-max-concurrent-flag-%d" % n,
                   lambda n=n: test_max_concurrent_flag(tls_bin, cert, key, n))

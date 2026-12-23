@@ -11,7 +11,9 @@ The book is a set of pure functions of octets and small enums. It does
 not read a socket, keep a clock, decode HPACK, count flow-control
 windows, or number streams. `c/host_h2.c` calls `checkPreface`,
 `checkFramePhase`, `nextPhase`, `nextExpect`, `impliedState`,
-`nextSid`, `faultSid`, and `encOctet` for a TLS connection whose ALPN
+`streamCounts`, `opensConcurrent`, `faultOpen`, `nextOpen`, `nextSid`,
+`faultSid`, `setMaxConcurrent`, and `encOctet` for a TLS connection
+whose ALPN
 result is `h2`, and for a cleartext connection whose first bytes are
 the preface. HPACK is [hpack.md](hpack.md). Windows and header
 semantics are [h2sem.md](h2sem.md). The HTTP/1.1 books do not depend
@@ -111,10 +113,10 @@ seven states (`ssIdle` to `ssClosed`) by sixteen events (a received or
 sent `HEADERS`, `HEADERS` with `END_STREAM`, `DATA`, `DATA` with
 `END_STREAM`, `RST_STREAM`, `PRIORITY`, `WINDOW_UPDATE`, and
 `PUSH_PROMISE` naming the stream). `fault` is `fNone`, `fStreamClosed`
-(stream error `STREAM_CLOSED`), `fConnProtocol` (connection
-`PROTOCOL_ERROR`), `fConnStreamClosed` (connection `STREAM_CLOSED`),
-or `fSend` (this endpoint must not send that frame; nothing goes on the
-wire). A refused event keeps the state. `faultClass` and `faultCode`
+(stream error `STREAM_CLOSED`), `fStreamRefused` (stream error
+`REFUSED_STREAM`), `fConnProtocol` (connection `PROTOCOL_ERROR`),
+`fConnStreamClosed` (connection `STREAM_CLOSED`), or `fSend` (this
+endpoint must not send that frame; nothing goes on the wire). A refused event keeps the state. `faultClass` and `faultCode`
 map a fault to a verdict class and error code.
 
 `faultSid s e role sid` and `nextSid s e role sid` (built on
@@ -146,6 +148,33 @@ a stream not in the active table: opening a higher stream identifier
 implicitly closes lower idle streams initiated by the same endpoint,
 never streams of the opposite parity (§5.1.1). `sidKindN`, `faultSidN`,
 `nextSidN`, and `impliedStateN` are the `Nat` wrappers for ExUnit.
+
+`faultOpen s e role sid active limit` and `nextOpen s e role sid active
+limit` (built on `StreamCap`, `streamCap`, `streamCounts`,
+`opensConcurrent`, `faultCap`, and `nextCap`) enforce
+`SETTINGS_MAX_CONCURRENT_STREAMS` (`setMaxConcurrent`, RFC 9113
+§5.1.2):
+
+- `streamCounts s` is true only for `ssOpen`, `ssHalfClosedLocal`, and
+  `ssHalfClosedRemote`; idle, reserved, and closed streams do not count
+  toward the limit (§5.1.2).
+- `opensConcurrent s e` is true for `HEADERS` starting a stream from
+  `ssIdle` or opening a reserved stream (`ssReservedRemote` on receive,
+  `ssReservedLocal` on send). `PUSH_PROMISE` enters a reserved state
+  and does not count, and `HEADERS` on an already-active stream
+  (trailers or 1xx) does not open a new stream.
+- `concurrentFault active limit` directly checks a received
+  stream-opening `HEADERS` against the advertised limit (`fNone` while
+  `active < limit`, `fStreamRefused` with class `clsStream` and code
+  `refusedStream` at or above `limit`, including `limit = 0`).
+- `faultOpen` checks `faultSid` first, so connection errors (stream 0,
+  wrong initiator parity, closed stream) and stream-state errors always
+  take precedence over `REFUSED_STREAM`. When `active >= limit` and `e`
+  opens a concurrent stream, receive returns `fStreamRefused` and send
+  returns `fSend` (an endpoint must not exceed its peer's limit), and
+  `nextOpen` keeps `s`.
+- `streamCapN`, `concurrentFaultN`, `faultOpenN`, and `nextOpenN` are
+  the `Nat` wrappers for ExUnit.
 
 A closed stream accepts `RST_STREAM`, `PRIORITY`, and `WINDOW_UPDATE`
 from the peer, which may not yet know it closed. It answers `DATA` with
@@ -181,6 +210,9 @@ seeded random frames, and checks:
   state/event/role/stream-id-class tuples (`nextKind`, `faultKind`,
   `nextSid`, `faultSid`), `sidKind`, `peerSidOk`, `localSidOk`, and
   `impliedState`
+- all 1,344 state/event/role/stream-id-class/capacity tuples
+  (`faultCap`, `nextCap`, `faultOpen`, `nextOpen`), `streamCounts`,
+  `opensConcurrent`, `streamCap`, and `concurrentFault`
 - `CONTINUATION` interleaving, including that it is refused before the
   size rule and before the payload arrives
 - `ConnPhase` (`cpNeedSettings` and `cpReady`), exhaustive `firstFrameOk`,

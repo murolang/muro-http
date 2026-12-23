@@ -1070,6 +1070,9 @@ static void test_stream_table(void) {
         h2_faultCode(h2_muro__tag_Fault_fConnStreamClosed) == h2_muro__tag_ErrCode_streamClosed, "fConnStreamClosed");
   CHECK(h2_faultClass(h2_muro__tag_Fault_fSend) == h2_muro__tag_Class_clsIgnore &&
         h2_faultCode(h2_muro__tag_Fault_fSend) == h2_muro__tag_ErrCode_noError, "fSend");
+  CHECK(h2_faultClass(h2_muro__tag_Fault_fStreamRefused) == h2_muro__tag_Class_clsStream &&
+        h2_faultCode(h2_muro__tag_Fault_fStreamRefused) == h2_muro__tag_ErrCode_refusedStream, "fStreamRefused");
+  CHECK(h2_setMaxConcurrent() == 3, "setMaxConcurrent == 3");
 }
 
 /* Drive whole exchanges through next and fault. */
@@ -1270,6 +1273,116 @@ static void test_stream_sid(void) {
   }
 }
 
+/* ---- 9c. stream concurrency & SETTINGS_MAX_CONCURRENT_STREAMS (§5.1.2) */
+
+static int ref_stream_counts(int s) {
+  return s == S_OPEN || s == S_HCL || s == S_HCR;
+}
+
+static int ref_opens_concurrent(int s, int kind, int recv) {
+  if (kind != V_HDR && kind != V_HDR_END) return 0;
+  if (s == S_IDLE) return 1;
+  if (s == S_RL && !recv) return 1;
+  if (s == S_RR && recv) return 1;
+  return 0;
+}
+
+static void test_stream_concurrency(void) {
+  static const int kinds[3] = {
+    h2_muro__tag_SidKind_skNil,
+    h2_muro__tag_SidKind_skOdd,
+    h2_muro__tag_SidKind_skEven
+  };
+  static const uint64_t rep_sid[3] = { 0, 3, 2 };
+  static const uint64_t pairs[][2] = {
+    { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 }, { 2, 1 },
+    { 99, 100 }, { 100, 100 }, { 101, 100 },
+    { 255, 256 }, { 256, 256 },
+    { 0xfffffffeu, 0xffffffffu }, { 0xffffffffu, 0xffffffffu },
+    { 0xfffffffffffffffeull, 0xffffffffffffffffull },
+    { 0xffffffffffffffffull, 0xffffffffffffffffull },
+    { 0xffffffffffffffffull, 0 }
+  };
+  unsigned i;
+  int s, k, recv, role, sk_i, cap_i, entries = 0;
+
+  /* streamCounts for all 7 states (§5.1.2: open and half-closed only). */
+  for (s = 0; s < 7; s++) {
+    CHECK(h2_streamCounts((h2_StreamState)state_tag(s)) == (uint8_t)ref_stream_counts(s),
+          "streamCounts s=%d", s);
+  }
+
+  /* opensConcurrent for all 112 (state, event) pairs. */
+  for (s = 0; s < 7; s++)
+    for (recv = 1; recv >= 0; recv--)
+      for (k = 0; k < 8; k++) {
+        CHECK(h2_opensConcurrent((h2_StreamState)state_tag(s), (h2_Event)ev_of(k, recv)) ==
+              (uint8_t)ref_opens_concurrent(s, k, recv),
+              "opensConcurrent s=%d k=%d recv=%d", s, k, recv);
+      }
+
+  /* streamCap and concurrentFault over boundary counts and limits. */
+  for (i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
+    uint64_t active = pairs[i][0];
+    uint64_t limit = pairs[i][1];
+    int room = active < limit;
+    h2_StreamCap want_cap = room ? h2_muro__tag_StreamCap_capRoom : h2_muro__tag_StreamCap_capFull;
+    h2_Fault want_cf = room ? h2_muro__tag_Fault_fNone : h2_muro__tag_Fault_fStreamRefused;
+    CHECK(h2_streamCap(active, limit) == want_cap, "streamCap(%llu, %llu)",
+          (unsigned long long)active, (unsigned long long)limit);
+    CHECK(h2_concurrentFault(active, limit) == want_cf, "concurrentFault(%llu, %llu)",
+          (unsigned long long)active, (unsigned long long)limit);
+  }
+
+  /* Exhaustive 7 states x 16 events x 2 roles x 3 SidKinds x 2 StreamCaps = 1344 entries. */
+  for (s = 0; s < 7; s++)
+    for (recv = 1; recv >= 0; recv--)
+      for (k = 0; k < 8; k++)
+        for (role = 0; role < 2; role++) {
+          h2_Role rtag = role == SRV ? h2_muro__tag_Role_roleServer : h2_muro__tag_Role_roleClient;
+          for (sk_i = 0; sk_i < 3; sk_i++)
+            for (cap_i = 0; cap_i < 2; cap_i++) {
+              int nx, fx;
+              h2_StreamState st_t = (h2_StreamState)state_tag(s);
+              h2_Event ev_t = (h2_Event)ev_of(k, recv);
+              h2_SidKind sk_t = (h2_SidKind)kinds[sk_i];
+              h2_StreamCap cap_t = cap_i == 0 ? h2_muro__tag_StreamCap_capRoom : h2_muro__tag_StreamCap_capFull;
+              uint64_t active = cap_i == 0 ? 99 : 100;
+              uint64_t limit = 100;
+              h2_Fault got_fc = h2_faultCap(st_t, ev_t, rtag, sk_t, cap_t);
+              h2_StreamState got_nc = h2_nextCap(st_t, ev_t, rtag, sk_t, cap_t);
+              h2_Fault got_fo = h2_faultOpen(st_t, ev_t, rtag, rep_sid[sk_i], active, limit);
+              h2_StreamState got_no = h2_nextOpen(st_t, ev_t, rtag, rep_sid[sk_i], active, limit);
+              h2_Fault want_f;
+              h2_StreamState want_n;
+              ref_stream_sid(s, k, recv, role, kinds[sk_i], &nx, &fx);
+              want_f = (h2_Fault)fault_tag(fx);
+              want_n = (h2_StreamState)state_tag(nx);
+              if (fx == X_NONE && ref_opens_concurrent(s, k, recv) && cap_i == 1) {
+                want_f = recv ? h2_muro__tag_Fault_fStreamRefused : h2_muro__tag_Fault_fSend;
+                want_n = st_t;
+              }
+              entries++;
+              CHECK(got_fc == want_f, "faultCap s=%d ev=%d r=%d sk=%d cap=%d: got %d want %d",
+                    s, ev_of(k, recv), role, sk_i, cap_i, (int)got_fc, (int)want_f);
+              CHECK(got_nc == want_n, "nextCap s=%d ev=%d r=%d sk=%d cap=%d: got %d want %d",
+                    s, ev_of(k, recv), role, sk_i, cap_i, (int)got_nc, (int)want_n);
+              CHECK(got_fo == got_fc && got_no == got_nc, "faultOpen/nextOpen match Cap");
+              if (cap_i == 1) {
+                CHECK(h2_noNewActive(st_t, got_nc) == 1, "capFull never adds active");
+                CHECK(h2_faultOpen(st_t, ev_t, rtag, rep_sid[sk_i], 0, 0) == got_fc,
+                      "limit 0 matches capFull");
+                CHECK(h2_nextOpen(st_t, ev_t, rtag, rep_sid[sk_i], 0, 0) == got_nc,
+                      "limit 0 next matches capFull");
+              }
+              if (got_fc != h2_muro__tag_Fault_fNone) CHECK(got_nc == st_t, "refused keeps state (cap)");
+              if (s == S_OPEN || s == S_HCL || s == S_HCR || s == S_CLOSED)
+                CHECK(got_fc == h2_faultKind(st_t, ev_t, rtag, sk_t), "active/closed unaffected by cap");
+            }
+        }
+  CHECK(entries == 1344, "1344 concurrency table entries (%d)", entries);
+}
+
 int main(void) {
   muro_http_reset();
   test_preface();
@@ -1282,6 +1395,7 @@ int main(void) {
   test_phase();
   test_stream_table();
   test_stream_sid();
+  test_stream_concurrency();
   test_stream_scenarios();
   test_random();
   /* The book's functions take and return machine words and enums: no call allocates. */

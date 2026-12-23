@@ -2433,9 +2433,116 @@ static void test_even_stream_id(void) {
   }
 }
 
+/* Concurrency edge cases with SETTINGS_MAX_CONCURRENT_STREAMS = 1:
+   1. Trailers on an already-open stream succeed at full concurrency while
+      a new stream gets REFUSED_STREAM.
+   2. A connection error (even stream id) still beats REFUSED_STREAM.
+   3. A refused HEADERS+CONTINUATION block still updates HPACK dynamic table.
+   4. Reusing a refused stream id is GOAWAY STREAM_CLOSED. */
+static void test_streams_concurrency_edge_cases(void) {
+  static const uint8_t POST_BLOCK[] = {
+    0x83, /* :method POST */
+    0x87, /* :scheme https */
+    0x84, /* :path / */
+    0x41, 0x09, '1', '2', '7', '.', '0', '.', '0', '.', '1'
+  };
+  static const uint8_t TRAILER_BLOCK[] = {
+    0x00, 0x07, 'x', '-', 't', 'r', 'a', 'i', 'l', 0x03, 'y', 'e', 's'
+  };
+  /* Stream 3 inserts 4 dynamic entries split across HEADERS + CONTINUATION. */
+  static const uint8_t INS_PART1[] = {
+    0x42, 0x03, 'G', 'E', 'T',
+    0x47, 0x05, 'h', 't', 't', 'p', 's'
+  };
+  static const uint8_t INS_PART2[] = {
+    0x41, 0x09, '1', '2', '7', '.', '0', '.', '0', '.', '1',
+    0x44, 0x01, '/'
+  };
+  /* Indexed references to those 4 dynamic entries (65, 64, 63, 62). */
+  static const uint8_t REUSE_BLOCK[] = { 0xc1, 0xc0, 0xbf, 0xbe };
+  uint8_t b[4096];
+  size_t n, pn = 0;
+  const uint8_t *p;
+  HostH2 *c;
+
+  /* 1. Trailers on already-open stream 1 succeed while active == max_streams == 1,
+     and concurrent stream 3 gets REFUSED_STREAM; stream 5 succeeds after stream 1 ends. */
+  c = host_h2_new(handle, NULL, 1024, 1);
+  CHECK(c != NULL, "alloc cap 1 trailers");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    /* Open stream 1 without END_STREAM (active = 1 == max_streams). */
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    /* Stream 3 arrives at full concurrency -> REFUSED_STREAM. */
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 3, GET_BLOCK, sizeof GET_BLOCK);
+    /* DATA and trailer HEADERS+END_STREAM on already-open stream 1 -> allowed! */
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, (const uint8_t *)"abc", 3);
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 1, TRAILER_BLOCK, sizeof TRAILER_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "trailers at cap 1 input ok");
+    CHECK(!host_h2_closing(c), "trailers at cap 1 stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p != NULL, "trailers at cap 1 output");
+    if (p) {
+      CHECK(rst_code(p, pn, 3) == 7, "stream 3 refused with 7, got %ld", rst_code(p, pn, 3));
+      CHECK(headers_on(p, pn, 1) && rst_code(p, pn, 1) < 0, "stream 1 served with trailers");
+      CHECK(!headers_on(p, pn, 3), "stream 3 not served");
+    }
+    host_h2_consume(c, pn);
+    /* Stream 5 succeeds now that stream 1 closed. */
+    n = put_frame(b, sizeof b, 1, 0x05, 5, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "stream 5 after trailers ok");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 5) && rst_code(p, pn, 5) < 0, "stream 5 served");
+    host_h2_free(c);
+  }
+
+  /* 2. Even stream 2 at full concurrency -> GOAWAY PROTOCOL_ERROR (1), not REFUSED_STREAM. */
+  c = host_h2_new(handle, NULL, 1024, 1);
+  CHECK(c != NULL, "alloc cap 1 even");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 2, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) < 0, "even stream 2 at cap 1 rejected");
+    expect_goaway_code(c, 1, "even stream 2 at cap 1");
+    host_h2_free(c);
+  }
+
+  /* 3. Refused stream 3 with HEADERS + CONTINUATION still updates HPACK table. */
+  c = host_h2_new(handle, NULL, 1024, 1);
+  CHECK(c != NULL, "alloc cap 1 continuation");
+  if (c) {
+    static const uint8_t rst_cancel[4] = {0, 0, 0, 8};
+    n = preface_settings(b, sizeof b);
+    /* Hold stream 1 open (active = 1 == max_streams). */
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, GET_BLOCK, sizeof GET_BLOCK);
+    /* Stream 3: HEADERS without END_HEADERS, then CONTINUATION with END_HEADERS. */
+    n += put_frame(b + n, sizeof b - n, 1, 0x01, 3, INS_PART1, sizeof INS_PART1);
+    n += put_frame(b + n, sizeof b - n, 9, 0x04, 3, INS_PART2, sizeof INS_PART2);
+    /* Client cancels stream 1 so a slot is free, then opens stream 5 using dynamic indexes. */
+    n += put_frame(b + n, sizeof b - n, 3, 0x00, 1, rst_cancel, sizeof rst_cancel);
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 5, REUSE_BLOCK, sizeof REUSE_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "refused continuation hpack ok");
+    CHECK(!host_h2_closing(c), "refused continuation stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p != NULL, "refused continuation output");
+    if (p) {
+      CHECK(rst_code(p, pn, 3) == 7, "stream 3 refused with 7, got %ld", rst_code(p, pn, 3));
+      CHECK(headers_on(p, pn, 5) && rst_code(p, pn, 5) < 0, "stream 5 decoded dynamic entries");
+    }
+    host_h2_consume(c, pn);
+    /* 4. Reusing refused stream 3 -> GOAWAY STREAM_CLOSED (5). */
+    n = put_frame(b, sizeof b, 1, 0x05, 3, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) < 0, "reusing refused stream 3 rejected");
+    expect_goaway_code(c, 5, "reusing refused stream 3");
+    host_h2_free(c);
+  }
+}
+
 int main(void) {
   test_first_frame_settings();
   test_even_stream_id();
+  test_streams_concurrency_edge_cases();
   test_dyn_decode_oom();
   test_dyn_encode_oom();
   test_body_oom();

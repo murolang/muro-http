@@ -35,11 +35,21 @@
 -- and localSidOk expose the §5.1.1 parity predicates directly, and
 -- impliedState gives the state (ssIdle or ssClosed) of a stream not
 -- in the active table from the highest peer and local identifiers.
+-- faultOpen and nextOpen add SETTINGS_MAX_CONCURRENT_STREAMS (§5.1.2):
+-- streamCounts names the states that count toward the limit (open and
+-- both half-closed states, not reserved), opensConcurrent names the
+-- transitions that open a concurrent stream, concurrentFault checks a
+-- newly received stream against the advertised limit directly, and
+-- faultOpen refuses a stream-opening HEADERS at or above the limit
+-- with fStreamRefused (REFUSED_STREAM) on receive or fSend on send
+-- while leaving already-open streams and connection errors untouched.
 -- A refused event keeps the state. The evidence at the end includes
--- properties over every state, event, role, and stream identifier
--- class, checked by `mix muro.check` (refused-keeps-state,
--- states-move-forward, blame-matches-direction, closed-absorbs, and
--- the SidKind versions), and closed equations for each frame rule.
+-- properties over every state, event, role, stream identifier class,
+-- and concurrency cap, checked by `mix muro.check`
+-- (refused-keeps-state, states-move-forward, blame-matches-direction,
+-- closed-absorbs, the SidKind and StreamCap versions, and
+-- cap-full-never-adds-active), and closed equations for each frame
+-- rule.
 -- The header encoding is checked by roundTrip on closed values here,
 -- and on random values in c/test_h2.c. There is no proof of
 -- roundTrip for every word.
@@ -140,6 +150,14 @@ data SidKind : Type where
   skOdd : SidKind
   skEven : SidKind
 
+-- Whether the concurrent stream count is still below the applicable
+-- SETTINGS_MAX_CONCURRENT_STREAMS limit (§5.1.2).
+-- capRoom: active < limit (a new concurrent stream may open).
+-- capFull: active >= limit (including limit = 0; new streams refused).
+data StreamCap : Type where
+  capRoom : StreamCap
+  capFull : StreamCap
+
 -- RFC 9113 §5.1 stream states.
 data StreamState : Type where
   ssIdle : StreamState
@@ -181,6 +199,7 @@ data Fault : Type where
   fConnProtocol : Fault
   fConnStreamClosed : Fault
   fSend : Fault
+  fStreamRefused : Fault
 
 -- A parsed 9-octet frame header. ok is 0 when fewer than 9 octets
 -- arrived. rbit is the reserved bit, which is not part of sid.
@@ -243,6 +262,7 @@ def flagPadded : run U64 := toU64 8
 def flagPriority : run U64 := toU64 32
 
 def setEnablePush : run U64 := toU64 2
+def setMaxConcurrent : run U64 := toU64 3
 def setInitialWindow : run U64 := toU64 4
 def setMaxFrame : run U64 := toU64 5
 
@@ -909,6 +929,7 @@ def keepOn : run Π (+ f : Fault) → Π (+ s : StreamState) → Π (+ t : Strea
       | fConnProtocol => s
       | fConnStreamClosed => s
       | fSend => s
+      | fStreamRefused => s
 
 -- Order of the lifecycle. Both reserved states, and both half-closed
 -- states, share a rank.
@@ -957,6 +978,7 @@ def isConnFault : run Π (+ f : Fault) → WBool :=
       | fConnProtocol => wtrue
       | fConnStreamClosed => wtrue
       | fSend => wfalse
+      | fStreamRefused => wfalse
 
 def isSendFault : run Π (+ f : Fault) → WBool :=
   λ (+ f : Fault) →
@@ -966,6 +988,7 @@ def isSendFault : run Π (+ f : Fault) → WBool :=
       | fConnProtocol => wfalse
       | fConnStreamClosed => wfalse
       | fSend => wtrue
+      | fStreamRefused => wfalse
 
 def isNoFault : run Π (+ f : Fault) → WBool :=
   λ (+ f : Fault) →
@@ -975,6 +998,7 @@ def isNoFault : run Π (+ f : Fault) → WBool :=
       | fConnProtocol => wfalse
       | fConnStreamClosed => wfalse
       | fSend => wfalse
+      | fStreamRefused => wfalse
 
 def blameOk : run Π (+ e : Event) → Π (+ f : Fault) → WBool :=
   λ (+ e : Event) → λ (+ f : Fault) →
@@ -992,6 +1016,7 @@ def faultClass : run Π (+ f : Fault) → Class :=
       | fConnProtocol => clsConn
       | fConnStreamClosed => clsConn
       | fSend => clsIgnore
+      | fStreamRefused => clsStream
 
 def faultCode : run Π (+ f : Fault) → ErrCode :=
   λ (+ f : Fault) →
@@ -1001,6 +1026,7 @@ def faultCode : run Π (+ f : Fault) → ErrCode :=
       | fConnProtocol => protocolError
       | fConnStreamClosed => streamClosed
       | fSend => noError
+      | fStreamRefused => refusedStream
 
 -- The state after e. A refused event (fault is not fNone) keeps s.
 def next : run Π (+ s : StreamState) → Π (+ e : Event) → StreamState :=
@@ -1405,6 +1431,161 @@ def impliedState : run Π (+ role : Role) → Π (+ sid : U64) → Π (+ lastPee
                   | wfalse => ssClosed)
             | wfalse => ssIdle)
 
+-- Stream concurrency and SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 §5.1.2).
+
+-- Whether a stream in state s counts toward SETTINGS_MAX_CONCURRENT_STREAMS.
+-- RFC 9113 §5.1.2: open and both half-closed states count; idle, reserved,
+-- and closed do not.
+def streamCounts : run Π (+ s : StreamState) → WBool :=
+  λ (+ s : StreamState) →
+    match s motive (λ _ → WBool)
+      | ssIdle => wfalse
+      | ssReservedLocal => wfalse
+      | ssReservedRemote => wfalse
+      | ssOpen => wtrue
+      | ssHalfClosedLocal => wtrue
+      | ssHalfClosedRemote => wtrue
+      | ssClosed => wfalse
+
+-- Whether event e in state s opens a concurrent stream subject to
+-- SETTINGS_MAX_CONCURRENT_STREAMS (§5.1.2): HEADERS starting a stream
+-- from idle or opening a reserved stream. PUSH_PROMISE moves to a
+-- reserved state and does not count; HEADERS on an already-active
+-- stream (trailers or 1xx) does not open a new stream.
+def opensConcurrent : run Π (+ s : StreamState) → Π (+ e : Event) → WBool :=
+  λ (+ s : StreamState) → λ (+ e : Event) →
+    match s motive (λ _ → WBool)
+      | ssIdle =>
+          (match e motive (λ _ → WBool)
+            | evRecvHeaders => wtrue
+            | evRecvHeadersEnd => wtrue
+            | evRecvData => wfalse
+            | evRecvDataEnd => wfalse
+            | evRecvRst => wfalse
+            | evRecvPriority => wfalse
+            | evRecvWindow => wfalse
+            | evRecvPush => wfalse
+            | evSendHeaders => wtrue
+            | evSendHeadersEnd => wtrue
+            | evSendData => wfalse
+            | evSendDataEnd => wfalse
+            | evSendRst => wfalse
+            | evSendPriority => wfalse
+            | evSendWindow => wfalse
+            | evSendPush => wfalse)
+      | ssReservedLocal =>
+          (match e motive (λ _ → WBool)
+            | evRecvHeaders => wfalse
+            | evRecvHeadersEnd => wfalse
+            | evRecvData => wfalse
+            | evRecvDataEnd => wfalse
+            | evRecvRst => wfalse
+            | evRecvPriority => wfalse
+            | evRecvWindow => wfalse
+            | evRecvPush => wfalse
+            | evSendHeaders => wtrue
+            | evSendHeadersEnd => wtrue
+            | evSendData => wfalse
+            | evSendDataEnd => wfalse
+            | evSendRst => wfalse
+            | evSendPriority => wfalse
+            | evSendWindow => wfalse
+            | evSendPush => wfalse)
+      | ssReservedRemote =>
+          (match e motive (λ _ → WBool)
+            | evRecvHeaders => wtrue
+            | evRecvHeadersEnd => wtrue
+            | evRecvData => wfalse
+            | evRecvDataEnd => wfalse
+            | evRecvRst => wfalse
+            | evRecvPriority => wfalse
+            | evRecvWindow => wfalse
+            | evRecvPush => wfalse
+            | evSendHeaders => wfalse
+            | evSendHeadersEnd => wfalse
+            | evSendData => wfalse
+            | evSendDataEnd => wfalse
+            | evSendRst => wfalse
+            | evSendPriority => wfalse
+            | evSendWindow => wfalse
+            | evSendPush => wfalse)
+      | ssOpen => wfalse
+      | ssHalfClosedLocal => wfalse
+      | ssHalfClosedRemote => wfalse
+      | ssClosed => wfalse
+
+-- True when transitioning from s to t does not turn a non-counting
+-- stream into a counting stream.
+def noNewActive : run Π (+ s : StreamState) → Π (+ t : StreamState) → WBool :=
+  λ (+ s : StreamState) → λ (+ t : StreamState) →
+    match (streamCounts s) motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => wnot (streamCounts t)
+
+-- Classify active against SETTINGS_MAX_CONCURRENT_STREAMS. A limit of
+-- 0 is always capFull (RFC 9113 §5.1.2).
+def streamCap : run Π (+ active : U64) → Π (+ limit : U64) → StreamCap :=
+  λ (+ active : U64) → λ (+ limit : U64) →
+    match (lti active limit) motive (λ _ → StreamCap)
+      | wtrue => capRoom
+      | wfalse => capFull
+
+-- Direct §5.1.2 concurrency admission check for a received
+-- stream-opening HEADERS frame: fNone while active < limit,
+-- fStreamRefused (RST_STREAM REFUSED_STREAM) at or above limit.
+def concurrentFault : run Π (+ active : U64) → Π (+ limit : U64) → Fault :=
+  λ (+ active : U64) → λ (+ limit : U64) →
+    match (streamCap active limit) motive (λ _ → Fault)
+      | capRoom => fNone
+      | capFull => fStreamRefused
+
+def capFault : run Π (+ f : Fault) → Π (+ opens : WBool) → Π (+ cap : StreamCap) → Π (+ recv : WBool) → Fault :=
+  λ (+ f : Fault) → λ (+ opens : WBool) → λ (+ cap : StreamCap) → λ (+ recv : WBool) →
+    match f motive (λ _ → Fault)
+      | fNone =>
+          (match opens motive (λ _ → Fault)
+            | wtrue =>
+                (match cap motive (λ _ → Fault)
+                  | capRoom => fNone
+                  | capFull =>
+                      (match recv motive (λ _ → Fault)
+                        | wtrue => fStreamRefused
+                        | wfalse => fSend))
+            | wfalse => fNone)
+      | fStreamClosed => fStreamClosed
+      | fConnProtocol => fConnProtocol
+      | fConnStreamClosed => fConnStreamClosed
+      | fSend => fSend
+      | fStreamRefused => fStreamRefused
+
+-- Why e is refused in state s on a stream of class sk for this role
+-- under concurrency capacity cap, or fNone. Any error from faultKind
+-- (stream 0, parity, closed stream, push role) takes precedence over
+-- SETTINGS_MAX_CONCURRENT_STREAMS. When cap is capFull and e opens a
+-- concurrent stream, receive is fStreamRefused (REFUSED_STREAM) and
+-- send is fSend (endpoint must not exceed the peer's limit).
+def faultCap : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sk : SidKind) → Π (+ cap : StreamCap) → Fault :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sk : SidKind) → λ (+ cap : StreamCap) →
+    capFault (faultKind s e role sk) (opensConcurrent s e) cap (isRecv e)
+
+def nextCap : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sk : SidKind) → Π (+ cap : StreamCap) → StreamState :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sk : SidKind) → λ (+ cap : StreamCap) →
+    keepOn (faultCap s e role sk cap) s (next s e)
+
+-- Full stream transition check with identifier parity, role, and
+-- SETTINGS_MAX_CONCURRENT_STREAMS (§5.1, §5.1.1, §5.1.2, §8.4).
+-- active is the number of active streams counted by streamCounts for
+-- the initiating side; limit is the applicable
+-- SETTINGS_MAX_CONCURRENT_STREAMS (this endpoint's advertised limit on
+-- receive, the peer's advertised limit on send).
+def faultOpen : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sid : U64) → Π (+ active : U64) → Π (+ limit : U64) → Fault :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sid : U64) → λ (+ active : U64) → λ (+ limit : U64) →
+    faultCap s e role (sidKind sid) (streamCap active limit)
+
+def nextOpen : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sid : U64) → Π (+ active : U64) → Π (+ limit : U64) → StreamState :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sid : U64) → λ (+ active : U64) → λ (+ limit : U64) →
+    nextCap s e role (sidKind sid) (streamCap active limit)
+
 -- Nat wrappers for ExUnit.
 def sidKindN : run Π (+ sid : Nat) → SidKind :=
   λ (+ sid : Nat) → sidKind (toU64 sid)
@@ -1420,6 +1601,20 @@ def nextSidN : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : 
 def impliedStateN : run Π (+ role : Role) → Π (+ sid : Nat) → Π (+ lastPeerSid : Nat) → Π (+ lastLocalSid : Nat) → StreamState :=
   λ (+ role : Role) → λ (+ sid : Nat) → λ (+ lastPeerSid : Nat) → λ (+ lastLocalSid : Nat) →
     impliedState role (toU64 sid) (toU64 lastPeerSid) (toU64 lastLocalSid)
+
+def streamCapN : run Π (+ active : Nat) → Π (+ limit : Nat) → StreamCap :=
+  λ (+ active : Nat) → λ (+ limit : Nat) → streamCap (toU64 active) (toU64 limit)
+
+def concurrentFaultN : run Π (+ active : Nat) → Π (+ limit : Nat) → Fault :=
+  λ (+ active : Nat) → λ (+ limit : Nat) → concurrentFault (toU64 active) (toU64 limit)
+
+def faultOpenN : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sid : Nat) → Π (+ active : Nat) → Π (+ limit : Nat) → Fault :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sid : Nat) → λ (+ active : Nat) → λ (+ limit : Nat) →
+    faultOpen s e role (toU64 sid) (toU64 active) (toU64 limit)
+
+def nextOpenN : run Π (+ s : StreamState) → Π (+ e : Event) → Π (+ role : Role) → Π (+ sid : Nat) → Π (+ active : Nat) → Π (+ limit : Nat) → StreamState :=
+  λ (+ s : StreamState) → λ (+ e : Event) → λ (+ role : Role) → λ (+ sid : Nat) → λ (+ active : Nat) → λ (+ limit : Nat) →
+    nextOpen s e role (toU64 sid) (toU64 active) (toU64 limit)
 
 -- Every refused event leaves the state where it was.
 def refused-keeps-state : evidence Π (s : StreamState) → Π (e : Event) → {keepOn (fault s e) s (next s e) ≡ next s e : StreamState} :=
@@ -1941,6 +2136,7 @@ def keepOn-idem : evidence Π (f : Fault) → Π (s : StreamState) → Π (t : S
       | fConnProtocol => refl
       | fConnStreamClosed => refl
       | fSend => refl
+      | fStreamRefused => refl
 
 def rank-refl : evidence Π (s : StreamState) → {lei (rank s) (rank s) ≡ wtrue : WBool} :=
   λ (s : StreamState) →
@@ -1961,6 +2157,7 @@ def keepOn-forward : evidence Π (f : Fault) → Π (s : StreamState) → Π (t 
       | fConnProtocol => rank-refl s
       | fConnStreamClosed => rank-refl s
       | fSend => rank-refl s
+      | fStreamRefused => rank-refl s
 
 def keepOn-closed : evidence Π (f : Fault) → Π (e : Event) → {keepOn f ssClosed (next ssClosed e) ≡ ssClosed : StreamState} :=
   λ (f : Fault) → λ (e : Event) →
@@ -1970,6 +2167,7 @@ def keepOn-closed : evidence Π (f : Fault) → Π (e : Event) → {keepOn f ssC
       | fConnProtocol => refl
       | fConnStreamClosed => refl
       | fSend => refl
+      | fStreamRefused => refl
 
 -- Every refused event under faultKind keeps the state.
 def kind-refused-keeps-state : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → {keepOn (faultKind s e role sk) s (nextKind s e role sk) ≡ nextKind s e role sk : StreamState} :=
@@ -2256,6 +2454,258 @@ def server-idle-odd-headers-end-half-closed : evidence {nextKind ssIdle evRecvHe
 
 def client-idle-odd-headers-refused : evidence {faultKind ssIdle evRecvHeaders roleClient skOdd ≡ fConnProtocol : Fault} := refl
 def client-idle-odd-headers-end-refused : evidence {faultKind ssIdle evRecvHeadersEnd roleClient skOdd ≡ fConnProtocol : Fault} := refl
+
+-- Stream concurrency and SETTINGS_MAX_CONCURRENT_STREAMS properties (§5.1.2).
+
+def cap-room-id : evidence Π (f : Fault) → Π (opens : WBool) → Π (recv : WBool) → {capFault f opens capRoom recv ≡ f : Fault} :=
+  λ (f : Fault) → λ (opens : WBool) → λ (recv : WBool) →
+    match f motive (λ (k : Fault) → {capFault k opens capRoom recv ≡ k : Fault})
+      | fNone =>
+          (match opens motive (λ (b : WBool) → {capFault fNone b capRoom recv ≡ fNone : Fault})
+            | wtrue => refl
+            | wfalse => refl)
+      | fStreamClosed => refl
+      | fConnProtocol => refl
+      | fConnStreamClosed => refl
+      | fSend => refl
+      | fStreamRefused => refl
+
+def cap-non-opening-id : evidence Π (f : Fault) → Π (cap : StreamCap) → Π (recv : WBool) → {capFault f wfalse cap recv ≡ f : Fault} :=
+  λ (f : Fault) → λ (cap : StreamCap) → λ (recv : WBool) →
+    match f motive (λ (k : Fault) → {capFault k wfalse cap recv ≡ k : Fault})
+      | fNone => refl
+      | fStreamClosed => refl
+      | fConnProtocol => refl
+      | fConnStreamClosed => refl
+      | fSend => refl
+      | fStreamRefused => refl
+
+-- Below the limit, faultCap and nextCap agree with faultKind and nextKind.
+def cap-room-matches-kind : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → {faultCap s e role sk capRoom ≡ faultKind s e role sk : Fault} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) → λ (sk : SidKind) →
+    cap-room-id (faultKind s e role sk) (opensConcurrent s e) (isRecv e)
+
+-- Already-active and closed streams are never affected by the concurrent limit.
+def cap-open-unaffected : evidence Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → Π (cap : StreamCap) → {faultCap ssOpen e role sk cap ≡ faultKind ssOpen e role sk : Fault} :=
+  λ (e : Event) → λ (role : Role) → λ (sk : SidKind) → λ (cap : StreamCap) →
+    cap-non-opening-id (faultKind ssOpen e role sk) cap (isRecv e)
+
+def cap-half-closed-local-unaffected : evidence Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → Π (cap : StreamCap) → {faultCap ssHalfClosedLocal e role sk cap ≡ faultKind ssHalfClosedLocal e role sk : Fault} :=
+  λ (e : Event) → λ (role : Role) → λ (sk : SidKind) → λ (cap : StreamCap) →
+    cap-non-opening-id (faultKind ssHalfClosedLocal e role sk) cap (isRecv e)
+
+def cap-half-closed-remote-unaffected : evidence Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → Π (cap : StreamCap) → {faultCap ssHalfClosedRemote e role sk cap ≡ faultKind ssHalfClosedRemote e role sk : Fault} :=
+  λ (e : Event) → λ (role : Role) → λ (sk : SidKind) → λ (cap : StreamCap) →
+    cap-non-opening-id (faultKind ssHalfClosedRemote e role sk) cap (isRecv e)
+
+def cap-closed-unaffected : evidence Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → Π (cap : StreamCap) → {faultCap ssClosed e role sk cap ≡ faultKind ssClosed e role sk : Fault} :=
+  λ (e : Event) → λ (role : Role) → λ (sk : SidKind) → λ (cap : StreamCap) →
+    cap-non-opening-id (faultKind ssClosed e role sk) cap (isRecv e)
+
+-- Every refused event under faultCap keeps the state.
+def cap-refused-keeps-state : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → Π (cap : StreamCap) → {keepOn (faultCap s e role sk cap) s (nextCap s e role sk cap) ≡ nextCap s e role sk cap : StreamState} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) → λ (sk : SidKind) → λ (cap : StreamCap) →
+    keepOn-idem (faultCap s e role sk cap) s (next s e)
+
+-- No event under nextCap moves a stream back.
+def cap-states-move-forward : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → Π (cap : StreamCap) → {lei (rank s) (rank (nextCap s e role sk cap)) ≡ wtrue : WBool} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) → λ (sk : SidKind) → λ (cap : StreamCap) →
+    keepOn-forward (faultCap s e role sk cap) s (next s e) (states-move-forward s e)
+
+-- Closed is final under nextCap.
+def cap-closed-absorbs : evidence Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → Π (cap : StreamCap) → {nextCap ssClosed e role sk cap ≡ ssClosed : StreamState} :=
+  λ (e : Event) → λ (role : Role) → λ (sk : SidKind) → λ (cap : StreamCap) →
+    keepOn-closed (faultCap ssClosed e role sk cap) e
+
+def blameOk-capFault : evidence Π (e : Event) → Π (f : Fault) → Π (opens : WBool) → Π (cap : StreamCap) → Π (ok : {blameOk e f ≡ wtrue : WBool}) → {blameOk e (capFault f opens cap (isRecv e)) ≡ wtrue : WBool} :=
+  λ (e : Event) → λ (f : Fault) → λ (opens : WBool) → λ (cap : StreamCap) → λ (ok : {blameOk e f ≡ wtrue : WBool}) →
+    (match f motive (λ (k : Fault) → Π (_ : {blameOk e k ≡ wtrue : WBool}) → {blameOk e (capFault k opens cap (isRecv e)) ≡ wtrue : WBool})
+      | fNone =>
+          (λ (ok0 : {blameOk e fNone ≡ wtrue : WBool}) →
+            match opens motive (λ (b : WBool) → {blameOk e (capFault fNone b cap (isRecv e)) ≡ wtrue : WBool})
+              | wtrue =>
+                  (match cap motive (λ (c : StreamCap) → {blameOk e (capFault fNone wtrue c (isRecv e)) ≡ wtrue : WBool})
+                    | capRoom => ok0
+                    | capFull =>
+                        (match e motive (λ (j : Event) → {blameOk j (capFault fNone wtrue capFull (isRecv j)) ≡ wtrue : WBool})
+                          | evRecvHeaders => refl
+                          | evRecvHeadersEnd => refl
+                          | evRecvData => refl
+                          | evRecvDataEnd => refl
+                          | evRecvRst => refl
+                          | evRecvPriority => refl
+                          | evRecvWindow => refl
+                          | evRecvPush => refl
+                          | evSendHeaders => refl
+                          | evSendHeadersEnd => refl
+                          | evSendData => refl
+                          | evSendDataEnd => refl
+                          | evSendRst => refl
+                          | evSendPriority => refl
+                          | evSendWindow => refl
+                          | evSendPush => refl))
+              | wfalse => ok0)
+      | fStreamClosed => (λ (ok0 : {blameOk e fStreamClosed ≡ wtrue : WBool}) → ok0)
+      | fConnProtocol => (λ (ok0 : {blameOk e fConnProtocol ≡ wtrue : WBool}) → ok0)
+      | fConnStreamClosed => (λ (ok0 : {blameOk e fConnStreamClosed ≡ wtrue : WBool}) → ok0)
+      | fSend => (λ (ok0 : {blameOk e fSend ≡ wtrue : WBool}) → ok0)
+      | fStreamRefused => (λ (ok0 : {blameOk e fStreamRefused ≡ wtrue : WBool}) → ok0))
+    ok
+
+-- Blame matches event direction under faultCap for every state, event,
+-- role, stream identifier class, and concurrency capacity.
+def cap-blame-matches-direction : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → Π (cap : StreamCap) → {blameOk e (faultCap s e role sk cap) ≡ wtrue : WBool} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) → λ (sk : SidKind) → λ (cap : StreamCap) →
+    blameOk-capFault e (faultKind s e role sk) (opensConcurrent s e) cap (kind-blame-matches-direction s e role sk)
+
+def noNewActive-self : evidence Π (s : StreamState) → {noNewActive s s ≡ wtrue : WBool} :=
+  λ (s : StreamState) →
+    match s motive (λ (k : StreamState) → {noNewActive k k ≡ wtrue : WBool})
+      | ssIdle => refl
+      | ssReservedLocal => refl
+      | ssReservedRemote => refl
+      | ssOpen => refl
+      | ssHalfClosedLocal => refl
+      | ssHalfClosedRemote => refl
+      | ssClosed => refl
+
+def opens-covers-growth : evidence Π (s : StreamState) → Π (e : Event) → {wor (opensConcurrent s e) (noNewActive s (next s e)) ≡ wtrue : WBool} :=
+  λ (s : StreamState) → λ (e : Event) →
+    match s motive (λ (k : StreamState) → {wor (opensConcurrent k e) (noNewActive k (next k e)) ≡ wtrue : WBool})
+      | ssIdle =>
+          (match e motive (λ (j : Event) → {wor (opensConcurrent ssIdle j) (noNewActive ssIdle (next ssIdle j)) ≡ wtrue : WBool})
+            | evRecvHeaders => refl
+            | evRecvHeadersEnd => refl
+            | evRecvData => refl
+            | evRecvDataEnd => refl
+            | evRecvRst => refl
+            | evRecvPriority => refl
+            | evRecvWindow => refl
+            | evRecvPush => refl
+            | evSendHeaders => refl
+            | evSendHeadersEnd => refl
+            | evSendData => refl
+            | evSendDataEnd => refl
+            | evSendRst => refl
+            | evSendPriority => refl
+            | evSendWindow => refl
+            | evSendPush => refl)
+      | ssReservedLocal =>
+          (match e motive (λ (j : Event) → {wor (opensConcurrent ssReservedLocal j) (noNewActive ssReservedLocal (next ssReservedLocal j)) ≡ wtrue : WBool})
+            | evRecvHeaders => refl
+            | evRecvHeadersEnd => refl
+            | evRecvData => refl
+            | evRecvDataEnd => refl
+            | evRecvRst => refl
+            | evRecvPriority => refl
+            | evRecvWindow => refl
+            | evRecvPush => refl
+            | evSendHeaders => refl
+            | evSendHeadersEnd => refl
+            | evSendData => refl
+            | evSendDataEnd => refl
+            | evSendRst => refl
+            | evSendPriority => refl
+            | evSendWindow => refl
+            | evSendPush => refl)
+      | ssReservedRemote =>
+          (match e motive (λ (j : Event) → {wor (opensConcurrent ssReservedRemote j) (noNewActive ssReservedRemote (next ssReservedRemote j)) ≡ wtrue : WBool})
+            | evRecvHeaders => refl
+            | evRecvHeadersEnd => refl
+            | evRecvData => refl
+            | evRecvDataEnd => refl
+            | evRecvRst => refl
+            | evRecvPriority => refl
+            | evRecvWindow => refl
+            | evRecvPush => refl
+            | evSendHeaders => refl
+            | evSendHeadersEnd => refl
+            | evSendData => refl
+            | evSendDataEnd => refl
+            | evSendRst => refl
+            | evSendPriority => refl
+            | evSendWindow => refl
+            | evSendPush => refl)
+      | ssOpen => refl
+      | ssHalfClosedLocal => refl
+      | ssHalfClosedRemote => refl
+      | ssClosed =>
+          rewrite (closed-absorbs e) motive (λ z → {wor wfalse (noNewActive ssClosed z) ≡ wtrue : WBool}) in refl
+
+def cap-full-keep : evidence Π (s : StreamState) → Π (t : StreamState) → Π (f : Fault) → Π (opens : WBool) → Π (recv : WBool) → Π (cov : {wor opens (noNewActive s t) ≡ wtrue : WBool}) → {noNewActive s (keepOn (capFault f opens capFull recv) s t) ≡ wtrue : WBool} :=
+  λ (s : StreamState) → λ (t : StreamState) → λ (f : Fault) → λ (opens : WBool) → λ (recv : WBool) → λ (cov : {wor opens (noNewActive s t) ≡ wtrue : WBool}) →
+    match f motive (λ (k : Fault) → {noNewActive s (keepOn (capFault k opens capFull recv) s t) ≡ wtrue : WBool})
+      | fNone =>
+          (match opens motive (λ (b : WBool) → Π (_ : {wor b (noNewActive s t) ≡ wtrue : WBool}) → {noNewActive s (keepOn (capFault fNone b capFull recv) s t) ≡ wtrue : WBool})
+            | wtrue =>
+                (λ (_ : {wtrue ≡ wtrue : WBool}) →
+                  match recv motive (λ (r : WBool) → {noNewActive s (keepOn (capFault fNone wtrue capFull r) s t) ≡ wtrue : WBool})
+                    | wtrue => noNewActive-self s
+                    | wfalse => noNewActive-self s)
+            | wfalse => (λ (cov0 : {noNewActive s t ≡ wtrue : WBool}) → cov0))
+          cov
+      | fStreamClosed => noNewActive-self s
+      | fConnProtocol => noNewActive-self s
+      | fConnStreamClosed => noNewActive-self s
+      | fSend => noNewActive-self s
+      | fStreamRefused => noNewActive-self s
+
+-- At or above SETTINGS_MAX_CONCURRENT_STREAMS (capFull), no event
+-- can turn a non-counting stream into a counting stream (§5.1.2).
+def cap-full-never-adds-active : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → Π (sk : SidKind) → {noNewActive s (nextCap s e role sk capFull) ≡ wtrue : WBool} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) → λ (sk : SidKind) →
+    cap-full-keep s (next s e) (faultKind s e role sk) (opensConcurrent s e) (isRecv e) (opens-covers-growth s e)
+
+-- Stream 0 is still refused with fConnProtocol / fSend even at capFull.
+def cap-full-zero-sid-refused : evidence Π (s : StreamState) → Π (e : Event) → Π (role : Role) → Π (cap : StreamCap) → {faultCap s e role skNil cap ≡ faultKind s e role skNil : Fault} :=
+  λ (s : StreamState) → λ (e : Event) → λ (role : Role) → λ (cap : StreamCap) →
+    match e motive (λ (j : Event) → {faultCap s j role skNil cap ≡ faultKind s j role skNil : Fault})
+      | evRecvHeaders => refl
+      | evRecvHeadersEnd => refl
+      | evRecvData => refl
+      | evRecvDataEnd => refl
+      | evRecvRst => refl
+      | evRecvPriority => refl
+      | evRecvWindow => refl
+      | evRecvPush => refl
+      | evSendHeaders => refl
+      | evSendHeadersEnd => refl
+      | evSendData => refl
+      | evSendDataEnd => refl
+      | evSendRst => refl
+      | evSendPriority => refl
+      | evSendWindow => refl
+      | evSendPush => refl
+
+-- PRIORITY on a nonzero stream is unaffected by the concurrent limit.
+def cap-priority-matches-kind : evidence Π (s : StreamState) → Π (role : Role) → Π (sk : SidKind) → Π (cap : StreamCap) → {faultCap s evRecvPriority role sk cap ≡ faultKind s evRecvPriority role sk : Fault} :=
+  λ (s : StreamState) → λ (role : Role) → λ (sk : SidKind) → λ (cap : StreamCap) →
+    match s motive (λ (st : StreamState) → {faultCap st evRecvPriority role sk cap ≡ faultKind st evRecvPriority role sk : Fault})
+      | ssIdle => cap-non-opening-id (faultKind ssIdle evRecvPriority role sk) cap wtrue
+      | ssReservedLocal => cap-non-opening-id (faultKind ssReservedLocal evRecvPriority role sk) cap wtrue
+      | ssReservedRemote => cap-non-opening-id (faultKind ssReservedRemote evRecvPriority role sk) cap wtrue
+      | ssOpen => cap-non-opening-id (faultKind ssOpen evRecvPriority role sk) cap wtrue
+      | ssHalfClosedLocal => cap-non-opening-id (faultKind ssHalfClosedLocal evRecvPriority role sk) cap wtrue
+      | ssHalfClosedRemote => cap-non-opening-id (faultKind ssHalfClosedRemote evRecvPriority role sk) cap wtrue
+      | ssClosed => cap-non-opening-id (faultKind ssClosed evRecvPriority role sk) cap wtrue
+
+-- Client HEADERS at or above SETTINGS_MAX_CONCURRENT_STREAMS is
+-- REFUSED_STREAM; connection errors (even stream id) still win (§5.1.1, §5.1.2).
+def cap-full-server-idle-odd-refused : evidence {faultCap ssIdle evRecvHeaders roleServer skOdd capFull ≡ fStreamRefused : Fault} := refl
+def cap-full-server-idle-odd-end-refused : evidence {faultCap ssIdle evRecvHeadersEnd roleServer skOdd capFull ≡ fStreamRefused : Fault} := refl
+def cap-full-server-idle-odd-keeps-idle : evidence {nextCap ssIdle evRecvHeaders roleServer skOdd capFull ≡ ssIdle : StreamState} := refl
+def cap-full-server-idle-odd-end-keeps-idle : evidence {nextCap ssIdle evRecvHeadersEnd roleServer skOdd capFull ≡ ssIdle : StreamState} := refl
+def cap-full-server-idle-even-protocol : evidence {faultCap ssIdle evRecvHeaders roleServer skEven capFull ≡ fConnProtocol : Fault} := refl
+def cap-full-client-idle-even-refused : evidence {faultCap ssIdle evRecvHeaders roleClient skEven capFull ≡ fStreamRefused : Fault} := refl
+def cap-full-client-idle-even-end-refused : evidence {faultCap ssIdle evRecvHeadersEnd roleClient skEven capFull ≡ fStreamRefused : Fault} := refl
+def cap-full-client-send-headers-refused : evidence {faultCap ssIdle evSendHeaders roleClient skOdd capFull ≡ fSend : Fault} := refl
+def cap-full-client-send-headers-end-refused : evidence {faultCap ssIdle evSendHeadersEnd roleClient skOdd capFull ≡ fSend : Fault} := refl
+def cap-full-reserved-push-recv-ok : evidence {faultCap ssIdle evRecvPush roleClient skEven capFull ≡ fNone : Fault} := refl
+def cap-full-reserved-push-send-ok : evidence {faultCap ssIdle evSendPush roleServer skEven capFull ≡ fNone : Fault} := refl
+def cap-full-reserved-recv-headers-refused : evidence {faultCap ssReservedRemote evRecvHeaders roleClient skEven capFull ≡ fStreamRefused : Fault} := refl
+def cap-full-reserved-recv-headers-end-refused : evidence {faultCap ssReservedRemote evRecvHeadersEnd roleClient skEven capFull ≡ fStreamRefused : Fault} := refl
+def cap-full-reserved-send-headers-refused : evidence {faultCap ssReservedLocal evSendHeaders roleServer skEven capFull ≡ fSend : Fault} := refl
+def cap-full-reserved-send-headers-end-refused : evidence {faultCap ssReservedLocal evSendHeadersEnd roleServer skEven capFull ≡ fSend : Fault} := refl
 def client-idle-even-send-headers-refused : evidence {faultKind ssIdle evSendHeaders roleClient skEven ≡ fSend : Fault} := refl
 def client-idle-odd-send-headers-ok : evidence {faultKind ssIdle evSendHeaders roleClient skOdd ≡ fNone : Fault} := refl
 def client-idle-odd-push-refused : evidence {faultKind ssIdle evRecvPush roleClient skOdd ≡ fConnProtocol : Fault} := refl
@@ -2848,3 +3298,54 @@ def implied-client-odd-below : evidence {impliedStateN roleClient 1 2 3 ≡ ssCl
 def implied-client-odd-above : evidence {impliedStateN roleClient 5 2 3 ≡ ssIdle : StreamState} := refl
 def implied-client-even-below : evidence {impliedStateN roleClient 2 2 3 ≡ ssClosed : StreamState} := refl
 def implied-client-even-above : evidence {impliedStateN roleClient 4 2 3 ≡ ssIdle : StreamState} := refl
+
+-- Stream concurrency and SETTINGS_MAX_CONCURRENT_STREAMS (§5.1.2).
+def class-stream-refused : evidence {faultClass fStreamRefused ≡ clsStream : Class} := refl
+def code-stream-refused : evidence {faultCode fStreamRefused ≡ refusedStream : ErrCode} := refl
+
+def stream-counts-idle : evidence {streamCounts ssIdle ≡ wfalse : WBool} := refl
+def stream-counts-reserved-local : evidence {streamCounts ssReservedLocal ≡ wfalse : WBool} := refl
+def stream-counts-reserved-remote : evidence {streamCounts ssReservedRemote ≡ wfalse : WBool} := refl
+def stream-counts-open : evidence {streamCounts ssOpen ≡ wtrue : WBool} := refl
+def stream-counts-half-closed-local : evidence {streamCounts ssHalfClosedLocal ≡ wtrue : WBool} := refl
+def stream-counts-half-closed-remote : evidence {streamCounts ssHalfClosedRemote ≡ wtrue : WBool} := refl
+def stream-counts-closed : evidence {streamCounts ssClosed ≡ wfalse : WBool} := refl
+
+def stream-cap-zero-limit : evidence {streamCapN 0 0 ≡ capFull : StreamCap} := refl
+def stream-cap-under-one : evidence {streamCapN 0 1 ≡ capRoom : StreamCap} := refl
+def stream-cap-at-one : evidence {streamCapN 1 1 ≡ capFull : StreamCap} := refl
+def stream-cap-under-hundred : evidence {streamCapN 99 100 ≡ capRoom : StreamCap} := refl
+def stream-cap-at-hundred : evidence {streamCapN 100 100 ≡ capFull : StreamCap} := refl
+def stream-cap-over-hundred : evidence {streamCapN 101 100 ≡ capFull : StreamCap} := refl
+
+def concurrent-fault-zero-limit : evidence {concurrentFaultN 0 0 ≡ fStreamRefused : Fault} := refl
+def concurrent-fault-under : evidence {concurrentFaultN 99 100 ≡ fNone : Fault} := refl
+def concurrent-fault-at : evidence {concurrentFaultN 100 100 ≡ fStreamRefused : Fault} := refl
+def concurrent-fault-over : evidence {concurrentFaultN 105 100 ≡ fStreamRefused : Fault} := refl
+
+def fault-open-server-under : evidence {faultOpenN ssIdle evRecvHeaders roleServer 1 0 1 ≡ fNone : Fault} := refl
+def next-open-server-under : evidence {nextOpenN ssIdle evRecvHeaders roleServer 1 0 1 ≡ ssOpen : StreamState} := refl
+def fault-open-server-end-under : evidence {faultOpenN ssIdle evRecvHeadersEnd roleServer 3 99 100 ≡ fNone : Fault} := refl
+def next-open-server-end-under : evidence {nextOpenN ssIdle evRecvHeadersEnd roleServer 3 99 100 ≡ ssHalfClosedRemote : StreamState} := refl
+def fault-open-server-at-limit : evidence {faultOpenN ssIdle evRecvHeaders roleServer 3 1 1 ≡ fStreamRefused : Fault} := refl
+def next-open-server-at-limit : evidence {nextOpenN ssIdle evRecvHeaders roleServer 3 1 1 ≡ ssIdle : StreamState} := refl
+def fault-open-server-end-at-limit : evidence {faultOpenN ssIdle evRecvHeadersEnd roleServer 201 100 100 ≡ fStreamRefused : Fault} := refl
+def next-open-server-end-at-limit : evidence {nextOpenN ssIdle evRecvHeadersEnd roleServer 201 100 100 ≡ ssIdle : StreamState} := refl
+def fault-open-server-zero-limit : evidence {faultOpenN ssIdle evRecvHeaders roleServer 1 0 0 ≡ fStreamRefused : Fault} := refl
+def fault-open-server-even-at-limit : evidence {faultOpenN ssIdle evRecvHeaders roleServer 2 100 100 ≡ fConnProtocol : Fault} := refl
+def fault-open-server-zero-sid-at-limit : evidence {faultOpenN ssIdle evRecvHeaders roleServer 0 100 100 ≡ fConnProtocol : Fault} := refl
+def fault-open-server-closed-at-limit : evidence {faultOpenN ssClosed evRecvHeaders roleServer 1 100 100 ≡ fConnStreamClosed : Fault} := refl
+def fault-open-server-trailers-at-limit : evidence {faultOpenN ssOpen evRecvHeadersEnd roleServer 1 100 100 ≡ fNone : Fault} := refl
+def next-open-server-trailers-at-limit : evidence {nextOpenN ssOpen evRecvHeadersEnd roleServer 1 100 100 ≡ ssHalfClosedRemote : StreamState} := refl
+def fault-open-server-half-closed-headers-at-limit : evidence {faultOpenN ssHalfClosedRemote evRecvHeaders roleServer 1 100 100 ≡ fStreamClosed : Fault} := refl
+def fault-open-server-priority-at-limit : evidence {faultOpenN ssIdle evRecvPriority roleServer 3 100 100 ≡ fNone : Fault} := refl
+def fault-open-server-data-at-limit : evidence {faultOpenN ssOpen evRecvData roleServer 1 100 100 ≡ fNone : Fault} := refl
+def fault-open-client-send-under : evidence {faultOpenN ssIdle evSendHeaders roleClient 1 0 1 ≡ fNone : Fault} := refl
+def next-open-client-send-under : evidence {nextOpenN ssIdle evSendHeaders roleClient 1 0 1 ≡ ssOpen : StreamState} := refl
+def fault-open-client-send-at-limit : evidence {faultOpenN ssIdle evSendHeaders roleClient 3 1 1 ≡ fSend : Fault} := refl
+def next-open-client-send-at-limit : evidence {nextOpenN ssIdle evSendHeaders roleClient 3 1 1 ≡ ssIdle : StreamState} := refl
+def fault-open-client-push-at-zero-limit : evidence {faultOpenN ssIdle evRecvPush roleClient 2 0 0 ≡ fNone : Fault} := refl
+def next-open-client-push-at-zero-limit : evidence {nextOpenN ssIdle evRecvPush roleClient 2 0 0 ≡ ssReservedRemote : StreamState} := refl
+def fault-open-client-reserved-at-zero-limit : evidence {faultOpenN ssReservedRemote evRecvHeaders roleClient 2 0 0 ≡ fStreamRefused : Fault} := refl
+def fault-open-client-reserved-under : evidence {faultOpenN ssReservedRemote evRecvHeaders roleClient 2 0 1 ≡ fNone : Fault} := refl
+def next-open-client-reserved-under : evidence {nextOpenN ssReservedRemote evRecvHeaders roleClient 2 0 1 ≡ ssHalfClosedLocal : StreamState} := refl
