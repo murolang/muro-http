@@ -2300,8 +2300,142 @@ static void test_first_frame_settings(void) {
   }
 }
 
+static int goaway_detail(const uint8_t *b, size_t n, uint32_t *last_sid, uint32_t *code) {
+  size_t off = 0;
+  while (off + 9 <= n) {
+    uint32_t len = ((uint32_t)b[off] << 16) | ((uint32_t)b[off + 1] << 8) | b[off + 2];
+    if (off + 9 + len > n) break;
+    if (b[off + 3] == 7 && len >= 8) {
+      if (last_sid)
+        *last_sid = (((uint32_t)b[off + 9] << 24) | ((uint32_t)b[off + 10] << 16) |
+                     ((uint32_t)b[off + 11] << 8) | b[off + 12]) & 0x7fffffffu;
+      if (code)
+        *code = ((uint32_t)b[off + 13] << 24) | ((uint32_t)b[off + 14] << 16) |
+                ((uint32_t)b[off + 15] << 8) | b[off + 16];
+      return 1;
+    }
+    off += 9 + len;
+  }
+  return 0;
+}
+
+/* RFC 9113 §5.1.1: client HEADERS on an even stream id is a connection
+   PROTOCOL_ERROR via the book's faultSid/impliedState rules, including
+   when a higher odd stream has already been opened or when the HEADERS
+   also has a stream-level self-dependency error. */
+static void test_even_stream_id(void) {
+  uint8_t b[512];
+  size_t n;
+  HostH2 *c;
+
+  /* 1. Client HEADERS (END_HEADERS|END_STREAM, END_HEADERS only, and
+     incomplete block without END_HEADERS) on idle even stream 2 -> GOAWAY PROTOCOL_ERROR. */
+  {
+    static const uint8_t flag_cases[3] = { 0x05, 0x04, 0x00 };
+    unsigned i;
+    for (i = 0; i < 3; i++) {
+      c = host_h2_new(handle, NULL, 1024, 0);
+      CHECK(c != NULL, "alloc");
+      if (!c) continue;
+      n = preface_settings(b, sizeof b);
+      n += put_frame(b + n, sizeof b - n, 1, flag_cases[i], 2, GET_BLOCK, sizeof GET_BLOCK);
+      CHECK(host_h2_input(c, b, n) < 0, "even headers flags=%u rejected", (unsigned)flag_cases[i]);
+      expect_goaway_code(c, 1, "even headers");
+      host_h2_free(c);
+    }
+  }
+
+  /* 2. Client HEADERS on even stream 2 AFTER odd stream 3 completed
+     -> GOAWAY PROTOCOL_ERROR (not STREAM_CLOSED) with last_stream_id = 3. */
+  c = host_h2_new(handle, NULL, 1024, 0);
+  CHECK(c != NULL, "alloc");
+  if (c) {
+    const uint8_t *p;
+    size_t pn = 0;
+    uint32_t last = 99, code = 0;
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 3, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "odd stream 3 accepted");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 3), "response on stream 3");
+    host_h2_consume(c, pn);
+    n = put_frame(b, sizeof b, 1, 0x05, 2, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) < 0, "even stream 2 after odd 3 rejected");
+    p = host_h2_pending(c, &pn);
+    CHECK(host_h2_closing(c), "closing on even 2 after odd 3");
+    CHECK(p && goaway_detail(p, pn, &last, &code) && code == 1 && last == 3,
+          "even 2 after odd 3: code=%u last=%u", (unsigned)code, (unsigned)last);
+    host_h2_free(c);
+  }
+
+  /* 3. Client HEADERS on even stream 2 with PRIORITY self-dependency
+     (framing clsStream) -> GOAWAY PROTOCOL_ERROR, not RST_STREAM. */
+  c = host_h2_new(handle, NULL, 1024, 0);
+  CHECK(c != NULL, "alloc");
+  if (c) {
+    uint8_t payload[5 + sizeof GET_BLOCK];
+    payload[0] = 0; payload[1] = 0; payload[2] = 0; payload[3] = 2; payload[4] = 16;
+    memcpy(payload + 5, GET_BLOCK, sizeof GET_BLOCK);
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x25, 2, payload, sizeof payload);
+    CHECK(host_h2_input(c, b, n) < 0, "even headers self-dep rejected");
+    expect_goaway_code(c, 1, "even headers self-dep");
+    host_h2_free(c);
+  }
+
+  /* 4. DATA, RST_STREAM, and WINDOW_UPDATE on even stream 2 AFTER odd
+     stream 3 -> GOAWAY PROTOCOL_ERROR (stream 2 stays ssIdle, never
+     implicitly closed by odd stream 3). */
+  {
+    static const uint8_t rst_p[4] = {0, 0, 0, 8};
+    static const uint8_t wu_p[4] = {0, 0, 0, 1};
+    static const uint8_t data_p[1] = {'x'};
+    static const struct { uint8_t ty; const uint8_t *p; size_t len; const char *name; } cases[3] = {
+      { 0, data_p, sizeof data_p, "even data after odd 3" },
+      { 3, rst_p, sizeof rst_p, "even rst after odd 3" },
+      { 8, wu_p, sizeof wu_p, "even wu after odd 3" }
+    };
+    unsigned i;
+    for (i = 0; i < 3; i++) {
+      size_t pn = 0;
+      c = host_h2_new(handle, NULL, 1024, 0);
+      CHECK(c != NULL, "alloc");
+      if (!c) continue;
+      n = preface_settings(b, sizeof b);
+      n += put_frame(b + n, sizeof b - n, 1, 0x05, 3, GET_BLOCK, sizeof GET_BLOCK);
+      CHECK(host_h2_input(c, b, n) == 0, "%s: odd 3 ok", cases[i].name);
+      (void)host_h2_pending(c, &pn);
+      if (pn) host_h2_consume(c, pn);
+      n = put_frame(b, sizeof b, cases[i].ty, 0, 2, cases[i].p, cases[i].len);
+      CHECK(host_h2_input(c, b, n) < 0, "%s rejected", cases[i].name);
+      expect_goaway_code(c, 1, cases[i].name);
+      host_h2_free(c);
+    }
+  }
+
+  /* 5. PRIORITY on even stream 2 before and after odd stream 3 stays allowed. */
+  c = host_h2_new(handle, NULL, 1024, 0);
+  CHECK(c != NULL, "alloc");
+  if (c) {
+    static const uint8_t prio[5] = {0, 0, 0, 0, 15};
+    const uint8_t *p;
+    size_t pn = 0;
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 2, 0, 2, prio, sizeof prio);
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 3, GET_BLOCK, sizeof GET_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 2, 0, 2, prio, sizeof prio);
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 5, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "priority on even 2 ok");
+    CHECK(!host_h2_closing(c), "open after priority on even 2");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 3) && headers_on(p, pn, 5), "responses on 3 and 5");
+    host_h2_free(c);
+  }
+}
+
 int main(void) {
   test_first_frame_settings();
+  test_even_stream_id();
   test_dyn_decode_oom();
   test_dyn_encode_oom();
   test_body_oom();

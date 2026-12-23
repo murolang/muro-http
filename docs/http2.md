@@ -10,11 +10,12 @@ structural rules of each frame type, the field-block rule for
 The book is a set of pure functions of octets and small enums. It does
 not read a socket, keep a clock, decode HPACK, count flow-control
 windows, or number streams. `c/host_h2.c` calls `checkPreface`,
-`checkFramePhase`, `nextPhase`, `nextExpect`, `next`, `fault`, and
-`encOctet` for a TLS connection whose ALPN result is `h2`, and for a
-cleartext connection whose first bytes are the preface. HPACK is
-[hpack.md](hpack.md). Windows and header semantics are
-[h2sem.md](h2sem.md). The HTTP/1.1 books do not depend on this book.
+`checkFramePhase`, `nextPhase`, `nextExpect`, `impliedState`,
+`nextSid`, `faultSid`, and `encOctet` for a TLS connection whose ALPN
+result is `h2`, and for a cleartext connection whose first bytes are
+the preface. HPACK is [hpack.md](hpack.md). Windows and header
+semantics are [h2sem.md](h2sem.md). The HTTP/1.1 books do not depend
+on this book.
 
 ## Preface
 
@@ -105,9 +106,9 @@ it.
 
 ## Stream states
 
-`next s e` and `fault s e` are the table of RFC 9113 5.1: seven states
-(`ssIdle` to `ssClosed`) by sixteen events (a received or sent
-`HEADERS`, `HEADERS` with `END_STREAM`, `DATA`, `DATA` with
+`next s e` and `fault s e` are the role-free table of RFC 9113 5.1:
+seven states (`ssIdle` to `ssClosed`) by sixteen events (a received or
+sent `HEADERS`, `HEADERS` with `END_STREAM`, `DATA`, `DATA` with
 `END_STREAM`, `RST_STREAM`, `PRIORITY`, `WINDOW_UPDATE`, and
 `PUSH_PROMISE` naming the stream). `fault` is `fNone`, `fStreamClosed`
 (stream error `STREAM_CLOSED`), `fConnProtocol` (connection
@@ -115,6 +116,36 @@ it.
 or `fSend` (this endpoint must not send that frame; nothing goes on the
 wire). A refused event keeps the state. `faultClass` and `faultCode`
 map a fault to a verdict class and error code.
+
+`faultSid s e role sid` and `nextSid s e role sid` (built on
+`SidKind`, `sidKind`, `faultKind`, and `nextKind`) extend the stream
+table with the endpoint's `Role` and the stream identifier
+(RFC 9113 §5.1.1, §8.4):
+
+- Stream identifier 0 (`skNil`) is refused in every state
+  (`fConnProtocol` on receive, `fSend` on send).
+- From `ssIdle`, `HEADERS` checks initiator parity (`peerSidOk` on
+  receive, `localSidOk` on send): client-initiated streams are odd
+  (`skOdd`) and server-initiated streams are even and nonzero
+  (`skEven`). In particular, a client `HEADERS` on an even stream
+  identifier is a connection `PROTOCOL_ERROR` (`fConnProtocol`) and
+  leaves the stream `ssIdle`.
+- From `ssIdle`, `PUSH_PROMISE` requires a server-initiated (even
+  nonzero) promised stream identifier, and only a server may push
+  (`roleServer` refuses `evRecvPush` with `fConnProtocol`; `roleClient`
+  refuses `evSendPush` with `fSend`).
+- `PRIORITY` is accepted in every state on any nonzero stream
+  identifier (odd or even).
+- Past `ssIdle`, any nonzero stream identifier follows `fault` and
+  `next`.
+
+`peerSidOk role sid` and `localSidOk role sid` expose the §5.1.1
+initiator-parity predicates directly. `impliedState role sid
+lastPeerSid lastLocalSid` gives the state (`ssIdle` or `ssClosed`) of
+a stream not in the active table: opening a higher stream identifier
+implicitly closes lower idle streams initiated by the same endpoint,
+never streams of the opposite parity (§5.1.1). `sidKindN`, `faultSidN`,
+`nextSidN`, and `impliedStateN` are the `Nat` wrappers for ExUnit.
 
 A closed stream accepts `RST_STREAM`, `PRIORITY`, and `WINDOW_UPDATE`
 from the peer, which may not yet know it closed. It answers `DATA` with
@@ -146,7 +177,10 @@ seeded random frames, and checks:
   reserved bit, and the 24-bit and 31-bit limits
 - growing prefixes of each frame type, which stay `more` until whole
 - `SETTINGS` bounds for every parameter and both roles
-- all 112 state and event pairs, `next` and `fault`
+- all 112 state and event pairs (`next` and `fault`), all 672
+  state/event/role/stream-id-class tuples (`nextKind`, `faultKind`,
+  `nextSid`, `faultSid`), `sidKind`, `peerSidOk`, `localSidOk`, and
+  `impliedState`
 - `CONTINUATION` interleaving, including that it is refused before the
   size rule and before the payload arrives
 - `ConnPhase` (`cpNeedSettings` and `cpReady`), exhaustive `firstFrameOk`,
