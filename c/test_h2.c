@@ -291,6 +291,293 @@ static void test_preface(void) {
   CHECK(preface_of((const uint8_t *)"GET / HTTP/1.1\r\n\r\n", 18) == h2_muro__tag_Preface_prefaceBad, "an HTTP/1.1 request");
 }
 
+/* ---- 1b. shared-port cleartext classifier (RFC 9113 §3.4) ----------- */
+
+static int ref_is_digit(uint8_t c) { return c >= '0' && c <= '9'; }
+
+static int ref_is_tchar(uint8_t c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || ref_is_digit(c)) return 1;
+  return c != 0 && strchr("!#$%&'*+-.^_`|~", (int)c) != NULL;
+}
+
+static int ref_is_vchar(uint8_t c) { return c >= 0x21 && c <= 0x7e; }
+
+static int ref_is_ws(uint8_t c) { return c == ' ' || c == '\t'; }
+
+static int ref_has_known_method_ws(const uint8_t *b, size_t n) {
+  static const char *const methods[] = {
+    "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"
+  };
+  size_t i;
+  for (i = 0; i < sizeof methods / sizeof methods[0]; i++) {
+    size_t mlen = strlen(methods[i]);
+    if (n > mlen && memcmp(b, methods[i], mlen) == 0 && ref_is_ws(b[mlen])) return 1;
+  }
+  return 0;
+}
+
+/* Independent index-based parser for RFC 9112 §3.1 request-line or prefix. */
+static int ref_is_h1_line_prefix(const uint8_t *b, size_t n) {
+  static const char VER[] = "HTTP/1.";
+  size_t line_len = 0, i = 0, m0, t0, v;
+  int has_lf = 0;
+  while (line_len < n && b[line_len] != '\n') line_len++;
+  has_lf = line_len < n;
+  /* 1*tchar method */
+  m0 = i;
+  while (i < line_len && ref_is_tchar(b[i])) i++;
+  if (i == line_len) return !has_lf;
+  if (i == m0 || b[i] != ' ') return 0;
+  i++;
+  if (i == line_len) return !has_lf;
+  /* 1*VCHAR request-target */
+  t0 = i;
+  while (i < line_len && ref_is_vchar(b[i])) i++;
+  if (i == line_len) return !has_lf;
+  if (i == t0 || b[i] != ' ') return 0;
+  i++;
+  /* "HTTP/1." DIGIT */
+  for (v = 0; v < 7; v++) {
+    if (i == line_len) return !has_lf;
+    if (b[i] != (uint8_t)VER[v]) return 0;
+    i++;
+  }
+  if (i == line_len) return !has_lf;
+  if (!ref_is_digit(b[i])) return 0;
+  i++;
+  if (i == line_len) return !has_lf;
+  if (b[i] != '\r') return 0;
+  i++;
+  /* Must be immediately followed by LF (or end of buffer if no LF yet). */
+  return i == line_len;
+}
+
+/* Matched a non-empty proper prefix of the preface, then differed. */
+static int ref_preface_diverged(const uint8_t *b, size_t n) {
+  size_t i = 0;
+  while (i < n && i < 24 && b[i] == (uint8_t)PREFACE[i]) i++;
+  return i > 0 && i < n && i < 24;
+}
+
+/* Independent naive scan. Order is the #92 stand-in: HTTP/1 line
+   or prefix, then any diverged preface, then known method or HTTP/1
+   on the first line, then an ended line. HTTP/2.0 alone is not an error. */
+static h2_OpenAct ref_classify_preface(const uint8_t *b, size_t n) {
+  size_t line_len = 0, i;
+  int has_lf;
+  if (n >= 24 && memcmp(b, PREFACE, 24) == 0) return h2_muro__tag_OpenAct_openHttp2;
+  if (n < 24 && memcmp(b, PREFACE, n) == 0) return h2_muro__tag_OpenAct_openWait;
+  if (ref_is_h1_line_prefix(b, n)) return h2_muro__tag_OpenAct_openHttp1;
+  if (ref_preface_diverged(b, n)) return h2_muro__tag_OpenAct_openH2Err;
+  if (ref_has_known_method_ws(b, n)) return h2_muro__tag_OpenAct_openHttp1;
+  while (line_len < n && b[line_len] != '\n') line_len++;
+  has_lf = line_len < n;
+  for (i = 0; i < line_len; i++) {
+    if (i + 6 <= line_len && memcmp(b + i, "HTTP/1", 6) == 0) return h2_muro__tag_OpenAct_openHttp1;
+  }
+  return has_lf ? h2_muro__tag_OpenAct_openH2Err : h2_muro__tag_OpenAct_openWait;
+}
+
+static void check_classify(const uint8_t *b, size_t n, h2_OpenAct want, const char *what) {
+  muro__slice s = muro__slice_of(b, n);
+  h2_OpenAct got = h2_classifyPreface(s);
+  h2_OpenAct ref = ref_classify_preface(b, n);
+  CHECK(ref == want, "%s: ref %d want %d", what, (int)ref, (int)want);
+  CHECK(got == want, "%s: got %d want %d", what, (int)got, (int)want);
+  CHECK(h2_isHttp1LinePrefix(s) == (uint8_t)ref_is_h1_line_prefix(b, n), "%s: isHttp1LinePrefix", what);
+  CHECK(h2_hasKnownMethodWs(s) == (uint8_t)ref_has_known_method_ws(b, n), "%s: hasKnownMethodWs", what);
+}
+
+static uint64_t rng_next(uint64_t *st) {
+  uint64_t x = *st;
+  x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+  return *st = x;
+}
+
+static void test_classify_preface(void) {
+  static const struct { const char *s; size_t n; h2_OpenAct want; } vecs[] = {
+    { "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, h2_muro__tag_OpenAct_openHttp2 },
+    { "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00", 33, h2_muro__tag_OpenAct_openHttp2 },
+    { "", 0, h2_muro__tag_OpenAct_openWait },
+    { "P", 1, h2_muro__tag_OpenAct_openWait },
+    { "PR", 2, h2_muro__tag_OpenAct_openWait },
+    { "PRI", 3, h2_muro__tag_OpenAct_openWait },
+    { "PRI ", 4, h2_muro__tag_OpenAct_openWait },
+    { "PRI *", 5, h2_muro__tag_OpenAct_openWait },
+    { "PRI * HTTP/", 11, h2_muro__tag_OpenAct_openWait },
+    { "PRI * HTTP/2", 12, h2_muro__tag_OpenAct_openWait },
+    { "PRI * HTTP/2.0\r\n", 16, h2_muro__tag_OpenAct_openWait },
+    { "PRI * HTTP/2.0\r\n\r\n", 18, h2_muro__tag_OpenAct_openWait },
+    { "PRI * HTTP/2.0\r\n\r\nSM\r\n\r", 23, h2_muro__tag_OpenAct_openWait },
+    { "G", 1, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET", 3, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET / HTTP/1.1\r\nHost: h\r\n\r\n", 27, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET / HTTP/1.0\r\n\r\n", 18, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET / HTTP/1.9\r\n", 16, h2_muro__tag_OpenAct_openHttp1 },
+    { "PO", 2, h2_muro__tag_OpenAct_openHttp1 },
+    { "PU", 2, h2_muro__tag_OpenAct_openHttp1 },
+    { "PA", 2, h2_muro__tag_OpenAct_openHttp1 },
+    { "PROPFIND / HTTP/1.1\r\n", 21, h2_muro__tag_OpenAct_openHttp1 },
+    { "OPTIONS * HTTP/1.1\r\n", 20, h2_muro__tag_OpenAct_openHttp1 },
+    { "PRI / HTTP/1.1\r\n", 16, h2_muro__tag_OpenAct_openHttp1 },
+    { "PRI * HTTP/1", 12, h2_muro__tag_OpenAct_openHttp1 },
+    { "PRI * HTTP/1.1\r\n\r\nSM\r\n\r\n", 24, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET /HTTP/2.0 HTTP/1.1\r\n", 24, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET  HTTP/1.1\r\nHost: t\r\n\r\n", 26, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET / HTTP/2.0\r\nHost: t\r\n\r\n", 27, h2_muro__tag_OpenAct_openHttp1 },
+    { "POST / HTTP/2.0\r\nHost: t\r\n\r\n", 28, h2_muro__tag_OpenAct_openH2Err },
+    { "GET /\r\nHost: t\r\n\r\n", 18, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET\t/ HTTP/1.1\r\nHost: t\r\n\r\n", 27, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET / HTTP/1.1\nHost: t\n\n", 24, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET / HTTP/1.11\r\nHost: t\r\n\r\n", 28, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET / HTTP/1.1 \r\nHost: t\r\n\r\n", 28, h2_muro__tag_OpenAct_openHttp1 },
+    { "GET / HTTP/1.1\rHost: t\r\n\r\n", 26, h2_muro__tag_OpenAct_openHttp1 },
+    { "G(ET / HTTP/1.1\r\nHost: t\r\n\r\n", 28, h2_muro__tag_OpenAct_openHttp1 },
+    { "GE\x00T / HTTP/1.1\r\nHost: t\r\n\r\n", 28, h2_muro__tag_OpenAct_openHttp1 },
+    { "G(ET / HHTTP/1.1\r\n", 18, h2_muro__tag_OpenAct_openHttp1 },
+    { "BAD HTTP/HTTP/1.1\r\n", 19, h2_muro__tag_OpenAct_openHttp1 },
+    { "BAD HTTP/2.HTTP/1.1\r\n", 21, h2_muro__tag_OpenAct_openHttp1 },
+    { "PUT\t/\r\n", 7, h2_muro__tag_OpenAct_openH2Err },
+    { "HEAD / HTTP/2.0\r\n", 17, h2_muro__tag_OpenAct_openHttp1 },
+    { "DELETE /\r\n", 10, h2_muro__tag_OpenAct_openHttp1 },
+    { "CONNECT h:443\r\n", 15, h2_muro__tag_OpenAct_openHttp1 },
+    { "OPTIONS\t*\r\n", 11, h2_muro__tag_OpenAct_openHttp1 },
+    { "TRACE /\r\n", 9, h2_muro__tag_OpenAct_openHttp1 },
+    { "PATCH /\r\n", 9, h2_muro__tag_OpenAct_openH2Err },
+    { "HTTP/1.1 200 OK\r\n", 17, h2_muro__tag_OpenAct_openHttp1 },
+    { "PRI * HTTP/2X", 13, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTTP/2.1", 14, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTTP/2.0\rX", 16, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTTP/2.0\n", 15, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTTP/2.0\r\nHost: h\r\n\r\n", 27, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTTP/2.0\r\n\r\nINVALID\r\n\r\n", 29, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\r", 24, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTTP/2.0\r\nX-Foo: HTTP/1.1\r\n\r\n", 35, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTX", 9, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTX HTTP/1.1\r\n", 20, h2_muro__tag_OpenAct_openH2Err },
+    { "P\x00", 2, h2_muro__tag_OpenAct_openH2Err },
+    { "FOO * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, h2_muro__tag_OpenAct_openH2Err },
+    { "FOO * HTTP/2.0 HTTP/1.1\r\n", 25, h2_muro__tag_OpenAct_openHttp1 },
+    { "INVALID CONNECTION PREFACE\r\n\r\n", 30, h2_muro__tag_OpenAct_openH2Err },
+    { "INVALID CONNECTION PREFACE\r\nHTTP/1.1\r\n", 38, h2_muro__tag_OpenAct_openH2Err },
+    { "XXX\r\n", 5, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI\r\n", 5, h2_muro__tag_OpenAct_openH2Err },
+    { "PRI * HTTP/3.0\r\n", 16, h2_muro__tag_OpenAct_openH2Err },
+    { "GETX  /\r\n", 9, h2_muro__tag_OpenAct_openH2Err },
+    { "\r\n", 2, h2_muro__tag_OpenAct_openH2Err },
+    { "\n", 1, h2_muro__tag_OpenAct_openH2Err },
+    { "\x00\x01\x02\r\n", 5, h2_muro__tag_OpenAct_openH2Err },
+    { "G(ET / ", 7, h2_muro__tag_OpenAct_openWait },
+    { "GE\x00T / ", 7, h2_muro__tag_OpenAct_openWait },
+    { "P(OST / ", 8, h2_muro__tag_OpenAct_openH2Err },
+    { "FOO * HTTP/2.0", 14, h2_muro__tag_OpenAct_openWait },
+    { "FOO * HHTTP/2.0", 15, h2_muro__tag_OpenAct_openWait },
+    { "FOO * HTTP/2.HTTP/2.0", 21, h2_muro__tag_OpenAct_openWait },
+    { "BAD  ", 5, h2_muro__tag_OpenAct_openWait },
+    { "\x00\x01\x02", 3, h2_muro__tag_OpenAct_openWait }
+  };
+  static const char *const tails[] = {
+    " HTTP/1.1\r\n",
+    "\r\nGET / HTTP/1.1\r\n",
+    "SM\r\n\r\n",
+    "\x00\xff\n"
+  };
+  static const char *const frags[] = {
+    "PRI", " * ", "HTTP/2.0", "HTTP/1.1", "HTTP/1.0", "HTTP/1", "HTTP/2.",
+    "HTTP/", "H", "HT", "HTT", "GET", "POST", "PUT", "HEAD", "DELETE",
+    "OPTIONS", "CONNECT", "TRACE", "PATCH", "PROPFIND", "INVALID", "FOO",
+    " ", "\t", "/", "*", "\r", "\n", "\r\n", "SM", "(", "\x00", "\x7f", "\xff"
+  };
+  unsigned c, i, j, k;
+  uint64_t seed = 0x51a7c1a55f1e92ULL;
+
+  /* Exhaustive 256-octet checks for character predicates. */
+  for (c = 0; c < 256; c++) {
+    CHECK(h2_isDigit(c) == (uint8_t)ref_is_digit((uint8_t)c), "isDigit(%u)", c);
+    CHECK(h2_isTchar(c) == (uint8_t)ref_is_tchar((uint8_t)c), "isTchar(%u)", c);
+    CHECK(h2_isVchar(c) == (uint8_t)ref_is_vchar((uint8_t)c), "isVchar(%u)", c);
+    CHECK(h2_isWs(c) == (uint8_t)ref_is_ws((uint8_t)c), "isWs(%u)", c);
+  }
+
+  /* Every prefix of the real client preface. */
+  for (i = 0; i <= 24; i++) {
+    h2_OpenAct want = i == 24 ? h2_muro__tag_OpenAct_openHttp2 : h2_muro__tag_OpenAct_openWait;
+    check_classify((const uint8_t *)PREFACE, i, want, "preface prefix");
+  }
+
+  /* Every single-byte corruption of the 24-byte preface across all 255 deltas. */
+  for (i = 0; i < 24; i++) {
+    unsigned delta;
+    for (delta = 1; delta < 256; delta++) {
+      uint8_t b[24];
+      h2_OpenAct want;
+      memcpy(b, PREFACE, 24);
+      b[i] = (uint8_t)(PREFACE[i] ^ (uint8_t)delta);
+      /* Only changing byte 11 ('2' -> '1') yields a valid HTTP/1.0 line ("PRI * HTTP/1.0\r\n"). */
+      want = (i == 11 && b[11] == '1') ? h2_muro__tag_OpenAct_openHttp1 : h2_muro__tag_OpenAct_openH2Err;
+      check_classify(b, 24, want, "preface 1-byte corruption");
+      /* Check the diverging prefix itself against the independent reference. */
+      CHECK(h2_classifyPreface(muro__slice_of(b, i + 1)) == ref_classify_preface(b, i + 1),
+            "preface corrupt prefix i=%u d=%u", i, delta);
+    }
+  }
+
+  /* Hand-built vectors, all prefixes, and monotonicity on openHttp2 / openH2Err. */
+  for (i = 0; i < sizeof vecs / sizeof vecs[0]; i++) {
+    check_classify((const uint8_t *)vecs[i].s, vecs[i].n, vecs[i].want, "vec");
+    for (j = 0; j < vecs[i].n; j++) {
+      muro__slice ps = muro__slice_of((const uint8_t *)vecs[i].s, j);
+      CHECK(h2_classifyPreface(ps) == ref_classify_preface((const uint8_t *)vecs[i].s, j),
+            "vec %u prefix %u", i, j);
+    }
+    if (vecs[i].want == h2_muro__tag_OpenAct_openHttp2 || vecs[i].want == h2_muro__tag_OpenAct_openH2Err) {
+      for (k = 0; k < sizeof tails / sizeof tails[0]; k++) {
+        uint8_t cat[96];
+        size_t tn = strlen(tails[k]);
+        if (k == 3) tn = 3;
+        memcpy(cat, vecs[i].s, vecs[i].n);
+        memcpy(cat + vecs[i].n, tails[k], tn);
+        check_classify(cat, vecs[i].n + tn, vecs[i].want, "monotone tail");
+      }
+    }
+  }
+
+  /* Seeded random sweep mixing structured HTTP/1/HTTP/2 fragments and raw bytes. */
+  for (i = 0; i < 50000; i++) {
+    uint8_t buf[80];
+    size_t len = 0;
+    if ((i & 3u) == 0) {
+      /* Completely random bytes. */
+      size_t n = (size_t)(rng_next(&seed) % 48);
+      for (j = 0; j < n; j++) buf[j] = (uint8_t)(rng_next(&seed) & 0xff);
+      len = n;
+    } else {
+      /* Concatenated protocol fragments, optionally starting from a preface prefix. */
+      unsigned pieces = (unsigned)(1 + (rng_next(&seed) % 6));
+      if ((i & 7u) == 1) {
+        size_t pn = (size_t)(rng_next(&seed) % 25);
+        memcpy(buf, PREFACE, pn);
+        len = pn;
+      }
+      for (j = 0; j < pieces && len < 64; j++) {
+        const char *f = frags[rng_next(&seed) % (sizeof frags / sizeof frags[0])];
+        size_t fl = (f[0] == '\0') ? 1 : strlen(f);
+        if (len + fl > sizeof buf) break;
+        memcpy(buf + len, f, fl);
+        len += fl;
+      }
+    }
+    {
+      muro__slice s = muro__slice_of(buf, len);
+      h2_OpenAct got = h2_classifyPreface(s);
+      h2_OpenAct ref = ref_classify_preface(buf, len);
+      CHECK(got == ref, "random classify %u len=%zu: got %d want %d", i, len, (int)got, (int)ref);
+      CHECK(h2_isHttp1LinePrefix(s) == (uint8_t)ref_is_h1_line_prefix(buf, len), "random h1Line %u", i);
+      CHECK(h2_hasKnownMethodWs(s) == (uint8_t)ref_has_known_method_ws(buf, len), "random knownMethod %u", i);
+    }
+  }
+}
+
 /* ---- 2. frame header codec ------------------------------------------ */
 
 static void enc9(uint8_t out[9], uint64_t len, uint64_t ty, uint64_t fl, uint64_t sid) {
@@ -1386,6 +1673,7 @@ static void test_stream_concurrency(void) {
 int main(void) {
   muro_http_reset();
   test_preface();
+  test_classify_preface();
   test_header();
   test_limits_and_codes();
   test_rules_by_hand();
