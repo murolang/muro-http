@@ -2539,10 +2539,110 @@ static void test_streams_concurrency_edge_cases(void) {
   }
 }
 
+/* RFC 9113 §8.1: a trailer HEADERS block must carry END_STREAM (on HEADERS,
+   not CONTINUATION). HPACK dynamic table updates inside a rejected trailer
+   block must still take effect so later streams decode cleanly. */
+static void test_trailer_end_stream(void) {
+  /* :method POST (0x83), :scheme http (0x86), :path / (0x84). */
+  static const uint8_t POST_BLOCK[] = {0x83, 0x86, 0x84};
+  /* Literal with incremental indexing: new name "x-tr" (4) = "ok" (2) -> dyn index 62. */
+  static const uint8_t TRAIL_INS[] = {0x40, 0x04, 'x', '-', 't', 'r', 0x02, 'o', 'k'};
+  /* Split TRAIL_INS across HEADERS + CONTINUATION. */
+  static const uint8_t TRAIL_PART1[] = {0x40, 0x04, 'x', '-', 't', 'r'};
+  static const uint8_t TRAIL_PART2[] = {0x02, 'o', 'k'};
+  /* GET / plus indexed dynamic entry 62 (0xbe = 0x80 | 62). */
+  static const uint8_t GET_WITH_62[] = {0x82, 0x86, 0x84, 0xbe};
+  uint8_t b[1024];
+  size_t n, pn = 0;
+  const uint8_t *p;
+  HostH2 *c;
+
+  /* 1. Trailer HEADERS without END_STREAM: RST_STREAM PROTOCOL_ERROR (1),
+     dynamic table entry 62 preserved for stream 3. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "alloc trailer no-es");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, (const uint8_t *)"hi", 2);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, TRAIL_INS, sizeof TRAIL_INS);
+    n += put_frame(b + n, sizeof b - n, 0, 0x01, 1, (const uint8_t *)"!", 1);
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 3, GET_WITH_62, sizeof GET_WITH_62);
+    CHECK(host_h2_input(c, b, n) == 0, "trailer no-es input ok");
+    CHECK(!host_h2_closing(c), "trailer no-es conn stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p != NULL, "trailer no-es output");
+    if (p) {
+      CHECK(rst_code(p, pn, 1) == 1, "trailer no-es rst 1, got %ld", rst_code(p, pn, 1));
+      CHECK(!headers_on(p, pn, 1), "trailer no-es no response on stream 1");
+      CHECK(headers_on(p, pn, 3) && rst_code(p, pn, 3) < 0,
+            "stream 3 served using dynamic table from rejected trailer");
+    }
+    host_h2_free(c);
+  }
+
+  /* 2. Empty trailer HEADERS without END_STREAM: RST_STREAM PROTOCOL_ERROR (1). */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "alloc empty trailer no-es");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, NULL, 0);
+    CHECK(host_h2_input(c, b, n) == 0, "empty trailer no-es input ok");
+    CHECK(!host_h2_closing(c), "empty trailer no-es conn stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p != NULL, "empty trailer no-es output");
+    if (p) {
+      CHECK(rst_code(p, pn, 1) == 1, "empty trailer no-es rst 1, got %ld", rst_code(p, pn, 1));
+      CHECK(!headers_on(p, pn, 1), "empty trailer no-es no response on stream 1");
+    }
+    host_h2_free(c);
+  }
+
+  /* 3. Trailer HEADERS without END_STREAM + CONTINUATION carrying bit 0x01:
+     RFC 9113 §6.10 ignores END_STREAM on CONTINUATION -> RST_STREAM PROTOCOL_ERROR (1). */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "alloc trailer cont fake-es");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 1, 0x00, 1, TRAIL_PART1, sizeof TRAIL_PART1);
+    n += put_frame(b + n, sizeof b - n, 9, 0x05, 1, TRAIL_PART2, sizeof TRAIL_PART2);
+    CHECK(host_h2_input(c, b, n) == 0, "trailer cont fake-es input ok");
+    CHECK(!host_h2_closing(c), "trailer cont fake-es conn stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p != NULL, "trailer cont fake-es output");
+    if (p) {
+      CHECK(rst_code(p, pn, 1) == 1, "trailer cont fake-es rst 1, got %ld", rst_code(p, pn, 1));
+      CHECK(!headers_on(p, pn, 1), "trailer cont fake-es no response on stream 1");
+    }
+    host_h2_free(c);
+  }
+
+  /* 4. Trailer HEADERS with END_STREAM + CONTINUATION (END_HEADERS): accepted and served. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "alloc trailer cont ok");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 1, 0x01, 1, TRAIL_PART1, sizeof TRAIL_PART1);
+    n += put_frame(b + n, sizeof b - n, 9, 0x04, 1, TRAIL_PART2, sizeof TRAIL_PART2);
+    CHECK(host_h2_input(c, b, n) == 0, "trailer cont ok input ok");
+    CHECK(!host_h2_closing(c), "trailer cont ok conn stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p != NULL, "trailer cont ok output");
+    if (p) {
+      CHECK(headers_on(p, pn, 1) && rst_code(p, pn, 1) < 0, "trailer cont ok served");
+    }
+    host_h2_free(c);
+  }
+}
+
 int main(void) {
   test_first_frame_settings();
   test_even_stream_id();
   test_streams_concurrency_edge_cases();
+  test_trailer_end_stream();
   test_dyn_decode_oom();
   test_dyn_encode_oom();
   test_body_oom();
