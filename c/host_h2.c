@@ -163,7 +163,7 @@ struct HostH2 {
   void *user;
   uint64_t max_body;
   int preface_ok;
-  int saw_settings;
+  h2_ConnPhase phase;
   int goaway;
   int peer_goaway;
   int conn_wu_sent;
@@ -2373,7 +2373,6 @@ static int on_settings(HostH2 *c, const uint8_t *p, uint64_t len, uint64_t flags
       if (h2_maxFrameOk(val)) c->peer_max_frame = val;
     }
   }
-  c->saw_settings = 1;
   if (put_frame(c, 0, (uint64_t)h2_muro__tag_FrameType_ftSettings, h2_flagAck(), 0, NULL) < 0) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return -1;
@@ -2566,12 +2565,6 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
   uint64_t code = 0;
   H2Stream *s = NULL;
   int st;
-  if (!c->saw_settings) {
-    if (ty != (uint64_t)h2_muro__tag_FrameType_ftSettings || (flags & h2_flagAck())) {
-      goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
-      return -1;
-    }
-  }
   /* RFC 9113 §5.1.1: only a client-initiated stream (HEADERS) must use
      an odd id. PRIORITY and the other frames follow the book, which
      allows an idle even id. */
@@ -2756,7 +2749,7 @@ static int process_in(HostH2 *c) {
       continue;
     }
     if (have < 9) return 0;
-    v = h2_checkFrame(S(at, have), c->our_max_frame, h2_muro__tag_Role_roleServer, c->expect);
+    v = h2_checkFramePhase(S(at, have), c->our_max_frame, h2_muro__tag_Role_roleServer, c->expect, c->phase);
     cls = h2_classOf(v);
     if (cls == h2_muro__tag_Class_clsMore) return 0;
     len = h2_hdrLen(S(at, have));
@@ -2793,8 +2786,10 @@ static int process_in(HostH2 *c) {
       return 0;
     }
     if (handle_frame(c, at, len, ty, flags, sid, cls, h2_codeOf(v)) < 0) return -1;
-    if (!c->goaway)
+    if (!c->goaway) {
+      c->phase = h2_nextPhase(c->phase, ty, flags);
       c->expect = h2_nextExpect(ty, flags, sid, c->expect);
+    }
     consume_in(c, 9 + (size_t)len);
   }
   return c->goaway ? -1 : 0;
@@ -2841,6 +2836,7 @@ HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body, int 
   c->handler = handler;
   c->user = user;
   c->max_body = max_body;
+  c->phase = h2_muro__tag_ConnPhase_cpNeedSettings;
   c->peer_max_frame = h2_defaultMaxFrame();
   c->our_max_frame = h2_defaultMaxFrame();
   c->peer_init_window = (uint64_t)h2sem_defaultWindow();

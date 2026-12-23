@@ -2200,7 +2200,108 @@ static void test_pull_conn_window(void) {
   free(acc3);
 }
 
+static void expect_goaway_code(HostH2 *c, uint32_t want, const char *what) {
+  const uint8_t *p;
+  size_t n = 0;
+  uint32_t code = 0;
+  p = host_h2_pending(c, &n);
+  CHECK(host_h2_closing(c), "%s did not close", what);
+  CHECK(!host_h2_want_read(c), "%s still wants read", what);
+  CHECK(p && goaway_code(p, n, &code) && code == want, "%s goaway %u want %u (have %d)", what,
+        (unsigned)code, (unsigned)want, p ? 1 : 0);
+}
+
+static void test_first_frame_settings(void) {
+  uint8_t b[256];
+  size_t n;
+  HostH2 *c;
+  /* 1. HEADERS as the first frame after the preface -> GOAWAY PROTOCOL_ERROR. */
+  c = host_h2_new(handle, NULL, 1024, 0);
+  CHECK(c != NULL, "alloc");
+  if (c) {
+    memcpy(b, PREFACE, sizeof PREFACE - 1);
+    n = sizeof PREFACE - 1;
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 1, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) < 0, "headers first rejected");
+    expect_goaway_code(c, 1, "headers first");
+    host_h2_free(c);
+  }
+  /* 2. SETTINGS ACK as the first frame -> GOAWAY PROTOCOL_ERROR. */
+  c = host_h2_new(handle, NULL, 1024, 0);
+  CHECK(c != NULL, "alloc");
+  if (c) {
+    memcpy(b, PREFACE, sizeof PREFACE - 1);
+    n = sizeof PREFACE - 1;
+    n += put_frame(b + n, sizeof b - n, 4, 0x01, 0, NULL, 0);
+    CHECK(host_h2_input(c, b, n) < 0, "settings ack first rejected");
+    expect_goaway_code(c, 1, "settings ack first");
+    host_h2_free(c);
+  }
+  /* 3. SETTINGS ACK with payload as the first frame -> GOAWAY PROTOCOL_ERROR. */
+  c = host_h2_new(handle, NULL, 1024, 0);
+  CHECK(c != NULL, "alloc");
+  if (c) {
+    uint8_t set[6] = {0, 3, 0, 0, 0, 100};
+    memcpy(b, PREFACE, sizeof PREFACE - 1);
+    n = sizeof PREFACE - 1;
+    n += put_frame(b + n, sizeof b - n, 4, 0x01, 0, set, sizeof set);
+    CHECK(host_h2_input(c, b, n) < 0, "settings ack body first rejected");
+    expect_goaway_code(c, 1, "settings ack body first");
+    host_h2_free(c);
+  }
+  /* 4. Unknown extension frame as the first frame -> GOAWAY PROTOCOL_ERROR. */
+  c = host_h2_new(handle, NULL, 1024, 0);
+  CHECK(c != NULL, "alloc");
+  if (c) {
+    memcpy(b, PREFACE, sizeof PREFACE - 1);
+    n = sizeof PREFACE - 1;
+    n += put_frame(b + n, sizeof b - n, 0x0b, 0, 0, NULL, 0);
+    CHECK(host_h2_input(c, b, n) < 0, "unknown first rejected");
+    expect_goaway_code(c, 1, "unknown first");
+    host_h2_free(c);
+  }
+  /* 5. Oversized PRIORITY header only (payload not arrived) as first frame
+     -> GOAWAY PROTOCOL_ERROR immediately, not RST_STREAM FRAME_SIZE_ERROR. */
+  c = host_h2_new(handle, NULL, 1024, 0);
+  CHECK(c != NULL, "alloc");
+  if (c) {
+    uint8_t hdr[9] = {0x00, 0x40, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+    memcpy(b, PREFACE, sizeof PREFACE - 1);
+    n = sizeof PREFACE - 1;
+    memcpy(b + n, hdr, sizeof hdr);
+    n += sizeof hdr;
+    CHECK(host_h2_input(c, b, n) < 0, "oversize priority first rejected");
+    expect_goaway_code(c, 1, "oversize priority first");
+    host_h2_free(c);
+  }
+  /* 6. Partial SETTINGS frame waits for its payload, then advances phase
+     so SETTINGS ACK and HEADERS succeed. */
+  c = host_h2_new(handle, NULL, 1024, 0);
+  CHECK(c != NULL, "alloc");
+  if (c) {
+    uint8_t set[6] = {0, 3, 0, 0, 0, 100};
+    const uint8_t *p;
+    size_t pn = 0;
+    memcpy(b, PREFACE, sizeof PREFACE - 1);
+    n = sizeof PREFACE - 1;
+    n += put_frame(b + n, sizeof b - n, 4, 0xfe, 0, set, sizeof set);
+    /* Feed preface + 9-octet SETTINGS header + 3 bytes of the 6-byte payload. */
+    CHECK(host_h2_input(c, b, n - 3) == 0, "partial initial settings waits");
+    CHECK(!host_h2_closing(c), "still open on partial initial settings");
+    /* Finish the SETTINGS payload, then send SETTINGS ACK and a GET request. */
+    CHECK(host_h2_input(c, b + n - 3, 3) == 0, "finish initial settings");
+    n = put_frame(b, sizeof b, 4, 0x01, 0, NULL, 0);
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 1, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "ack and get after initial settings");
+    CHECK(!host_h2_closing(c), "still open after ack and get");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 1), "response headers on stream 1");
+    host_h2_free(c);
+  }
+}
+
 int main(void) {
+  test_first_frame_settings();
   test_dyn_decode_oom();
   test_dyn_encode_oom();
   test_body_oom();

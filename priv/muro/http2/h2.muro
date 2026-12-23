@@ -9,16 +9,21 @@
 -- emits c/generated/h2.c with c_prefix h2_. c/test_h2.c drives that
 -- object.
 --
--- checkFrame takes one frame at the start of a slice and returns a
--- Verdict: cls 0 ok, 1 ignore (unknown type, §4.1), 2 more (the
+-- checkFramePhase takes one frame at the start of a slice and returns
+-- a Verdict: cls 0 ok, 1 ignore (unknown type, §4.1), 2 more (the
 -- header or the payload has not all arrived), 3 stream error (send
 -- RST_STREAM, §5.4.2), 4 connection error (send GOAWAY, §5.4.1), and
--- code, the RFC 9113 §7 error code. frameClass and frameCode are the
--- same answer as data (classAtDefault and the like take the limit and
--- the open block as Nats, for the ExUnit suite). A frame longer than maxFrame is refused from
--- its header. The host passes its own SETTINGS_MAX_FRAME_SIZE, its
--- role, and the stream of the open field block (nextExpect of the
--- frame before, 0 at the start).
+-- code, the RFC 9113 §7 error code. The host passes its own
+-- SETTINGS_MAX_FRAME_SIZE, its role, the stream of the open field
+-- block (nextExpect of the frame before, 0 at the start), and the
+-- connection phase (cpNeedSettings after the preface, advanced by
+-- nextPhase to cpReady once the peer's initial SETTINGS frame arrives;
+-- §3.4, §6.5). checkFrame is checkFramePhase in cpReady. frameClass,
+-- frameCode, frameClassPhase, and frameCodePhase return the same
+-- answer as data (classAtDefault, classAtPhase, and the like avoid
+-- raw machine words for the ExUnit suite). A frame forbidden by the
+-- connection phase or CONTINUATION context, or longer than maxFrame,
+-- is refused from its header.
 --
 -- next and fault are the stream table: one stream, one Event, one
 -- state. A refused event keeps the state. The evidence at the end
@@ -108,6 +113,13 @@ data OpenAct : Type where
   openHttp1 : OpenAct
   openHttp2 : OpenAct
   openH2Err : OpenAct
+
+-- Connection phase after the connection preface (§3.4, §6.5).
+-- cpNeedSettings: waiting for the peer's initial non-ACK SETTINGS frame.
+-- cpReady: that initial SETTINGS frame has been received.
+data ConnPhase : Type where
+  cpNeedSettings : ConnPhase
+  cpReady : ConnPhase
 
 -- RFC 9113 §5.1 stream states.
 data StreamState : Type where
@@ -676,16 +688,73 @@ def checkHead : run Π (+ f : Slice) → Π (+ len : U64) → Π (+ ty : U64) �
                   | wtrue => vMore
                   | wfalse => checkBody len ty flags sid (slice f headerLen len) role))
 
+-- §3.4, §6.5: the first frame after the connection preface must be
+-- SETTINGS (type 4) with the ACK flag clear. Undefined flag bits are
+-- ignored (§4.1).
+def phaseRank : run Π (+ p : ConnPhase) → U64 :=
+  λ (+ p : ConnPhase) →
+    match p motive (λ _ → U64)
+      | cpNeedSettings => toU64 0
+      | cpReady => toU64 1
+
+def firstFrameOk : run Π (+ ty : U64) → Π (+ flags : U64) → WBool :=
+  λ (+ ty : U64) → λ (+ flags : U64) →
+    wand (same ty (toU64 4)) (wnot (has flags flagAck))
+
+def phaseOk : run Π (+ phase : ConnPhase) → Π (+ ty : U64) → Π (+ flags : U64) → WBool :=
+  λ (+ phase : ConnPhase) → λ (+ ty : U64) → λ (+ flags : U64) →
+    match phase motive (λ _ → WBool)
+      | cpNeedSettings => firstFrameOk ty flags
+      | cpReady => wtrue
+
+def nextPhasePick : run Π (+ phase : ConnPhase) → Π (+ ok : WBool) → ConnPhase :=
+  λ (+ phase : ConnPhase) → λ (+ ok : WBool) →
+    match phase motive (λ _ → ConnPhase)
+      | cpNeedSettings =>
+          (match ok motive (λ _ → ConnPhase)
+            | wtrue => cpReady
+            | wfalse => cpNeedSettings)
+      | cpReady => cpReady
+
+-- The connection phase after a frame checkFramePhase took.
+-- Once cpReady, the connection stays cpReady. From cpNeedSettings, a
+-- non-ACK SETTINGS frame advances to cpReady. Call it only on a frame
+-- checkFramePhase took.
+def nextPhase : run Π (+ phase : ConnPhase) → Π (+ ty : U64) → Π (+ flags : U64) → ConnPhase :=
+  λ (+ phase : ConnPhase) → λ (+ ty : U64) → λ (+ flags : U64) →
+    nextPhasePick phase (firstFrameOk ty flags)
+
+def phaseGate : run Π (+ ok : WBool) → Π (+ f : Slice) → Π (+ len : U64) → Π (+ ty : U64) → Π (+ flags : U64) → Π (+ sid : U64) → Π (+ maxFrame : U64) → Π (+ role : Role) → Π (+ expect : U64) → Verdict :=
+  λ (+ ok : WBool) → λ (+ f : Slice) → λ (+ len : U64) → λ (+ ty : U64) → λ (+ flags : U64) → λ (+ sid : U64) → λ (+ maxFrame : U64) → λ (+ role : Role) → λ (+ expect : U64) →
+    match ok motive (λ _ → Verdict)
+      | wtrue => checkHead f len ty flags sid maxFrame role expect
+      | wfalse => connErr codeProtocol
+
+def checkHeadPhase : run Π (+ f : Slice) → Π (+ len : U64) → Π (+ ty : U64) → Π (+ flags : U64) → Π (+ sid : U64) → Π (+ maxFrame : U64) → Π (+ role : Role) → Π (+ expect : U64) → Π (+ phase : ConnPhase) → Verdict :=
+  λ (+ f : Slice) → λ (+ len : U64) → λ (+ ty : U64) → λ (+ flags : U64) → λ (+ sid : U64) → λ (+ maxFrame : U64) → λ (+ role : Role) → λ (+ expect : U64) → λ (+ phase : ConnPhase) →
+    phaseGate (phaseOk phase ty flags) f len ty flags sid maxFrame role expect
+
+-- One frame at the start of f, in connection phase `phase`.
+-- In cpNeedSettings, any frame header other than non-ACK SETTINGS
+-- (including SETTINGS ACK and unknown types) is a connection
+-- PROTOCOL_ERROR before the size limit or payload wait.
+-- In cpReady, this is checkFrame.
+def checkFramePhase : run Π (+ f : Slice) → Π (+ maxFrame : U64) → Π (+ role : Role) → Π (+ expect : U64) → Π (+ phase : ConnPhase) → Verdict :=
+  λ (+ f : Slice) → λ (+ maxFrame : U64) → λ (+ role : Role) → λ (+ expect : U64) → λ (+ phase : ConnPhase) →
+    match (lti (sliceLen f) headerLen) motive (λ _ → Verdict)
+      | wtrue => vMore
+      | wfalse => checkHeadPhase f (hdrLen f) (hdrType f) (hdrFlags f) (hdrSid f) maxFrame role expect phase
+
 -- One frame at the start of f: 9 header octets, then the payload.
 -- maxFrame is this endpoint's SETTINGS_MAX_FRAME_SIZE. role is
 -- roleServer or roleClient. expect is nextExpect of the frame before
--- (0 at the start). A frame too long is refused from its header, before
--- the payload arrives. Octets past the frame are not read.
+-- (0 at the start). Assumes the peer's initial SETTINGS frame has
+-- already been received (cpReady). A frame too long is refused from
+-- its header, before the payload arrives. Octets past the frame are
+-- not read.
 def checkFrame : run Π (+ f : Slice) → Π (+ maxFrame : U64) → Π (+ role : Role) → Π (+ expect : U64) → Verdict :=
   λ (+ f : Slice) → λ (+ maxFrame : U64) → λ (+ role : Role) → λ (+ expect : U64) →
-    match (lti (sliceLen f) headerLen) motive (λ _ → Verdict)
-      | wtrue => vMore
-      | wfalse => checkHead f (hdrLen f) (hdrType f) (hdrFlags f) (hdrSid f) maxFrame role expect
+    checkFramePhase f maxFrame role expect cpReady
 
 -- The stream whose field block is still open after this frame, or 0.
 -- HEADERS and PUSH_PROMISE without END_HEADERS open one; CONTINUATION
@@ -790,6 +859,26 @@ def classAtExpect : run Π (+ f : Slice) → Π (+ role : Role) → Π (+ expect
 def codeAtExpect : run Π (+ f : Slice) → Π (+ role : Role) → Π (+ expect : Nat) → ErrCode :=
   λ (+ f : Slice) → λ (+ role : Role) → λ (+ expect : Nat) →
     frameCode f defaultMaxFrame role (toU64 expect)
+
+def frameClassPhase : run Π (+ f : Slice) → Π (+ maxFrame : U64) → Π (+ role : Role) → Π (+ expect : U64) → Π (+ phase : ConnPhase) → Class :=
+  λ (+ f : Slice) → λ (+ maxFrame : U64) → λ (+ role : Role) → λ (+ expect : U64) → λ (+ phase : ConnPhase) →
+    classOf (checkFramePhase f maxFrame role expect phase)
+
+def frameCodePhase : run Π (+ f : Slice) → Π (+ maxFrame : U64) → Π (+ role : Role) → Π (+ expect : U64) → Π (+ phase : ConnPhase) → ErrCode :=
+  λ (+ f : Slice) → λ (+ maxFrame : U64) → λ (+ role : Role) → λ (+ expect : U64) → λ (+ phase : ConnPhase) →
+    codeOf (checkFramePhase f maxFrame role expect phase)
+
+def classAtPhase : run Π (+ f : Slice) → Π (+ role : Role) → Π (+ phase : ConnPhase) → Class :=
+  λ (+ f : Slice) → λ (+ role : Role) → λ (+ phase : ConnPhase) →
+    frameClassPhase f defaultMaxFrame role (toU64 0) phase
+
+def codeAtPhase : run Π (+ f : Slice) → Π (+ role : Role) → Π (+ phase : ConnPhase) → ErrCode :=
+  λ (+ f : Slice) → λ (+ role : Role) → λ (+ phase : ConnPhase) →
+    frameCodePhase f defaultMaxFrame role (toU64 0) phase
+
+def nextPhaseN : run Π (+ phase : ConnPhase) → Π (+ ty : Nat) → Π (+ flags : Nat) → ConnPhase :=
+  λ (+ phase : ConnPhase) → λ (+ ty : Nat) → λ (+ flags : Nat) →
+    nextPhase phase (toU64 ty) (toU64 flags)
 
 -- Stream states (§5.1).
 
@@ -1620,6 +1709,52 @@ def recv-push-needs-idle : evidence Π (s : StreamState) → {wor (isIdle s) (is
       | ssHalfClosedRemote => refl
       | ssClosed => refl
 
+-- Connection phase properties (§3.4, §6.5).
+def phase-pick-monotone : evidence Π (p : ConnPhase) → Π (ok : WBool) → {lei (phaseRank p) (phaseRank (nextPhasePick p ok)) ≡ wtrue : WBool} :=
+  λ (p : ConnPhase) → λ (ok : WBool) →
+    match p motive (λ (k : ConnPhase) → {lei (phaseRank k) (phaseRank (nextPhasePick k ok)) ≡ wtrue : WBool})
+      | cpNeedSettings =>
+          (match ok motive (λ (j : WBool) → {lei (phaseRank cpNeedSettings) (phaseRank (nextPhasePick cpNeedSettings j)) ≡ wtrue : WBool})
+            | wtrue => refl
+            | wfalse => refl)
+      | cpReady => refl
+
+-- Connection phase never moves backward.
+def phase-monotone : evidence Π (p : ConnPhase) → Π (ty : U64) → Π (flags : U64) → {lei (phaseRank p) (phaseRank (nextPhase p ty flags)) ≡ wtrue : WBool} :=
+  λ (p : ConnPhase) → λ (ty : U64) → λ (flags : U64) → phase-pick-monotone p (firstFrameOk ty flags)
+
+-- Once ready, the phase stays ready.
+def ready-stays-ready : evidence Π (ty : U64) → Π (flags : U64) → {nextPhase cpReady ty flags ≡ cpReady : ConnPhase} :=
+  λ (ty : U64) → λ (flags : U64) → refl
+
+-- A valid first frame advances cpNeedSettings to cpReady.
+def first-frame-advances : evidence Π (ty : U64) → Π (flags : U64) → Π (h : {firstFrameOk ty flags ≡ wtrue : WBool}) → {nextPhase cpNeedSettings ty flags ≡ cpReady : ConnPhase} :=
+  λ (ty : U64) → λ (flags : U64) → λ (h : {firstFrameOk ty flags ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {nextPhasePick cpNeedSettings z ≡ cpReady : ConnPhase}) in refl
+
+-- Any other frame leaves cpNeedSettings unchanged.
+def first-frame-holds : evidence Π (ty : U64) → Π (flags : U64) → Π (h : {firstFrameOk ty flags ≡ wfalse : WBool}) → {nextPhase cpNeedSettings ty flags ≡ cpNeedSettings : ConnPhase} :=
+  λ (ty : U64) → λ (flags : U64) → λ (h : {firstFrameOk ty flags ≡ wfalse : WBool}) →
+    rewrite h motive (λ z → {nextPhasePick cpNeedSettings z ≡ cpNeedSettings : ConnPhase}) in refl
+
+-- In cpNeedSettings, any header that fails firstFrameOk is a connection
+-- PROTOCOL_ERROR before checking CONTINUATION, maxFrame, or payload.
+def first-frame-rejects-bad : evidence Π (f : Slice) → Π (len : U64) → Π (ty : U64) → Π (flags : U64) → Π (sid : U64) → Π (maxFrame : U64) → Π (role : Role) → Π (expect : U64) → Π (h : {firstFrameOk ty flags ≡ wfalse : WBool}) → {checkHeadPhase f len ty flags sid maxFrame role expect cpNeedSettings ≡ connErr codeProtocol : Verdict} :=
+  λ (f : Slice) → λ (len : U64) → λ (ty : U64) → λ (flags : U64) → λ (sid : U64) → λ (maxFrame : U64) → λ (role : Role) → λ (expect : U64) → λ (h : {firstFrameOk ty flags ≡ wfalse : WBool}) →
+    rewrite h motive (λ z → {phaseGate z f len ty flags sid maxFrame role expect ≡ connErr codeProtocol : Verdict}) in refl
+
+-- A non-ACK SETTINGS header delegates to the normal frame rules.
+def first-frame-delegates : evidence Π (f : Slice) → Π (len : U64) → Π (ty : U64) → Π (flags : U64) → Π (sid : U64) → Π (maxFrame : U64) → Π (role : Role) → Π (expect : U64) → Π (h : {firstFrameOk ty flags ≡ wtrue : WBool}) → {checkHeadPhase f len ty flags sid maxFrame role expect cpNeedSettings ≡ checkHead f len ty flags sid maxFrame role expect : Verdict} :=
+  λ (f : Slice) → λ (len : U64) → λ (ty : U64) → λ (flags : U64) → λ (sid : U64) → λ (maxFrame : U64) → λ (role : Role) → λ (expect : U64) → λ (h : {firstFrameOk ty flags ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {phaseGate z f len ty flags sid maxFrame role expect ≡ checkHead f len ty flags sid maxFrame role expect : Verdict}) in refl
+
+-- In cpReady, checkHeadPhase is checkHead, and checkFrame is checkFramePhase in cpReady.
+def ready-delegates : evidence Π (f : Slice) → Π (len : U64) → Π (ty : U64) → Π (flags : U64) → Π (sid : U64) → Π (maxFrame : U64) → Π (role : Role) → Π (expect : U64) → {checkHeadPhase f len ty flags sid maxFrame role expect cpReady ≡ checkHead f len ty flags sid maxFrame role expect : Verdict} :=
+  λ (f : Slice) → λ (len : U64) → λ (ty : U64) → λ (flags : U64) → λ (sid : U64) → λ (maxFrame : U64) → λ (role : Role) → λ (expect : U64) → refl
+
+def check-frame-is-ready : evidence Π (f : Slice) → Π (maxFrame : U64) → Π (role : Role) → Π (expect : U64) → {checkFrame f maxFrame role expect ≡ checkFramePhase f maxFrame role expect cpReady : Verdict} :=
+  λ (f : Slice) → λ (maxFrame : U64) → λ (role : Role) → λ (expect : U64) → refl
+
 
 -- Evidence. Frame rules: each case names the class and the code.
 
@@ -2047,3 +2182,97 @@ def clear-shared-idle : evidence {clearOpen prefacePartial (toU64 0) (toU64 1) p
 def clear-only-idle : evidence {clearOpen prefacePartial (toU64 0) (toU64 1) polH2Only ≡ openH2Err : OpenAct} := refl
 def clear-ok : evidence {clearOpen prefaceOk (toU64 0) (toU64 0) polShared ≡ openHttp2 : OpenAct} := refl
 def clear-ok-eof : evidence {clearOpen prefaceOk (toU64 1) (toU64 1) polH2Only ≡ openHttp2 : OpenAct} := refl
+
+-- Connection phase: first frame after the preface (§3.4, §6.5).
+def phase-short-header : evidence {classAtPhase b"\x00\x00\x00\x04\x00\x00\x00\x00" roleServer cpNeedSettings ≡ clsMore : Class} := refl
+def phase-short-header-code : evidence {codeAtPhase b"\x00\x00\x00\x04\x00\x00\x00\x00" roleServer cpNeedSettings ≡ noError : ErrCode} := refl
+
+def phase-empty : evidence {classAtPhase b"" roleServer cpNeedSettings ≡ clsMore : Class} := refl
+def phase-empty-code : evidence {codeAtPhase b"" roleServer cpNeedSettings ≡ noError : ErrCode} := refl
+
+def phase-settings-empty : evidence {classAtPhase b"\x00\x00\x00\x04\x00\x00\x00\x00\x00" roleServer cpNeedSettings ≡ clsOk : Class} := refl
+def phase-settings-empty-code : evidence {codeAtPhase b"\x00\x00\x00\x04\x00\x00\x00\x00\x00" roleServer cpNeedSettings ≡ noError : ErrCode} := refl
+
+def phase-settings-empty-client : evidence {classAtPhase b"\x00\x00\x00\x04\x00\x00\x00\x00\x00" roleClient cpNeedSettings ≡ clsOk : Class} := refl
+def phase-settings-empty-client-code : evidence {codeAtPhase b"\x00\x00\x00\x04\x00\x00\x00\x00\x00" roleClient cpNeedSettings ≡ noError : ErrCode} := refl
+
+def phase-settings-params : evidence {classAtPhase b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x64" roleServer cpNeedSettings ≡ clsOk : Class} := refl
+def phase-settings-params-code : evidence {codeAtPhase b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x64" roleServer cpNeedSettings ≡ noError : ErrCode} := refl
+
+-- Undefined flag bits (ACK bit clear) are ignored (§4.1).
+def phase-settings-undef-flags : evidence {classAtPhase b"\x00\x00\x00\x04\xfe\x00\x00\x00\x00" roleServer cpNeedSettings ≡ clsOk : Class} := refl
+def phase-settings-undef-flags-code : evidence {codeAtPhase b"\x00\x00\x00\x04\xfe\x00\x00\x00\x00" roleServer cpNeedSettings ≡ noError : ErrCode} := refl
+
+-- Non-ACK SETTINGS waits for its payload.
+def phase-settings-pending : evidence {classAtPhase b"\x00\x00\x06\x04\x00\x00\x00\x00\x00" roleServer cpNeedSettings ≡ clsMore : Class} := refl
+def phase-settings-pending-code : evidence {codeAtPhase b"\x00\x00\x06\x04\x00\x00\x00\x00\x00" roleServer cpNeedSettings ≡ noError : ErrCode} := refl
+
+-- SETTINGS ACK is refused as the first frame.
+def phase-settings-ack : evidence {classAtPhase b"\x00\x00\x00\x04\x01\x00\x00\x00\x00" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-settings-ack-code : evidence {codeAtPhase b"\x00\x00\x00\x04\x01\x00\x00\x00\x00" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-settings-ack-client : evidence {classAtPhase b"\x00\x00\x00\x04\x01\x00\x00\x00\x00" roleClient cpNeedSettings ≡ clsConn : Class} := refl
+def phase-settings-ack-client-code : evidence {codeAtPhase b"\x00\x00\x00\x04\x01\x00\x00\x00\x00" roleClient cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-settings-ack-body : evidence {classAtPhase b"\x00\x00\x06\x04\x01\x00\x00\x00\x00\x00\x03\x00\x00\x00\x64" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-settings-ack-body-code : evidence {codeAtPhase b"\x00\x00\x06\x04\x01\x00\x00\x00\x00\x00\x03\x00\x00\x00\x64" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-settings-ack-undef : evidence {classAtPhase b"\x00\x00\x00\x04\xff\x00\x00\x00\x00" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-settings-ack-undef-code : evidence {codeAtPhase b"\x00\x00\x00\x04\xff\x00\x00\x00\x00" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+-- Malformed non-ACK SETTINGS still reports its own SETTINGS error.
+def phase-settings-stream1 : evidence {classAtPhase b"\x00\x00\x00\x04\x00\x00\x00\x00\x01" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-settings-stream1-code : evidence {codeAtPhase b"\x00\x00\x00\x04\x00\x00\x00\x00\x01" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-settings-ragged : evidence {classAtPhase b"\x00\x00\x07\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-settings-ragged-code : evidence {codeAtPhase b"\x00\x00\x07\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" roleServer cpNeedSettings ≡ frameSizeError : ErrCode} := refl
+
+def phase-settings-oversize : evidence {classAtPhase b"\x00\x40\x01\x04\x00\x00\x00\x00\x00" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-settings-oversize-code : evidence {codeAtPhase b"\x00\x40\x01\x04\x00\x00\x00\x00\x00" roleServer cpNeedSettings ≡ frameSizeError : ErrCode} := refl
+
+def phase-settings-bad-param : evidence {classAtPhase b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x80\x00\x00\x00" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-settings-bad-param-code : evidence {codeAtPhase b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x80\x00\x00\x00" roleServer cpNeedSettings ≡ flowControlError : ErrCode} := refl
+
+-- Non-SETTINGS frames (including unknown types, oversized frames, and
+-- headers without payloads) are connection PROTOCOL_ERROR.
+def phase-headers-first : evidence {classAtPhase b"\x00\x00\x01\x01\x05\x00\x00\x00\x01\x82" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-headers-first-code : evidence {codeAtPhase b"\x00\x00\x01\x01\x05\x00\x00\x00\x01\x82" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-ping-first : evidence {classAtPhase b"\x00\x00\x08\x06\x00\x00\x00\x00\x00\x31\x32\x33\x34\x35\x36\x37\x38" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-ping-first-code : evidence {codeAtPhase b"\x00\x00\x08\x06\x00\x00\x00\x00\x00\x31\x32\x33\x34\x35\x36\x37\x38" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-data-first : evidence {classAtPhase b"\x00\x00\x00\x00\x00\x00\x00\x00\x01" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-data-first-code : evidence {codeAtPhase b"\x00\x00\x00\x00\x00\x00\x00\x00\x01" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-priority-first : evidence {classAtPhase b"\x00\x00\x05\x02\x00\x00\x00\x00\x03\x00\x00\x00\x01\x10" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-priority-first-code : evidence {codeAtPhase b"\x00\x00\x05\x02\x00\x00\x00\x00\x03\x00\x00\x00\x01\x10" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-window-first : evidence {classAtPhase b"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x00\x00\x01" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-window-first-code : evidence {codeAtPhase b"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x00\x00\x01" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-unknown-first : evidence {classAtPhase b"\x00\x00\x00\x0b\x00\x00\x00\x00\x01" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-unknown-first-code : evidence {codeAtPhase b"\x00\x00\x00\x0b\x00\x00\x00\x00\x01" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-oversize-data-first : evidence {classAtPhase b"\x00\x40\x01\x00\x00\x00\x00\x00\x01" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-oversize-data-first-code : evidence {codeAtPhase b"\x00\x40\x01\x00\x00\x00\x00\x00\x01" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+def phase-partial-headers-first : evidence {classAtPhase b"\x00\x00\x0a\x01\x04\x00\x00\x00\x01" roleServer cpNeedSettings ≡ clsConn : Class} := refl
+def phase-partial-headers-first-code : evidence {codeAtPhase b"\x00\x00\x0a\x01\x04\x00\x00\x00\x01" roleServer cpNeedSettings ≡ protocolError : ErrCode} := refl
+
+-- In cpReady, HEADERS and SETTINGS ACK are accepted normally.
+def phase-ready-headers : evidence {classAtPhase b"\x00\x00\x01\x01\x05\x00\x00\x00\x01\x82" roleServer cpReady ≡ clsOk : Class} := refl
+def phase-ready-headers-code : evidence {codeAtPhase b"\x00\x00\x01\x01\x05\x00\x00\x00\x01\x82" roleServer cpReady ≡ noError : ErrCode} := refl
+
+def phase-ready-settings-ack : evidence {classAtPhase b"\x00\x00\x00\x04\x01\x00\x00\x00\x00" roleServer cpReady ≡ clsOk : Class} := refl
+def phase-ready-settings-ack-code : evidence {codeAtPhase b"\x00\x00\x00\x04\x01\x00\x00\x00\x00" roleServer cpReady ≡ noError : ErrCode} := refl
+
+def first-frame-settings : evidence {firstFrameOk (toU64 4) (toU64 0) ≡ wtrue : WBool} := refl
+def first-frame-settings-ack : evidence {firstFrameOk (toU64 4) flagAck ≡ wfalse : WBool} := refl
+def first-frame-headers : evidence {firstFrameOk (toU64 1) (toU64 0) ≡ wfalse : WBool} := refl
+
+def next-phase-settings : evidence {nextPhaseN cpNeedSettings 4 0 ≡ cpReady : ConnPhase} := refl
+def next-phase-settings-undef : evidence {nextPhaseN cpNeedSettings 4 254 ≡ cpReady : ConnPhase} := refl
+def next-phase-settings-ack : evidence {nextPhaseN cpNeedSettings 4 1 ≡ cpNeedSettings : ConnPhase} := refl
+def next-phase-headers : evidence {nextPhaseN cpNeedSettings 1 4 ≡ cpNeedSettings : ConnPhase} := refl
+def next-phase-ready-any : evidence {nextPhaseN cpReady 0 0 ≡ cpReady : ConnPhase} := refl
+def next-phase-ready-ack : evidence {nextPhaseN cpReady 4 1 ≡ cpReady : ConnPhase} := refl

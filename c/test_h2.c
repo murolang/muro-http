@@ -73,8 +73,18 @@ static h2_Role role_of(int r) {
 
 typedef struct { int cls, code; } Ver;
 
+static h2_ConnPhase phase_of(int ready) {
+  return ready ? h2_muro__tag_ConnPhase_cpReady : h2_muro__tag_ConnPhase_cpNeedSettings;
+}
+
 static Ver run_frame(const uint8_t *b, size_t n, uint64_t max, int role, uint64_t expect) {
   h2_Verdict v = h2_checkFrame(muro__slice_of(b, n), max, role_of(role), expect);
+  Ver r = { (int)v.muro__as.verdict.muro__f_0, (int)v.muro__as.verdict.muro__f_1 };
+  return r;
+}
+
+static Ver run_frame_phase(const uint8_t *b, size_t n, uint64_t max, int role, uint64_t expect, int ready) {
+  h2_Verdict v = h2_checkFramePhase(muro__slice_of(b, n), max, role_of(role), expect, phase_of(ready));
   Ver r = { (int)v.muro__as.verdict.muro__f_0, (int)v.muro__as.verdict.muro__f_1 };
   return r;
 }
@@ -209,6 +219,21 @@ static Ver ref_frame(const uint8_t *b, size_t n, uint64_t max, int role, uint64_
   default:
     return mk(C_IGNORE, E_NONE);
   }
+}
+
+static int ref_first_frame_ok(unsigned ty, unsigned fl) {
+  return ty == T_SETTINGS && (fl & F_ACK) == 0;
+}
+
+static int ref_next_phase(int ready, unsigned ty, unsigned fl) {
+  if (ready) return 1;
+  return ref_first_frame_ok(ty, fl) ? 1 : 0;
+}
+
+static Ver ref_frame_phase(const uint8_t *b, size_t n, uint64_t max, int role, uint64_t expect, int ready) {
+  if (n < 9) return mk(C_MORE, E_NONE);
+  if (!ready && !ref_first_frame_ok(b[3], b[4])) return mk(C_CONN, E_PROTO);
+  return ref_frame(b, n, max, role, expect);
 }
 
 static uint64_t ref_expect(unsigned ty, unsigned fl, uint32_t sid, uint64_t expect) {
@@ -679,6 +704,90 @@ static void test_continuation(void) {
   CHECK(h2_nextExpect(T_HEADERS, 0x04, 9, 0) == 0, "END_HEADERS among other flags");
 }
 
+/* ---- 6b. connection phase (§3.4, §6.5) ------------------------------ */
+
+static void test_phase(void) {
+  Buf f;
+  unsigned ty, fl, role;
+  h2_ConnPhase p;
+  /* Exhaustive check over every (type, flags) octet pair for
+     firstFrameOk, phaseOk, and nextPhase. */
+  CHECK(h2_muro__tag_ConnPhase_cpNeedSettings == 0 && h2_muro__tag_ConnPhase_cpReady == 1, "phase tags");
+  CHECK(h2_phaseRank(h2_muro__tag_ConnPhase_cpNeedSettings) == 0 &&
+        h2_phaseRank(h2_muro__tag_ConnPhase_cpReady) == 1, "phaseRank");
+  for (ty = 0; ty < 256; ty++) {
+    for (fl = 0; fl < 256; fl++) {
+      int ok = ref_first_frame_ok(ty, fl);
+      CHECK(h2_firstFrameOk(ty, fl) == (uint8_t)ok, "firstFrameOk(%u, 0x%02x)", ty, fl);
+      CHECK(h2_phaseOk(h2_muro__tag_ConnPhase_cpNeedSettings, ty, fl) == (uint8_t)ok,
+            "phaseOk(need, %u, 0x%02x)", ty, fl);
+      CHECK(h2_phaseOk(h2_muro__tag_ConnPhase_cpReady, ty, fl) == 1,
+            "phaseOk(ready, %u, 0x%02x)", ty, fl);
+      CHECK(h2_nextPhase(h2_muro__tag_ConnPhase_cpNeedSettings, ty, fl) == phase_of(ok),
+            "nextPhase(need, %u, 0x%02x)", ty, fl);
+      CHECK(h2_nextPhase(h2_muro__tag_ConnPhase_cpReady, ty, fl) == h2_muro__tag_ConnPhase_cpReady,
+            "nextPhase(ready, %u, 0x%02x)", ty, fl);
+    }
+  }
+  /* Fewer than 9 octets stays clsMore even in cpNeedSettings. */
+  for (ty = 0; ty < 9; ty++) {
+    uint8_t junk[9] = { 0, 0, 1, T_DATA, 0, 0, 0, 0, 1 };
+    Ver v = run_frame_phase(junk, ty, 16384, SRV, 0, 0);
+    CHECK(v.cls == C_MORE && v.code == E_NONE, "cpNeedSettings with %u octets", ty);
+  }
+  /* Every frame type except non-ACK SETTINGS is refused as a connection
+     PROTOCOL_ERROR in cpNeedSettings for both roles, before maxFrame
+     and before the payload arrives. */
+  for (role = 0; role < 2; role++) {
+    for (ty = 0; ty < 256; ty++) {
+      Ver v;
+      if (ty > 12 && ty != 100 && ty != 255) continue;
+      if (ty == T_SETTINGS) {
+        /* ACK set: refused immediately even with non-zero length and missing payload. */
+        put_header(&f, 6, T_SETTINGS, F_ACK, 0, 0);
+        v = run_frame_phase(f.b, 9, 16384, (int)role, 0, 0);
+        CHECK(v.cls == C_CONN && v.code == E_PROTO, "SETTINGS ACK first role %u", role);
+        /* Undefined flag bits with ACK clear: accepted when valid. */
+        start(&f, T_SETTINGS, 0xfe, 0); fix_len(&f);
+        v = run_frame_phase(f.b, f.n, 16384, (int)role, 0, 0);
+        CHECK(v.cls == C_OK && v.code == E_NONE, "SETTINGS undef flags first role %u", role);
+        /* Non-ACK SETTINGS with missing payload stays clsMore. */
+        put_header(&f, 6, T_SETTINGS, 0, 0, 0);
+        v = run_frame_phase(f.b, 9, 16384, (int)role, 0, 0);
+        CHECK(v.cls == C_MORE && v.code == E_NONE, "SETTINGS pending first role %u", role);
+        /* Oversized non-ACK SETTINGS is still FRAME_SIZE_ERROR. */
+        put_header(&f, 16385, T_SETTINGS, 0, 0, 0);
+        v = run_frame_phase(f.b, 9, 16384, (int)role, 0, 0);
+        CHECK(v.cls == C_CONN && v.code == E_FRAME_SIZE, "oversized SETTINGS first role %u", role);
+        continue;
+      }
+      /* Header-only (missing payload) and oversized non-SETTINGS frames
+         both report PROTOCOL_ERROR immediately. */
+      put_header(&f, 20000, (uint8_t)ty, 0, 1, 0);
+      v = run_frame_phase(f.b, 9, 16384, (int)role, 0, 0);
+      CHECK(v.cls == C_CONN && v.code == E_PROTO, "non-SETTINGS type %u role %u oversized header", ty, role);
+      put_header(&f, 4, (uint8_t)ty, 0, 1, 0);
+      v = run_frame_phase(f.b, 9, 16384, (int)role, 0, 0);
+      CHECK(v.cls == C_CONN && v.code == E_PROTO, "non-SETTINGS type %u role %u partial payload", ty, role);
+    }
+  }
+  /* Full connection start sequence: SETTINGS -> cpReady -> SETTINGS ACK + HEADERS. */
+  p = h2_muro__tag_ConnPhase_cpNeedSettings;
+  start(&f, T_SETTINGS, 0, 0); fix_len(&f);
+  CHECK(run_frame_phase(f.b, f.n, 16384, SRV, 0, p == h2_muro__tag_ConnPhase_cpReady).cls == C_OK,
+        "initial SETTINGS accepted");
+  p = h2_nextPhase(p, T_SETTINGS, 0);
+  CHECK(p == h2_muro__tag_ConnPhase_cpReady, "phase advances to cpReady");
+  start(&f, T_SETTINGS, F_ACK, 0); fix_len(&f);
+  CHECK(run_frame_phase(f.b, f.n, 16384, SRV, 0, p == h2_muro__tag_ConnPhase_cpReady).cls == C_OK,
+        "SETTINGS ACK accepted in cpReady");
+  p = h2_nextPhase(p, T_SETTINGS, F_ACK);
+  CHECK(p == h2_muro__tag_ConnPhase_cpReady, "phase stays cpReady after ACK");
+  start(&f, T_HEADERS, F_ENDHEADERS | F_ENDSTREAM, 1); put_u8(&f, 0x82); fix_len(&f);
+  CHECK(run_frame_phase(f.b, f.n, 16384, SRV, 0, p == h2_muro__tag_ConnPhase_cpReady).cls == C_OK,
+        "HEADERS accepted in cpReady");
+}
+
 /* ---- 7. random sweep against the reference -------------------------- */
 
 static uint32_t pick_sid(unsigned want_zero) {
@@ -788,6 +897,17 @@ static void test_random(void) {
     CHECK(got.cls == want.cls && got.code == want.code,
           "random #%lu ty %u fl 0x%02x sid %u role %u max %llu expect %llu n %zu: got %d/%d want %d/%d",
           it, ty, fl, sid, role, (unsigned long long)max, (unsigned long long)expect, cut, got.cls, got.code, want.cls, want.code);
+    {
+      int ready = (int)rn(2);
+      Ver wantp = ref_frame_phase(f.b, cut, max, (int)role, expect, ready);
+      Ver gotp = run_frame_phase(f.b, cut, max, (int)role, expect, ready);
+      CHECK(gotp.cls == wantp.cls && gotp.code == wantp.code,
+            "random phase #%lu ready %d ty %u fl 0x%02x sid %u role %u max %llu expect %llu n %zu: got %d/%d want %d/%d",
+            it, ready, ty, fl, sid, role, (unsigned long long)max, (unsigned long long)expect, cut, gotp.cls, gotp.code, wantp.cls, wantp.code);
+      if (gotp.cls == wantp.cls && gotp.code == wantp.code && gotp.cls == C_OK) {
+        CHECK(h2_nextPhase(phase_of(ready), ty, fl) == phase_of(ref_next_phase(ready, ty, fl)), "nextPhase random");
+      }
+    }
     if (got.cls == want.cls && got.code == want.code && got.cls == C_OK) {
       CHECK(h2_nextExpect(ty, fl, sid, expect) == ref_expect(ty, fl, sid, expect), "nextExpect random");
     }
@@ -1031,6 +1151,7 @@ int main(void) {
   test_settings();
   test_prefixes();
   test_continuation();
+  test_phase();
   test_stream_table();
   test_stream_scenarios();
   test_random();

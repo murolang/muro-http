@@ -10,9 +10,9 @@ structural rules of each frame type, the field-block rule for
 The book is a set of pure functions of octets and small enums. It does
 not read a socket, keep a clock, decode HPACK, count flow-control
 windows, or number streams. `c/host_h2.c` calls `checkPreface`,
-`checkFrame`, `nextExpect`, `next`, `fault`, and `encOctet` for a
-TLS connection whose ALPN result is `h2`, and for a cleartext
-connection whose first bytes are the preface. HPACK is
+`checkFramePhase`, `nextPhase`, `nextExpect`, `next`, `fault`, and
+`encOctet` for a TLS connection whose ALPN result is `h2`, and for a
+cleartext connection whose first bytes are the preface. HPACK is
 [hpack.md](hpack.md). Windows and header semantics are
 [h2sem.md](h2sem.md). The HTTP/1.1 books do not depend on this book.
 
@@ -37,33 +37,51 @@ compares the fields.
 ## One frame
 
 ```
+checkFramePhase f maxFrame role expect phase : Verdict
 checkFrame f maxFrame role expect : Verdict
 ```
 
 `f` starts at a frame. `maxFrame` is this endpoint's
 `SETTINGS_MAX_FRAME_SIZE` (16384 to 16777215). `role` is `roleServer`
 or `roleClient`. `expect` is the stream of an open field block, or 0.
-The verdict is `verdict cls code`. The class tags are 0 ok, 1 ignore,
-2 more, 3 stream error, and 4 connection error. `code` is the RFC 9113
-section 7 error code, whose C tag is its wire value. `frameClass` and
-`frameCode` give the two as enums. `classAtDefault`, `classAtMax`, and
-`classAtExpect` (and the `code` versions) take the limit and `expect`
-as `Nat`, which the generated ExUnit suite can pass. Host code calls
-`checkFrame`.
+`phase` is `ConnPhase`: `cpNeedSettings` right after the connection
+preface, or `cpReady` once the peer's initial `SETTINGS` frame has
+arrived (RFC 9113 §3.4, §6.5). `checkFrame` is `checkFramePhase` in
+`cpReady`. The verdict is `verdict cls code`. The class tags are 0 ok,
+1 ignore, 2 more, 3 stream error, and 4 connection error. `code` is
+the RFC 9113 section 7 error code, whose C tag is its wire value.
+`frameClass`, `frameCode`, `frameClassPhase`, and `frameCodePhase`
+give the two as enums. `classAtDefault`, `classAtMax`, `classAtExpect`,
+and `classAtPhase` (and the `code` versions) avoid raw machine words
+so the generated ExUnit suite can run them. Host code calls
+`checkFramePhase` and advances the phase with `nextPhase`.
+
+`firstFrameOk ty flags` is true when `ty` is `SETTINGS` (4) and the
+`ACK` flag (0x1) is clear; undefined flag bits are ignored (§4.1).
+`phaseOk phase ty flags` is `firstFrameOk ty flags` in `cpNeedSettings`
+and true in `cpReady`. `nextPhase phase ty flags` advances
+`cpNeedSettings` to `cpReady` on a non-`ACK` `SETTINGS` frame and
+keeps `cpReady` once set; call it only on a frame `checkFramePhase`
+took. `nextPhaseN` is the `Nat` wrapper for ExUnit.
 
 Rules, in the order the book applies them:
 
 1. Fewer than nine octets is `more`.
-2. While a field block is open, the next frame must be `CONTINUATION`
+2. In `cpNeedSettings`, the frame header must satisfy `firstFrameOk`
+   (`SETTINGS` with `ACK` clear). Anything else — another frame type,
+   an unknown type, or `SETTINGS` with `ACK` set — is a connection
+   `PROTOCOL_ERROR` from the header, before the size check or payload
+   wait (§3.4, §6.5).
+3. While a field block is open, the next frame must be `CONTINUATION`
    on that stream. Anything else, an unknown type included, is a
    connection `PROTOCOL_ERROR`. With no block open, `CONTINUATION` is
    that error.
-3. A length above `maxFrame` is refused from the header, before the
+4. A length above `maxFrame` is refused from the header, before the
    payload arrives: `FRAME_SIZE_ERROR`, a connection error for
    `HEADERS`, `PUSH_PROMISE`, `CONTINUATION`, `SETTINGS`, and stream 0,
    otherwise a stream error (4.2).
-4. Fewer octets than the header plus the length is `more`.
-5. The frame's own rules (section 6). Octets after the frame are not
+5. Fewer octets than the header plus the length is `more`.
+6. The frame's own rules (section 6). Octets after the frame are not
    read.
 
 | Frame | Rules |
@@ -131,6 +149,9 @@ seeded random frames, and checks:
 - all 112 state and event pairs, `next` and `fault`
 - `CONTINUATION` interleaving, including that it is refused before the
   size rule and before the payload arrives
+- `ConnPhase` (`cpNeedSettings` and `cpReady`), exhaustive `firstFrameOk`,
+  `phaseOk`, and `nextPhase` over all 256×256 `(type, flags)` pairs, and
+  both phases in the random sweep
 
 `mix test` runs the generated `test/h2_test.exs`. It covers the
 equations whose arguments and results are not raw machine words. The
