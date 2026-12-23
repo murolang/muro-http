@@ -886,6 +886,30 @@ def test_headers_even_after_odd(port):
         conn.s.close()
 
 
+def test_header_block_cap(port):
+    """Server advertises SETTINGS_MAX_HEADER_LIST_SIZE=65536 and rejects an
+    assembled header block past 65536 octets with GOAWAY ENHANCE_YOUR_CALM (11)."""
+    chunk = b"a" * 16384
+    wire = (
+        headers(1, chunk, end_stream=True, end_headers=False)
+        + continuation(1, chunk, end_headers=False)
+        + continuation(1, chunk, end_headers=False)
+        + continuation(1, chunk, end_headers=False)
+        + continuation(1, b"z", end_headers=True)
+    )
+    conn = open_h2(port, wire)
+    try:
+        ok = conn.until(lambda: conn.goaway is not None and conn.saw_settings, 3)
+        if not ok:
+            raise Fail("goaway %s settings %s" % (conn.goaway, conn.server_settings))
+        if conn.server_settings.get(6) != 65536:
+            raise Fail("advertised MAX_HEADER_LIST_SIZE %s want 65536" % (conn.server_settings.get(6),))
+        if conn.goaway[1] != 11:
+            raise Fail("goaway %s want code 11" % (conn.goaway,))
+    finally:
+        conn.s.close()
+
+
 def test_recv_window_policy(tls_bin, cert, key):
     """--max-body sizes SETTINGS_INITIAL_WINDOW_SIZE and conn raise, and
     holds connection credit until request bodies are released."""
@@ -1166,6 +1190,7 @@ def main():
         check("h2-priority-even-sid", lambda: test_priority_even_sid(port))
         check("h2-headers-even-sid", lambda: test_headers_even_sid(port))
         check("h2-headers-even-after-odd", lambda: test_headers_even_after_odd(port))
+        check("h2-header-block-cap", lambda: test_header_block_cap(port))
         check("h2-recv-window-policy", lambda: test_recv_window_policy(tls_bin, cert, key))
         check("h2-body-over-max", lambda: test_body_over_max(tls_bin, cert, key))
         check("h2-max-concurrent", lambda: test_max_concurrent(port))

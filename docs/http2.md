@@ -126,6 +126,27 @@ Rules, in the order the book applies them:
 open one on their stream, and `CONTINUATION` with `END_HEADERS` closes
 it.
 
+### Assembled header-block size cap (§6.5.2, §10.5.1)
+
+```
+defaultMaxHeaderBlock : U64      -- 65536
+setHeaderTable : U64             -- 1 (SETTINGS_HEADER_TABLE_SIZE)
+setMaxHeaderList : U64           -- 6 (SETTINGS_MAX_HEADER_LIST_SIZE)
+codeEnhanceCalm : U64            -- 11 (ENHANCE_YOUR_CALM)
+checkHeaderBlock have frag limit : Verdict
+checkHeaderBlockDefault have frag : Verdict
+```
+
+`checkHeaderBlock` checks whether appending `frag` octets of a
+`HEADERS` or `CONTINUATION` fragment to `have` already-assembled octets
+stays within `limit`, without `U64` wraparound (`hdrBlockOver`). Passing
+`limit` returns `clsConn` with `ENHANCE_YOUR_CALM` (11), because
+dropping an incomplete or un-decoded HPACK block would desynchronize the
+dynamic table (§4.3). `checkHeaderBlockDefault` applies
+`defaultMaxHeaderBlock` (65536). `hdrBlockClass`, `hdrBlockCode`,
+`hdrBlockClassDefault`, and `hdrBlockCodeDefault` are the `Nat` wrappers
+for ExUnit.
+
 ## Stream states
 
 `next s e` and `fault s e` are the role-free table of RFC 9113 5.1:
@@ -239,6 +260,8 @@ seeded random frames, and checks:
   `opensConcurrent`, `streamCap`, and `concurrentFault`
 - `CONTINUATION` interleaving, including that it is refused before the
   size rule and before the payload arrives
+- `checkHeaderBlock` and `checkHeaderBlockDefault` across boundary words
+  (including `UINT64_MAX` wraparound cases) and 100,000 random triples
 - `ConnPhase` (`cpNeedSettings` and `cpReady`), exhaustive `firstFrameOk`,
   `phaseOk`, and `nextPhase` over all 256×256 `(type, flags)` pairs, and
   both phases in the random sweep

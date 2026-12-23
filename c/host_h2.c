@@ -19,7 +19,6 @@
 enum {
   H2_MIN_SLOTS = 64,
   H2_FIELDS = 128,
-  H2_HDR_MAX = 65536,
   H2_OUT_PAUSE = 1 << 20,
   H2_TABLE = 4096,
   H2_IN_MAX = 256 * 1024,
@@ -405,7 +404,7 @@ static int dec_str(HostH2 *c, const uint8_t *b, uint64_t off, uint64_t len, uint
     *out_n = (size_t)len;
     return scr_put(c, b + off, (size_t)len, out);
   }
-  if (len > (H2_HDR_MAX / 2)) return -1;
+  if (len > h2_defaultMaxHeaderBlock() / 2) return -1;
 #ifdef MURO_H2_TEST_HOOKS
   if (fail_nth(&h2_fail_copy)) return -2;
 #endif
@@ -992,10 +991,9 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
 
 static void maybe_respond(HostH2 *c, H2Stream *s);
 
-/* -1 over the block cap, -2 the buffer could not grow. */
+/* -1 the buffer could not grow. */
 static int append_hdr(H2Stream *s, const uint8_t *p, size_t n) {
-  if (n > H2_HDR_MAX || s->hdr_len > H2_HDR_MAX - n) return -1;
-  if (grow(&s->hdr, &s->hdr_len, &s->hdr_cap, p, n) < 0) return -2;
+  if (grow(&s->hdr, &s->hdr_len, &s->hdr_cap, p, n) < 0) return -1;
   s->hdr_open = 1;
   return 0;
 }
@@ -2540,11 +2538,14 @@ static int take_hdr_frag(HostH2 *c, H2Stream *s, uint64_t flags, const uint8_t *
     frag = p;
     fn = (size_t)len;
   }
-  rc = append_hdr(s, frag, fn);
-  if (rc == -1) {
-    goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
-    return -1;
+  {
+    h2_Verdict bv = h2_checkHeaderBlockDefault((uint64_t)s->hdr_len, (uint64_t)fn);
+    if (h2_classOf(bv) == h2_muro__tag_Class_clsConn) {
+      goaway(c, (uint64_t)h2_codeOf(bv));
+      return -1;
+    }
   }
+  rc = append_hdr(s, frag, fn);
   if (rc < 0) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return -1;
@@ -2850,18 +2851,26 @@ static int drive(HostH2 *c) {
 }
 
 static int queue_preface_settings(HostH2 *c) {
-  uint8_t p[30];
+  uint8_t p[36];
   uint8_t *w = p;
-  uint16_t ids[5] = {
-    1,
+  uint16_t ids[6] = {
+    (uint16_t)h2_setHeaderTable(),
     (uint16_t)h2_setEnablePush(),
     (uint16_t)h2_setMaxConcurrent(),
     (uint16_t)h2_setInitialWindow(),
-    (uint16_t)h2_setMaxFrame()
+    (uint16_t)h2_setMaxFrame(),
+    (uint16_t)h2_setMaxHeaderList()
   };
-  uint32_t vals[5] = {H2_TABLE, 0, (uint32_t)c->max_streams, (uint32_t)c->recv_init_window, 16384};
+  uint32_t vals[6] = {
+    H2_TABLE,
+    0,
+    (uint32_t)c->max_streams,
+    (uint32_t)c->recv_init_window,
+    16384,
+    (uint32_t)h2_defaultMaxHeaderBlock()
+  };
   int i;
-  for (i = 0; i < 5; i++) {
+  for (i = 0; i < 6; i++) {
     w[0] = (uint8_t)(ids[i] >> 8);
     w[1] = (uint8_t)ids[i];
     w[2] = (uint8_t)(vals[i] >> 24);
@@ -2870,7 +2879,7 @@ static int queue_preface_settings(HostH2 *c) {
     w[5] = (uint8_t)vals[i];
     w += 6;
   }
-  return put_frame(c, 30, (uint64_t)h2_muro__tag_FrameType_ftSettings, 0, 0, p);
+  return put_frame(c, 36, (uint64_t)h2_muro__tag_FrameType_ftSettings, 0, 0, p);
 }
 
 HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body, int max_streams) {
