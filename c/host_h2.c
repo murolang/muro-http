@@ -1042,7 +1042,8 @@ static int rq_hit(const HostH2 *c, const uint8_t *blk, size_t n) {
    table, takes the memo's fields: parseField, the copies, and
    fieldStep/blockEnd are functions of those octets and that table, so
    they give the same fields and the same verdict. */
-static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, int trailer, int keep) {
+static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, int trailer,
+                        int end_stream, int keep) {
   H2Span tmp[H2_FIELDS];
   int nt = 0;
   uint64_t off = 0;
@@ -1131,7 +1132,7 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
     off = next;
   }
   if (!keep) return 0;
-  hs = h2sem_blockEnd(mode, hs);
+  hs = h2sem_blockEndWith(mode, hs, (uint64_t)end_stream);
   if (h2sem_hsFault(hs)) {
     stream_rst(c, s, h2sem_hsCode(hs));
     return 0;
@@ -1157,18 +1158,12 @@ static int finish_block(HostH2 *c, H2Stream *s) {
   if (!s) return 0;
   drop = s->block_drop || s->rst_sent;
   /* A second block is trailers. RFC 9113 §8.1 requires END_STREAM on
-     that HEADERS frame. The flag is recorded from HEADERS only. */
+     that HEADERS frame; h2sem_blockEndWith enforces it. The flag is
+     recorded from HEADERS only. */
   trailer = s->headers_done && !drop;
   blk = s->hdr_len ? s->hdr : (const uint8_t *)"";
   n = s->hdr_len;
-  if (trailer && !s->hdr_es) {
-    rc = decode_block(c, s, blk, n, 1, 1);
-    clear_hdr(s);
-    if (rc < 0 || c->goaway || s->rst_sent) return rc;
-    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_protocolError);
-    return 0;
-  }
-  rc = decode_block(c, s, blk, n, trailer, drop ? 0 : 1);
+  rc = decode_block(c, s, blk, n, trailer, s->hdr_es, drop ? 0 : 1);
   clear_hdr(s);
   s->block_drop = 0;
   if (rc < 0 || c->goaway || s->rst_sent || drop) return rc < 0 ? rc : 0;
@@ -2478,7 +2473,7 @@ static int take_hdr_frag(HostH2 *c, H2Stream *s, uint64_t flags, const uint8_t *
     }
     frag = p + off;
     fn = n;
-    if (flags & h2_flagEndStream()) s->hdr_es = 1;
+    s->hdr_es = (flags & h2_flagEndStream()) ? 1 : 0;
   } else {
     frag = p;
     fn = (size_t)len;

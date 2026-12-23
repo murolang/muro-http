@@ -94,6 +94,7 @@ data Fault : Type where
   fConnectBad : Fault
   fLengthOver : Fault
   fLengthShort : Fault
+  fTrailerNoEnd : Fault
 
 -- The sign of a window in the Nat wrappers.
 data Sign : Type where
@@ -898,31 +899,59 @@ def requestEnd : run Π (+ st : Hs) → U64 :=
     match st motive (λ _ → U64)
       | hs fault seen meth scheme path auth hasLen len => requestEndWords seen meth scheme path auth
 
-def endFault : run Π (+ m : Mode) → Π (+ st : Hs) → U64 :=
-  λ (+ m : Mode) → λ (+ st : Hs) →
+-- A trailer HEADERS block must carry END_STREAM (RFC 9113 §8.1).
+-- endStream is 0 when END_STREAM is clear and non-zero when set.
+def trailerEnd : run Π (+ m : Mode) → Π (+ endStream : U64) → U64 :=
+  λ (+ m : Mode) → λ (+ endStream : U64) →
+    match m motive (λ _ → U64)
+      | mRequest => toU64 0
+      | mResponse => toU64 0
+      | mTrailer =>
+          (match (isNil endStream) motive (λ _ → U64)
+            | wtrue => toU64 20
+            | wfalse => toU64 0)
+
+def endFaultWith : run Π (+ m : Mode) → Π (+ st : Hs) → Π (+ endStream : U64) → U64 :=
+  λ (+ m : Mode) → λ (+ st : Hs) → λ (+ endStream : U64) →
     match m motive (λ _ → U64)
       | mRequest => requestEnd st
       | mResponse =>
           (match (has (hsSeen st) bitStatus) motive (λ _ → U64)
             | wtrue => toU64 0
             | wfalse => toU64 14)
-      | mTrailer => toU64 0
+      | mTrailer => trailerEnd mTrailer endStream
+
+def endFault : run Π (+ m : Mode) → Π (+ st : Hs) → U64 :=
+  λ (+ m : Mode) → λ (+ st : Hs) → endFaultWith m st (toU64 1)
+
+def endLiveWith : run Π (+ live : WBool) → Π (+ m : Mode) → Π (+ st : Hs) → Π (+ endStream : U64) → Hs :=
+  λ (+ live : WBool) → λ (+ m : Mode) → λ (+ st : Hs) → λ (+ endStream : U64) →
+    match live motive (λ _ → Hs)
+      | wtrue => setFault st (endFaultWith m st endStream)
+      | wfalse => st
 
 def endLive : run Π (+ live : WBool) → Π (+ m : Mode) → Π (+ st : Hs) → Hs :=
   λ (+ live : WBool) → λ (+ m : Mode) → λ (+ st : Hs) →
-    match live motive (λ _ → Hs)
-      | wtrue => setFault st (endFault m st)
-      | wfalse => st
+    endLiveWith live m st (toU64 1)
 
--- The end of the block (END_HEADERS of the last frame). A request with
--- :method CONNECT needs a non-empty :authority and neither :scheme nor
--- :path (17, §8.5). Any other request needs :method, :scheme, and
--- :path (14); with scheme http or https, :path starts with '/', or is
--- '*' for OPTIONS (16, §8.3.1). A response needs :status (14).
--- Trailers need nothing. A fault already held stays.
+-- The end of the block (END_HEADERS of the last frame), given the
+-- END_STREAM flag from the opening HEADERS frame (0 clear, non-zero
+-- set). A request with :method CONNECT needs a non-empty :authority
+-- and neither :scheme nor :path (17, §8.5). Any other request needs
+-- :method, :scheme, and :path (14); with scheme http or https, :path
+-- starts with '/', or is '*' for OPTIONS (16, §8.3.1). A response
+-- needs :status (14). A trailer block without END_STREAM is fault 20
+-- (§8.1). A fault already held stays.
+def blockEndWith : run Π (+ m : Mode) → Π (+ st : Hs) → Π (+ endStream : U64) → Hs :=
+  λ (+ m : Mode) → λ (+ st : Hs) → λ (+ endStream : U64) →
+    endLiveWith (isNil (hsFault st)) m st endStream
+
+-- The end of the block assuming END_STREAM is set (equivalent to
+-- blockEndWith m st 1). Kept for callers that do not pass the flag;
+-- hosts handling trailers call blockEndWith.
 def blockEnd : run Π (+ m : Mode) → Π (+ st : Hs) → Hs :=
   λ (+ m : Mode) → λ (+ st : Hs) →
-    endLive (isNil (hsFault st)) m st
+    blockEndWith m st (toU64 1)
 
 -- content-length against DATA (§8.1.1).
 
@@ -1022,7 +1051,9 @@ def faultOf : run Π (+ w : U64) → Fault :=
       | wtrue => fConnectBad
       | wfalse => (match (same w (toU64 18)) motive (λ _ → Fault)
       | wtrue => fLengthOver
-      | wfalse => fLengthShort))))))))))))))))))
+      | wfalse => (match (same w (toU64 19)) motive (λ _ → Fault)
+      | wtrue => fLengthShort
+      | wfalse => fTrailerNoEnd)))))))))))))))))))
 
 def faultWord : run Π (+ f : Fault) → U64 :=
   λ (+ f : Fault) →
@@ -1047,6 +1078,7 @@ def faultWord : run Π (+ f : Fault) → U64 :=
       | fConnectBad => toU64 17
       | fLengthOver => toU64 18
       | fLengthShort => toU64 19
+      | fTrailerNoEnd => toU64 20
 
 -- Nat wrappers for the closed equations and the ExUnit suite. These
 -- build Nat values and allocate in C; the host does not call them.
@@ -1112,11 +1144,18 @@ def walkSt : run Π (+ w : Walk) → Hs :=
     match w motive (λ _ → Hs)
       | walk skip st => st
 
-def walkBlock : run Π (+ m : Mode) → Π (+ blk : Slice) → Hs :=
-  λ (+ m : Mode) → λ (+ blk : Slice) →
-    blockEnd m (walkSt (sliceFold Walk (walk (toU64 0) hsInit)
+def walkBlockWith : run Π (+ m : Mode) → Π (+ blk : Slice) → Π (+ endStream : U64) → Hs :=
+  λ (+ m : Mode) → λ (+ blk : Slice) → λ (+ endStream : U64) →
+    blockEndWith m (walkSt (sliceFold Walk (walk (toU64 0) hsInit)
       (λ (b : U8) → λ (r : Slice) → λ (acc : Walk) → walkStep m acc b r)
-      blk))
+      blk)) endStream
+
+def walkBlock : run Π (+ m : Mode) → Π (+ blk : Slice) → Hs :=
+  λ (+ m : Mode) → λ (+ blk : Slice) → walkBlockWith m blk (toU64 1)
+
+def blockFaultWith : run Π (+ m : Mode) → Π (+ blk : Slice) → Π (+ endStream : Nat) → Fault :=
+  λ (+ m : Mode) → λ (+ blk : Slice) → λ (+ endStream : Nat) →
+    faultOf (hsFault (walkBlockWith m blk (toU64 endStream)))
 
 def blockFault : run Π (+ m : Mode) → Π (+ blk : Slice) → Fault :=
   λ (+ m : Mode) → λ (+ blk : Slice) → faultOf (hsFault (walkBlock m blk))
@@ -1193,6 +1232,7 @@ def fault-word : evidence Π (f : Fault) → {faultOf (faultWord f) ≡ f : Faul
       | fConnectBad => refl
       | fLengthOver => refl
       | fLengthShort => refl
+      | fTrailerNoEnd => refl
 
 -- The error code §8.1.1 gives each fault: NO_ERROR for fOk, else
 -- PROTOCOL_ERROR.
@@ -1219,6 +1259,7 @@ def faultErr : spec Π (f : Fault) → ErrCode :=
       | fConnectBad => protocolError
       | fLengthOver => protocolError
       | fLengthShort => protocolError
+      | fTrailerNoEnd => protocolError
 
 def fault-is-protocol : evidence Π (f : Fault) → {errOf (faultCode (faultWord f)) ≡ faultErr f : ErrCode} :=
   λ (f : Fault) →
@@ -1243,6 +1284,7 @@ def fault-is-protocol : evidence Π (f : Fault) → {errOf (faultCode (faultWord
       | fConnectBad => refl
       | fLengthOver => refl
       | fLengthShort => refl
+      | fTrailerNoEnd => refl
 
 -- WINDOW_UPDATE (§6.9). An increment of 0 is PROTOCOL_ERROR for every
 -- stream and window, with or without the reserved bit, and keeps the
@@ -1440,6 +1482,57 @@ def fault-sticks : evidence Π (m : Mode) → Π (st : Hs) → Π (n : Slice) �
 def fault-sticks-end : evidence Π (m : Mode) → Π (st : Hs) → Π (h : {isNil (hsFault st) ≡ wfalse : WBool}) → {blockEnd m st ≡ st : Hs} :=
   λ (m : Mode) → λ (st : Hs) → λ (h : {isNil (hsFault st) ≡ wfalse : WBool}) →
     rewrite h motive (λ z → {endLive z m st ≡ st : Hs}) in refl
+
+def fault-sticks-end-with : evidence Π (m : Mode) → Π (st : Hs) → Π (es : U64) → Π (h : {isNil (hsFault st) ≡ wfalse : WBool}) → {blockEndWith m st es ≡ st : Hs} :=
+  λ (m : Mode) → λ (st : Hs) → λ (es : U64) → λ (h : {isNil (hsFault st) ≡ wfalse : WBool}) →
+    rewrite h motive (λ z → {endLiveWith z m st es ≡ st : Hs}) in refl
+
+-- blockEnd is blockEndWith with END_STREAM set.
+def block-end-agrees : evidence Π (m : Mode) → Π (st : Hs) → {blockEnd m st ≡ blockEndWith m st (toU64 1) : Hs} :=
+  λ (m : Mode) → λ (st : Hs) → refl
+
+-- END_STREAM never faults a request or response block (§8.1).
+def trailer-end-request : evidence Π (es : U64) → {trailerEnd mRequest es ≡ toU64 0 : U64} :=
+  λ (es : U64) → refl
+
+def trailer-end-response : evidence Π (es : U64) → {trailerEnd mResponse es ≡ toU64 0 : U64} :=
+  λ (es : U64) → refl
+
+def end-live-request-flag : evidence Π (z : WBool) → Π (st : Hs) → Π (es : U64) → {endLiveWith z mRequest st es ≡ endLive z mRequest st : Hs} :=
+  λ (z : WBool) → λ (st : Hs) → λ (es : U64) →
+    match z motive (λ (k : WBool) → {endLiveWith k mRequest st es ≡ endLive k mRequest st : Hs})
+      | wtrue => refl
+      | wfalse => refl
+
+def block-end-request-flag : evidence Π (st : Hs) → Π (es : U64) → {blockEndWith mRequest st es ≡ blockEnd mRequest st : Hs} :=
+  λ (st : Hs) → λ (es : U64) → end-live-request-flag (isNil (hsFault st)) st es
+
+def end-live-response-flag : evidence Π (z : WBool) → Π (st : Hs) → Π (es : U64) → {endLiveWith z mResponse st es ≡ endLive z mResponse st : Hs} :=
+  λ (z : WBool) → λ (st : Hs) → λ (es : U64) →
+    match z motive (λ (k : WBool) → {endLiveWith k mResponse st es ≡ endLive k mResponse st : Hs})
+      | wtrue => refl
+      | wfalse => refl
+
+def block-end-response-flag : evidence Π (st : Hs) → Π (es : U64) → {blockEndWith mResponse st es ≡ blockEnd mResponse st : Hs} :=
+  λ (st : Hs) → λ (es : U64) → end-live-response-flag (isNil (hsFault st)) st es
+
+-- A trailer block without END_STREAM is fault 20 (PROTOCOL_ERROR, §8.1).
+def trailer-end-clear : evidence Π (st : Hs) → Π (es : U64) → Π (h1 : {isNil (hsFault st) ≡ wtrue : WBool}) → Π (h2 : {isNil es ≡ wtrue : WBool}) → {blockEndWith mTrailer st es ≡ setFault st (toU64 20) : Hs} :=
+  λ (st : Hs) → λ (es : U64) → λ (h1 : {isNil (hsFault st) ≡ wtrue : WBool}) → λ (h2 : {isNil es ≡ wtrue : WBool}) →
+    rewrite h1 motive (λ z → {endLiveWith z mTrailer st es ≡ setFault st (toU64 20) : Hs}) in
+      rewrite h2 motive (λ y → {setFault st (match y motive (λ _ → U64) | wtrue => toU64 20 | wfalse => toU64 0) ≡ setFault st (toU64 20) : Hs}) in refl
+
+def trailer-end-clear-zero : evidence Π (st : Hs) → Π (h : {isNil (hsFault st) ≡ wtrue : WBool}) → {blockEndWith mTrailer st (toU64 0) ≡ setFault st (toU64 20) : Hs} :=
+  λ (st : Hs) → λ (h : {isNil (hsFault st) ≡ wtrue : WBool}) →
+    rewrite h motive (λ z → {endLiveWith z mTrailer st (toU64 0) ≡ setFault st (toU64 20) : Hs}) in refl
+
+def trailer-end-clear-code : evidence {faultCode (trailerEnd mTrailer (toU64 0)) ≡ codeProtocol : U64} := refl
+
+-- With END_STREAM set and no earlier fault, a trailer block passes.
+def trailer-end-set : evidence Π (st : Hs) → Π (es : U64) → Π (h1 : {isNil (hsFault st) ≡ wtrue : WBool}) → Π (h2 : {isNil es ≡ wfalse : WBool}) → {blockEndWith mTrailer st es ≡ setFault st (toU64 0) : Hs} :=
+  λ (st : Hs) → λ (es : U64) → λ (h1 : {isNil (hsFault st) ≡ wtrue : WBool}) → λ (h2 : {isNil es ≡ wfalse : WBool}) →
+    rewrite h1 motive (λ z → {endLiveWith z mTrailer st es ≡ setFault st (toU64 0) : Hs}) in
+      rewrite h2 motive (λ y → {setFault st (match y motive (λ _ → U64) | wtrue => toU64 20 | wfalse => toU64 0) ≡ setFault st (toU64 0) : Hs}) in refl
 
 -- An empty name is fault 1 in every mode.
 def empty-name : evidence Π (m : Mode) → Π (st : Hs) → Π (n : Slice) → Π (v : Slice) → Π (h1 : {isNil (hsFault st) ≡ wtrue : WBool}) → Π (h2 : {isNil (sliceLen n) ≡ wtrue : WBool}) → {fieldStep m st n v ≡ setFault st (toU64 1) : Hs} :=
@@ -1709,6 +1802,22 @@ def trailer-path : evidence {blockFault mTrailer b"\x05:path\x01/" ≡ fPseudoTr
 def trailer-unknown : evidence {blockFault mTrailer b"\x04:foo\x01x" ≡ fPseudoTrailer : Fault} := refl
 def trailer-late-pseudo : evidence {blockFault mTrailer b"\x01x\x011\x07:status\x03200" ≡ fPseudoTrailer : Fault} := refl
 def trailer-upper : evidence {blockFault mTrailer b"\x0aX-Checksum\x03abc" ≡ fNameChar : Fault} := refl
+-- END_STREAM on trailer HEADERS blocks (§8.1).
+def trailer-es-ok : evidence {blockFaultWith mTrailer b"\x0bgrpc-status\x010\x0ax-checksum\x03abc" 1 ≡ fOk : Fault} := refl
+def trailer-es-nonzero : evidence {blockFaultWith mTrailer b"\x0bgrpc-status\x010" 7 ≡ fOk : Fault} := refl
+def trailer-es-empty-ok : evidence {blockFaultWith mTrailer b"" 1 ≡ fOk : Fault} := refl
+def trailer-no-es : evidence {blockFaultWith mTrailer b"\x0bgrpc-status\x010\x0ax-checksum\x03abc" 0 ≡ fTrailerNoEnd : Fault} := refl
+def trailer-empty-no-es : evidence {blockFaultWith mTrailer b"" 0 ≡ fTrailerNoEnd : Fault} := refl
+-- An earlier field fault wins over a missing END_STREAM.
+def trailer-pseudo-before-no-es : evidence {blockFaultWith mTrailer b"\x07:status\x03200" 0 ≡ fPseudoTrailer : Fault} := refl
+def trailer-upper-before-no-es : evidence {blockFaultWith mTrailer b"\x0aX-Checksum\x03abc" 0 ≡ fNameChar : Fault} := refl
+def trailer-conn-before-no-es : evidence {blockFaultWith mTrailer b"\x0aconnection\x05close" 0 ≡ fConnHeader : Fault} := refl
+-- Requests and responses may arrive with or without END_STREAM.
+def req-no-es-ok : evidence {blockFaultWith mRequest b"\x07:method\x04POST\x07:scheme\x05https\x05:path\x01/" 0 ≡ fOk : Fault} := refl
+def req-es-ok : evidence {blockFaultWith mRequest b"\x07:method\x03GET\x07:scheme\x05https\x05:path\x01/" 1 ≡ fOk : Fault} := refl
+def resp-no-es-ok : evidence {blockFaultWith mResponse b"\x07:status\x03200" 0 ≡ fOk : Fault} := refl
+def resp-es-ok : evidence {blockFaultWith mResponse b"\x07:status\x03204" 1 ≡ fOk : Fault} := refl
+def resp-no-status-no-es : evidence {blockFaultWith mResponse b"" 0 ≡ fPseudoMissing : Fault} := refl
 
 -- DATA against content-length.
 def data-no-length : evidence {dataStepN 0 0 5 10 ≡ bres fOk 15 : BodyRes} := refl

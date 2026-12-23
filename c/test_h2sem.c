@@ -48,7 +48,7 @@ enum {
   F_OK, F_NAME_EMPTY, F_NAME_CHAR, F_VALUE_CHAR, F_VALUE_SPACE, F_PSEUDO_LATE,
   F_PSEUDO_TRAILER, F_PSEUDO_UNKNOWN, F_PSEUDO_ROLE, F_PSEUDO_DUP, F_CONN_HEADER,
   F_TE, F_LENGTH_BAD, F_LENGTH_CONFLICT, F_PSEUDO_MISSING, F_STATUS_BAD,
-  F_PATH_BAD, F_CONNECT_BAD, F_LENGTH_OVER, F_LENGTH_SHORT
+  F_PATH_BAD, F_CONNECT_BAD, F_LENGTH_OVER, F_LENGTH_SHORT, F_TRAILER_NO_END
 };
 enum { REQ, RESP, TRAIL };
 
@@ -379,10 +379,10 @@ static void ref_field(Ref *r, int mode, const uint8_t *n, size_t nl, const uint8
   }
 }
 
-static void ref_end(Ref *r, int mode) {
+static void ref_end_with(Ref *r, int mode, uint64_t end_stream) {
   if (r->fault) return;
   if (mode == RESP) { if (!r->seen_status) r->fault = F_PSEUDO_MISSING; return; }
-  if (mode == TRAIL) return;
+  if (mode == TRAIL) { if (end_stream == 0) r->fault = F_TRAILER_NO_END; return; }
   if (r->seen_method && r->connect) {
     if (r->seen_scheme || r->seen_path || !r->seen_authority || !r->authority_nonempty)
       r->fault = F_CONNECT_BAD;
@@ -390,6 +390,10 @@ static void ref_end(Ref *r, int mode) {
   }
   if (!r->seen_method || !r->seen_scheme || !r->seen_path) { r->fault = F_PSEUDO_MISSING; return; }
   if (r->http_scheme && !r->path_slash && !(r->path_star && r->options)) r->fault = F_PATH_BAD;
+}
+
+static void ref_end(Ref *r, int mode) {
+  ref_end_with(r, mode, 1);
 }
 
 typedef struct { int fault; uint64_t got; } RBody;
@@ -424,6 +428,23 @@ static int run_block(int mode, const Fld *f, size_t nf, const char *what) {
     ref_field(&r, mode, f[i].n, f[i].nl, f[i].v, f[i].vl);
     CHECK((int)h2sem_hsFault(st) == r.fault, "%s: field %zu: fault %d, want %d", what, i,
           (int)h2sem_hsFault(st), r.fault);
+  }
+  {
+    static const uint64_t flags[] = { 0, 1, 7 };
+    for (size_t k = 0; k < sizeof(flags) / sizeof(flags[0]); k++) {
+      h2sem_Hs sw = h2sem_blockEndWith(mode_of(mode), st, flags[k]);
+      Ref rw = r;
+      ref_end_with(&rw, mode, flags[k]);
+      int gw = (int)h2sem_hsFault(sw);
+      CHECK(gw == rw.fault, "%s: endWith(%llu): fault %d, want %d", what,
+            (unsigned long long)flags[k], gw, rw.fault);
+      CHECK(h2sem_hsCode(sw) == (uint64_t)(gw ? E_PROTO : E_NONE), "%s: endWith code", what);
+      if (rw.fault == 0) {
+        CHECK((int)h2sem_hsHasLength(sw) == rw.has_len &&
+              (!rw.has_len || h2sem_hsLength(sw) == rw.len),
+              "%s: endWith content-length", what);
+      }
+    }
   }
   st = h2sem_blockEnd(mode_of(mode), st);
   ref_end(&r, mode);
@@ -507,6 +528,24 @@ static void test_fields_hand(void) {
   BLOCK(TRAIL, F_OK, "trailers", F2("grpc-status", "0"));
   BLOCK(TRAIL, F_PSEUDO_TRAILER, "pseudo in trailers", F2(":status", "200"));
   BLOCK(TRAIL, F_PSEUDO_TRAILER, "unknown pseudo in trailers", F2(":x", "1"));
+  /* Empty blocks across all three modes (exercises empty trailer with/without END_STREAM). */
+  expect_block(REQ, NULL, 0, F_PSEUDO_MISSING, "empty request");
+  expect_block(RESP, NULL, 0, F_PSEUDO_MISSING, "empty response");
+  expect_block(TRAIL, NULL, 0, F_OK, "empty trailers");
+  /* Direct trailerEnd checks across modes and END_STREAM words (§8.1). */
+  {
+    static const uint64_t es_vals[] = { 0, 1, 2, 0x05, UINT64_MAX };
+    for (size_t i = 0; i < sizeof(es_vals) / sizeof(es_vals[0]); i++) {
+      uint64_t es = es_vals[i];
+      CHECK(h2sem_trailerEnd(mode_of(REQ), es) == F_OK, "trailerEnd req %llu", (unsigned long long)es);
+      CHECK(h2sem_trailerEnd(mode_of(RESP), es) == F_OK, "trailerEnd resp %llu", (unsigned long long)es);
+      uint64_t want = es == 0 ? F_TRAILER_NO_END : F_OK;
+      uint64_t got = h2sem_trailerEnd(mode_of(TRAIL), es);
+      CHECK(got == want, "trailerEnd trail %llu: got %llu want %llu",
+            (unsigned long long)es, (unsigned long long)got, (unsigned long long)want);
+      CHECK(h2sem_faultCode(got) == (uint64_t)(want ? E_PROTO : E_NONE), "trailerEnd code");
+    }
+  }
 
   /* Every single octet as a one-octet name and as a value. */
   for (int c = 0; c < 256; c++) {

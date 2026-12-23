@@ -15,7 +15,7 @@ or an `unboxed` record, so the C host path allocates nothing:
 `c/test_h2sem.c` asserts `muro_http_allocs() == 0` after more than eight
 million calls. On an ALPN `h2` connection, `c/host_h2.c` calls
 `windowUpdate`, `dataSend`, `dataRecv`, `initialUpdate`, `fieldStep`,
-`blockEnd`, `dataStep`, and `finishStream`.
+`blockEndWith`, `dataStep`, and `finishStream`.
 
 Records are read only through the getter functions listed below. C
 code never names a `muro__f_*` field.
@@ -171,14 +171,17 @@ The host drives the validator one decoded field at a time:
 st0 = hsInit
 st1 = fieldStep m st0 name1 value1
 ...
-stN = blockEnd m stK
+stN = blockEndWith m stK endStream
 ```
 
-`m` is a `Mode`: `mRequest`, `mResponse`, or `mTrailer`. The state is
-an `Hs`. It keeps the first fault, and once a fault is set every later
-`fieldStep` and `blockEnd` returns the state unchanged. Every fault is
-a malformed message, which §8.1.1 makes a stream error of type
-PROTOCOL_ERROR: `hsCode st` is `codeNone` or `codeProtocol`.
+`m` is a `Mode`: `mRequest`, `mResponse`, or `mTrailer`, and `endStream`
+is the `END_STREAM` flag from the opening `HEADERS` frame (`0` clear,
+non-zero set). The state is an `Hs`. It keeps the first fault, and once
+a fault is set every later `fieldStep`, `blockEndWith`, and `blockEnd`
+returns the state unchanged. Every fault is a malformed message, which
+§8.1.1 makes a stream error of type PROTOCOL_ERROR: `hsCode st` is
+`codeNone` or `codeProtocol`. `blockEnd m st` is `blockEndWith m st 1`
+for callers that do not pass the flag.
 `dataStep` is not like this: it does not take or keep a previous fault
 (it is only a function of `hasLen`, `len`, `got`, and `n`). The host
 must stop at the first `dataStep` fault (18, `fLengthOver`) rather than
@@ -208,6 +211,7 @@ keep calling it.
 | 17 | `fConnectBad` | CONNECT with `:scheme` or `:path`, or without a non-empty `:authority` (§8.5) |
 | 18 | `fLengthOver` | more DATA octets than `content-length` |
 | 19 | `fLengthShort` | the stream ended before `content-length` octets |
+| 20 | `fTrailerNoEnd` | a trailer HEADERS block without END_STREAM (§8.1) |
 
 `fieldStep` tests in this order, so the first matching rule names the
 fault: a fault already set, then an empty name (1), then the value
@@ -215,8 +219,9 @@ fault: a fault already set, then an empty name (1), then the value
 rules: trailer (6), late (5), unknown (7), role (8), duplicate (9),
 and for `:status` its form (15). Any other name goes to the regular
 rules: name octets (2), connection-specific (10), `te` (11), and
-`content-length` (12, 13). `blockEnd` adds 14, 16, and 17 for requests
-and 14 for responses; trailers need nothing.
+`content-length` (12, 13). `blockEndWith` adds 14, 16, and 17 for
+requests, 14 for responses, and 20 for trailers when `endStream` is 0;
+`blockEnd` assumes `endStream` is 1.
 
 Repeating `content-length` with the same value is allowed (RFC 9110
 §8.6).
@@ -267,7 +272,9 @@ and whether a `content-length` was seen with its value.
 | `hsCode st` | `faultCode (hsFault st)` |
 | `setFault st f` | `st` with fault `f` |
 | `fieldStep m st n v` | one field, as above |
-| `blockEnd m st` | the end of the block, as above |
+| `trailerEnd m endStream` | fault 20 when `m` is `mTrailer` and `endStream` is 0, else 0 (§8.1) |
+| `blockEndWith m st endStream` | the end of the block with the `END_STREAM` flag, as above |
+| `blockEnd m st` | `blockEndWith m st 1` |
 
 The steps `fieldStep` is built from are exported too: `notePseudoWords`,
 `notePseudo`, `roleBad`, `pseudoKnown`, `lateGate`, `pseudoStep`,
@@ -275,8 +282,9 @@ The steps `fieldStep` is built from are exported too: `notePseudoWords`,
 `teGate`, `connGate`, `nameGate`, `regularStep`, `gateKind`,
 `gateValue`, `gateName`, and `gateLive`. Each `...Gate` takes the
 result of one test as a `WBool` and either sets that test's fault or
-moves on to the next test. `blockEnd` is built the same way from
-`requestEndWords`, `requestEnd`, `endFault`, and `endLive`.
+moves on to the next test. `blockEndWith` and `blockEnd` are built the
+same way from `requestEndWords`, `requestEnd`, `trailerEnd`,
+`endFaultWith`, `endFault`, `endLiveWith`, and `endLive`.
 
 ## Content-length and DATA (§8.1.1)
 
@@ -318,7 +326,7 @@ which allocate in C. A host does not call them.
 
 | Function | Meaning |
 |---|---|
-| `faultOf w`, `faultWord f` | `Fault` from its word (out of range gives `fLengthShort`) and back |
+| `faultOf w`, `faultWord f` | `Fault` from its word (out of range gives `fTrailerNoEnd`) and back |
 | `winOf sg n`, `svalOf w` | a window from sign and magnitude, and back as `SVal` (`vPos n` or `vNeg n`) |
 | `winRes r`, `acctRes r` | a `Win` or `Acct` as `WinRes` (`wres c e w`) or `AcctRes` (`ares c e conn stream`) |
 | `updateN sid sg w incr` | `windowUpdate` |
@@ -326,8 +334,8 @@ which allocate in C. A host does not call them.
 | `sendN cs c ss s maxFrame len` | `dataSend` |
 | `recvN cs c ss s len` | `dataRecv` |
 | `initialN old new sg w` | `initialUpdate` |
-| `walkWords`, `walkStep`, `walkSt`, `walkBlock m blk` | the fold over an encoded block: each field is a 1-octet name length, the name, a 1-octet value length, and the value |
-| `blockFault m blk` | `Fault` of `blockEnd m (walkBlock m blk)` |
+| `walkWords`, `walkStep`, `walkSt`, `walkBlockWith m blk endStream`, `walkBlock m blk` | the fold over an encoded block: each field is a 1-octet name length, the name, a 1-octet value length, and the value |
+| `blockFaultWith m blk endStream`, `blockFault m blk` | `Fault` of `walkBlockWith` / `walkBlock` |
 | `lenRes st`, `blockLength m blk` | the `content-length` of a block as `LenRes` (`lenNone` or `lenSome n`) |
 | `dataStepN hasLen len got n`, `bodyRes r` | `dataStep` as `BodyRes` (`bres f got`) |
 | `finishN hasLen len got` | `finishStream` as a `Fault` |
@@ -380,8 +388,18 @@ Every proof below holds for all arguments.
     -2^31, is a connection FLOW_CONTROL_ERROR with the window kept.
   - `initial-shifts`: otherwise the window moves by `new - old`.
 - **Fields:**
-  - `fault-sticks`, `fault-sticks-end`: once set, a fault is never
-    changed by `fieldStep` or `blockEnd`.
+  - `fault-sticks`, `fault-sticks-end`, `fault-sticks-end-with`: once
+    set, a fault is never changed by `fieldStep`, `blockEnd`, or
+    `blockEndWith`.
+  - `block-end-agrees`, `trailer-end-request`, `trailer-end-response`,
+    `end-live-request-flag`, `block-end-request-flag`,
+    `end-live-response-flag`, `block-end-response-flag`: `blockEnd` is
+    `blockEndWith` with `END_STREAM` set, and `END_STREAM` never
+    affects requests or responses.
+  - `trailer-end-clear`, `trailer-end-clear-zero`,
+    `trailer-end-clear-code`, `trailer-end-set`: a trailer block
+    without `END_STREAM` gives fault 20 (`codeProtocol`), and one with
+    `END_STREAM` set and no earlier fault passes.
   - `empty-name`: an empty name gives 1.
   - `bad-value`: a value with a NUL, CR, or LF gives 3.
   - `trailer-no-pseudo`: a pseudo-header in a trailer gives 6.
@@ -399,7 +417,7 @@ Every proof below holds for all arguments.
   - `length-within`: otherwise `got` grows by `n`.
   - `length-short`: a different total at the end gives 19.
 
-The book also holds 199 closed equations, and each one is an ExUnit
+The book also holds 212 closed equations, and each one is an ExUnit
 test. They cover valid and invalid requests (CONNECT,
 OPTIONS `*`, other schemes, pseudo-header order), every
 pseudo-header fault, the 16 delimiter octets of RFC 9110 §5.6.2 in
