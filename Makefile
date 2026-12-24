@@ -9,7 +9,7 @@ ALL_CFLAGS = $(CFLAGS) $(DEPFLAGS)
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
-.PHONY: all c-check c-ws-check c-ws-sanitize c-ws-autobahn c-ws-autobahn-main c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec c-gzip-zlib c-gzip-libdeflate
+.PHONY: all c-check c-response-check c-ws-check c-ws-sanitize c-ws-autobahn c-ws-autobahn-main c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-response fuzz-smoke fuzz-response-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec c-gzip-zlib c-gzip-libdeflate
 
 # c/host_tls.c and libssl are linked only by the -tls targets.
 # Plain binaries link libcrypto: c/host_ws.c computes
@@ -137,6 +137,9 @@ c/h2sem.o: c/generated/h2sem.c c/shim.h
 c/request.o: c/generated/request.c c/shim.h
 	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/request.c
 
+c/response.o: c/generated/response.c c/shim.h
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/response.c
+
 c/render.o: c/generated/render.c c/shim.h
 	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/render.c
 
@@ -230,6 +233,18 @@ REF_HOST = $(HOST_COMMON) c/step.o
 
 c/test_classify: c/test_classify.o c/request.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_classify.o c/request.o c/shim.o
+
+# HTTP/1.1 client response parser, framing, and chunked decoder
+# (priv/muro/http/response.muro). Pure functions of slices and words;
+# links c/render.o to verify interop with server-rendered responses.
+c/test_response: c/test_response.o c/response.o c/render.o c/shim.o
+	$(CC) $(LDFLAGS) -o $@ c/test_response.o c/response.o c/render.o c/shim.o
+
+c-response-check: c/test_response
+	if grep -nE "\\<(read|write|accept|accept4|kqueue|kevent|epoll_wait|epoll_ctl|poll|ppoll|fork|sendmsg|recvmsg|socket|connect|listen|bind|close|send|recv|clock_gettime|gmtime|gettimeofday|malloc|realloc|calloc)[[:space:]]*\\([^0-9]" c/generated/response.c; then \
+	  echo "c/generated/response.c calls the OS or allocates" >&2; exit 1; \
+	fi
+	./c/test_response
 
 c/test_conn: c/test_conn.o $(CORE)
 	$(CC) $(LDFLAGS) -o $@ c/test_conn.o $(CORE)
@@ -563,8 +578,9 @@ c-conformance: c/muro-hello c/muro-hello-ref
 c-conformance-ref: c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
 
-c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/muro-arena c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_gzip c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/test_delay_host c/test_delay_host_ref c/test_router
+c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_response c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/muro-arena c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_gzip c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/test_delay_host c/test_delay_host_ref c/test_router
 	./c/test_classify
+	$(MAKE) c-response-check
 	./c/test_h2
 	./c/test_h2c_decide
 	./c/test_router c/muro-hello
@@ -644,7 +660,7 @@ c-gzip-libdeflate:
 clean:
 	rm -f c/muro-hello-book c/muro-hello-book-tls
 	rm -rf fuzz/obj
-	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/muro-arena c/test_delay_host c/test_delay_host_ref c/test_router bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
+	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_response c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/muro-arena c/test_delay_host c/test_delay_host_ref c/test_router bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref fuzz/response_fuzz
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects stay under fuzz/obj/, not c/,
@@ -665,11 +681,14 @@ FUZZ_CFLAGS = -std=c11 -g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=unde
 FUZZ_COMMON = c/shim.c c/proto.c c/admit_glue.c c/host_render.c c/host_stream.c c/host_gzip.c c/conn.patched.c c/scan_cache.c c/step_memo.c c/view_memo.c c/memo_fill.c c/generated/session.c c/generated/admit.c c/generated/render.c
 FUZZ_SRCS = fuzz/step_fuzz.c c/step_book.c c/step_slice.patched.c c/step_slice_memo.c $(FUZZ_COMMON)
 FUZZ_REF_SRCS = fuzz/step_fuzz.c c/step.c $(FUZZ_COMMON)
+FUZZ_RESP_SRCS = fuzz/response_fuzz.c c/generated/response.c c/shim.c
 FUZZ_OBJDIR_BOOK = fuzz/obj/book
 FUZZ_OBJDIR_REF = fuzz/obj/ref
+FUZZ_OBJDIR_RESP = fuzz/obj/resp
 fuzz_obj = $(addprefix $(1)/,$(notdir $(2:.c=.o)))
 FUZZ_BOOK_OBJS = $(call fuzz_obj,$(FUZZ_OBJDIR_BOOK),$(FUZZ_SRCS))
 FUZZ_REF_OBJS = $(call fuzz_obj,$(FUZZ_OBJDIR_REF),$(FUZZ_REF_SRCS))
+FUZZ_RESP_OBJS = $(call fuzz_obj,$(FUZZ_OBJDIR_RESP),$(FUZZ_RESP_SRCS))
 
 define FUZZ_BOOK_RULE
 $(FUZZ_OBJDIR_BOOK)/$(notdir $(1:.c=.o)): $(1) | $(FUZZ_OBJDIR_BOOK)
@@ -683,7 +702,13 @@ $(FUZZ_OBJDIR_REF)/$(notdir $(1:.c=.o)): $(1) | $(FUZZ_OBJDIR_REF)
 endef
 $(foreach src,$(FUZZ_REF_SRCS),$(eval $(call FUZZ_REF_RULE,$(src))))
 
-$(FUZZ_OBJDIR_BOOK) $(FUZZ_OBJDIR_REF):
+define FUZZ_RESP_RULE
+$(FUZZ_OBJDIR_RESP)/$(notdir $(1:.c=.o)): $(1) | $(FUZZ_OBJDIR_RESP)
+	$$(FUZZ_CC) $$(FUZZ_CFLAGS) $$(DEPFLAGS) -c -o $$@ $$<
+endef
+$(foreach src,$(FUZZ_RESP_SRCS),$(eval $(call FUZZ_RESP_RULE,$(src))))
+
+$(FUZZ_OBJDIR_BOOK) $(FUZZ_OBJDIR_REF) $(FUZZ_OBJDIR_RESP):
 	mkdir -p $@
 
 fuzz/step_fuzz: $(FUZZ_BOOK_OBJS)
@@ -692,15 +717,26 @@ fuzz/step_fuzz: $(FUZZ_BOOK_OBJS)
 fuzz/step_fuzz_ref: $(FUZZ_REF_OBJS)
 	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -o $@ $(FUZZ_REF_OBJS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
-fuzz: fuzz/step_fuzz
+fuzz/response_fuzz: $(FUZZ_RESP_OBJS)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $(FUZZ_RESP_OBJS)
+
+fuzz: fuzz/step_fuzz fuzz/response_fuzz
 
 fuzz-ref: fuzz/step_fuzz_ref
 
-# Replay the seed corpus and fuzz for 45 seconds. Writes any
-# artifact under fuzz/work/, which is gitignored.
-fuzz-smoke: fuzz/step_fuzz
-	mkdir -p fuzz/work
+fuzz-response: fuzz/response_fuzz
+
+# Replay the response seed corpus and fuzz for 15 seconds.
+fuzz-response-smoke: fuzz/response_fuzz
+	mkdir -p fuzz/work/resp
+	./fuzz/response_fuzz -max_total_time=15 -timeout=5 -dict=fuzz/resp.dict -artifact_prefix=fuzz/work/ fuzz/work/resp fuzz/resp_corpus
+
+# Replay the seed corpora and fuzz. Writes any artifact under
+# fuzz/work/, which is gitignored.
+fuzz-smoke: fuzz/step_fuzz fuzz/response_fuzz
+	mkdir -p fuzz/work/resp
 	./fuzz/step_fuzz -max_total_time=45 -timeout=5 -dict=fuzz/http.dict -artifact_prefix=fuzz/work/ fuzz/corpus fuzz/crashes
+	./fuzz/response_fuzz -max_total_time=15 -timeout=5 -dict=fuzz/resp.dict -artifact_prefix=fuzz/work/ fuzz/work/resp fuzz/resp_corpus
 
 # The same smoke run on the reference step.
 fuzz-smoke-ref: fuzz/step_fuzz_ref

@@ -1,0 +1,2306 @@
+-- HTTP/1.1 client response parser, framing, and chunked decoder
+-- (RFC 9112 §4, §5, §6, §7.1; RFC 9110 §5.5, §5.6, §8.6, §15).
+--
+-- Pure functions over Slices, machine words, and unboxed records.
+-- Allocates 0 on every hot path (parseHead, header lookup, chunked
+-- stepping, body framing). Uses checked word arithmetic (addc/mulc)
+-- and strict single-pass validation with configurable limits on line
+-- length, total header bytes, and header field count.
+--
+-- Highlights:
+--   - Status line: HTTP/1.1 or HTTP/1.0, single SP, 3-digit status
+--     code (100..999), optional SP + reason-phrase (HTAB/SP/VCHAR/
+--     obs-text), CRLF required (bare LF and bare CR rejected).
+--   - Headers: 1*tchar field name before ':', no whitespace before
+--     ':', no obs-fold, field value HTAB/SP/VCHAR/obs-text only.
+--   - Framing (RFC 9112 §6.3): HEAD, 1xx, 204, 304, and 2xx CONNECT
+--     carry no body; Transfer-Encoding + Content-Length is always
+--     rejected; Transfer-Encoding on HTTP/1.0, 1xx, or 204 is
+--     rejected; non-zero Content-Length on 1xx or 204 is rejected
+--     (Content-Length: 0 on 204 is accepted for interop with
+--     render.muro); duplicate or non-1*DIGIT Content-Length is
+--     rejected; only single chunked Transfer-Encoding (no parameters)
+--     is accepted; otherwise Content-Length or close-delimited.
+--   - Persistence (RFC 9112 §9.3): close-delimited body, 101, 2xx
+--     CONNECT, Connection: close, or HTTP/1.0 without Connection:
+--     keep-alive forces close; Connection: close beats keep-alive.
+--   - Chunked body (RFC 9112 §7.1): incremental zero-allocation
+--     decoder with strict hex size (checked U64), RFC 9112 §7.1.1
+--     chunk-ext grammar, bounded chunk-size lines, bounded trailers,
+--     and O(1) data-span consumption.
+
+-- Public enums.
+
+data ReqKind : Type where
+  rkNormal : ReqKind
+  rkHead : ReqKind
+  rkConnect : ReqKind
+
+data RespVer : Type where
+  rvNone : RespVer
+  rv10 : RespVer
+  rv11 : RespVer
+
+data BodyMode : Type where
+  bmNone : BodyMode
+  bmLength : BodyMode
+  bmChunked : BodyMode
+  bmClose : BodyMode
+
+data Keep : Type where
+  kClose : Keep
+  kKeep : Keep
+
+data RespStatus : Type where
+  rsNeedMore : RespStatus
+  rsOk : RespStatus
+  rsErr : RespStatus
+
+data RespErr : Type where
+  reNone : RespErr
+  reBadLineEnd : RespErr
+  reLineTooLong : RespErr
+  reHeaderTooLarge : RespErr
+  reTooManyFields : RespErr
+  reBadStatusLine : RespErr
+  reBadFieldName : RespErr
+  reBadFieldVal : RespErr
+  reBadCl : RespErr
+  reBadTe : RespErr
+  reTeAndCl : RespErr
+  reUnsupportedTe : RespErr
+
+data ChunkStatus : Type where
+  ckNeedMore : ChunkStatus
+  ckData : ChunkStatus
+  ckDone : ChunkStatus
+  ckBad : ChunkStatus
+
+-- Unboxed records (passed by value in C, zero heap allocation).
+
+-- Result of parseHead / parseHeadDefault.
+-- st: 0 need-more, 1 ok, 2 err.
+-- err: 0..11 (RespErr word).
+-- ver: 0 none, 1 HTTP/1.0, 2 HTTP/1.1.
+-- code: 100..999 when ok, else 0.
+-- mode: 0 bmNone, 1 bmLength, 2 bmChunked, 3 bmClose.
+-- keep: 0 kClose, 1 kKeep.
+-- hend: header block byte length (offset of body start) when ok, else 0.
+-- cl: declared Content-Length when sawCL=1, else 0.
+-- sawCL: 1 if a Content-Length header was present, else 0.
+-- nfields: number of header fields parsed.
+unboxed data HeadRes : Type where
+  headRes : Π (+ st : U64) → Π (+ err : U64) → Π (+ ver : U64) → Π (+ code : U64) → Π (+ mode : U64) → Π (+ keep : U64) → Π (+ hend : U64) → Π (+ cl : U64) → Π (+ sawCL : U64) → Π (+ nfields : U64) → HeadRes
+
+-- Internal header-block scanner state.
+-- ph: 0 status line, 1 headers, 2 done, 3 error.
+-- fl bits:
+--   1   sawCL
+--   2   sawTE
+--   4   teChunked (saw chunked once)
+--   8   teOther   (saw non-chunked valid token)
+--   16  teLastChunked (most recent TE token was chunked)
+--   32  teBad     (bad TE syntax, param, or duplicate chunked)
+--   64  connClose (Connection had token "close")
+--   128 connKeep  (Connection had token "keep-alive")
+--   256 clNonZero (Content-Length was present and > 0)
+--   512 teAndCl   (both TE and CL present)
+unboxed data HScan : Type where
+  hscan : Π (+ ph : U64) → Π (+ err : U64) → Π (+ ls : U64) → Π (+ ver : U64) → Π (+ code : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ nfields : U64) → Π (+ hend : U64) → HScan
+
+-- Transfer-Encoding value scan state (per line, seeded from cross-line bits).
+-- ph: 0 before token, 1 inside token, 2 after token.
+-- fl: 1 bad, 2 other, 4 chunked, 8 chunked-twice, 16 needs-token, 32 last-was-chunked.
+unboxed data TeSt : Type where
+  teSt : Π (+ ph : U64) → Π (+ idx : U64) → Π (+ fl : U64) → TeSt
+
+-- Token-list scan state (Connection header).
+-- ph: 0 between tokens, 1 inside token.
+unboxed data TokSt : Type where
+  tokSt : Π (+ ph : U64) → Π (+ idx : U64) → Π (+ hit : U64) → TokSt
+
+-- Content-Length digit accumulator.
+unboxed data ClNum : Type where
+  clNum : Π (+ ok : U64) → Π (+ val : U64) → ClNum
+
+-- Header lookup fold state.
+-- ph: 0 status line, 1 header lines, 2 done.
+unboxed data HFind : Type where
+  hfind : Π (+ ph : U64) → Π (+ n : U64) → Π (+ ls : U64) → Π (+ a0 : U64) → Π (+ a1 : U64) → Π (+ hit : U64) → HFind
+
+-- Incremental chunked decoder state (RFC 9112 §7.1).
+-- ph: 0 chunk-size hex, 1 chunk-ext, 2 size LF, 3 chunk-data,
+--     4 data CR, 5 data LF, 6 trailer line, 7 trailer LF, 8 done, 9 bad.
+-- fl bits:
+--   4  last-chunk (size == 0)
+--   8  saw a size hex digit on this chunk-size line
+--   16 trailer line saw colon
+--   32 trailer line has at least one byte
+--   64 trailer line is blank (end of trailer section)
+unboxed data Ck : Type where
+  ck : Π (+ ph : U64) → Π (+ acc : U64) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ lineLen : U64) → Π (+ trBytes : U64) → Π (+ trFields : U64) → Ck
+
+-- Result of one incremental chunked step (chunkNext / chunkNextDefault).
+-- st: 0 ckNeedMore, 1 ckData, 2 ckDone, 3 ckBad.
+-- consumed: bytes consumed from input slice (0..sliceLen).
+-- dataOff / dataLen: decoded payload sub-slice inside input when st == 1.
+unboxed data ChunkStep : Type where
+  chunkStep : Π (+ st : U64) → Π (+ consumed : U64) → Π (+ dataOff : U64) → Π (+ dataLen : U64) → Π (+ next : Ck) → ChunkStep
+
+-- Result of single-pass chunkScan / chunkScanDefault.
+unboxed data ChunkScanRes : Type where
+  chunkScanRes : Π (+ st : U64) → Π (+ consumed : U64) → Π (+ total : U64) → ChunkScanRes
+
+-- Result of scanning a single chunk metadata line (size or trailer).
+unboxed data CkMeta : Type where
+  ckMeta : Π (+ st : Ck) → Π (+ used : U64) → Π (+ stop : U64) → CkMeta
+
+-- Word and boolean helpers.
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wfalse
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def isNil : run Π (+ a : U64) → WBool :=
+  λ (+ a : U64) → eqi a (toU64 0)
+
+def hasBit : run Π (+ f : U64) → Π (+ bit : U64) → WBool :=
+  λ (+ f : U64) → λ (+ bit : U64) → wnot (isNil (andi f bit))
+
+def setBit : run Π (+ f : U64) → Π (+ bit : U64) → U64 :=
+  λ (+ f : U64) → λ (+ bit : U64) → ori f bit
+
+def clrBit : run Π (+ f : U64) → Π (+ bit : U64) → U64 :=
+  λ (+ f : U64) → λ (+ bit : U64) → andi f (noti bit)
+
+def u8In : run Π (+ b : U8) → Π (+ lo : U8) → Π (+ hi : U8) → WBool :=
+  λ (+ b : U8) → λ (+ lo : U8) → λ (+ hi : U8) → wand (lei lo b) (lei b hi)
+
+def byteAt : run Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U8)
+      | wsome b => b
+      | wnone => toU8 0
+
+def byteIdx : run Π (+ s : Slice) → Π (+ rest : Slice) → U64 :=
+  λ (+ s : Slice) → λ (+ rest : Slice) →
+    subi (sliceLen s) (addi (sliceLen rest) (toU64 1))
+
+def minWord : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) →
+    match (lti a b) motive (λ _ → U64)
+      | wtrue => a
+      | wfalse => b
+
+-- Default limits (RFC 9112 §4/§5 bounded parsing).
+
+def defaultMaxLine : run U64 := toU64 8192
+def defaultMaxHeader : run U64 := toU64 16384
+def defaultMaxFields : run U64 := toU64 128
+
+-- Enum word conversions.
+
+def reqKindWord : run Π (+ rk : ReqKind) → U64 :=
+  λ (+ rk : ReqKind) →
+    match rk motive (λ _ → U64)
+      | rkNormal => toU64 0
+      | rkHead => toU64 1
+      | rkConnect => toU64 2
+
+def reqKindOf : run Π (+ w : U64) → ReqKind :=
+  λ (+ w : U64) →
+    match (same w (toU64 1)) motive (λ _ → ReqKind)
+      | wtrue => rkHead
+      | wfalse =>
+          (match (same w (toU64 2)) motive (λ _ → ReqKind)
+            | wtrue => rkConnect
+            | wfalse => rkNormal)
+
+def respVerWord : run Π (+ v : RespVer) → U64 :=
+  λ (+ v : RespVer) →
+    match v motive (λ _ → U64)
+      | rvNone => toU64 0
+      | rv10 => toU64 1
+      | rv11 => toU64 2
+
+def respVerOf : run Π (+ w : U64) → RespVer :=
+  λ (+ w : U64) →
+    match (same w (toU64 1)) motive (λ _ → RespVer)
+      | wtrue => rv10
+      | wfalse =>
+          (match (same w (toU64 2)) motive (λ _ → RespVer)
+            | wtrue => rv11
+            | wfalse => rvNone)
+
+def bodyModeWord : run Π (+ m : BodyMode) → U64 :=
+  λ (+ m : BodyMode) →
+    match m motive (λ _ → U64)
+      | bmNone => toU64 0
+      | bmLength => toU64 1
+      | bmChunked => toU64 2
+      | bmClose => toU64 3
+
+def bodyModeOfWord : run Π (+ w : U64) → BodyMode :=
+  λ (+ w : U64) →
+    match (same w (toU64 0)) motive (λ _ → BodyMode)
+      | wtrue => bmNone
+      | wfalse =>
+          (match (same w (toU64 1)) motive (λ _ → BodyMode)
+            | wtrue => bmLength
+            | wfalse =>
+                (match (same w (toU64 2)) motive (λ _ → BodyMode)
+                  | wtrue => bmChunked
+                  | wfalse => bmClose))
+
+def keepWord : run Π (+ k : Keep) → U64 :=
+  λ (+ k : Keep) →
+    match k motive (λ _ → U64)
+      | kClose => toU64 0
+      | kKeep => toU64 1
+
+def keepOfWord : run Π (+ w : U64) → Keep :=
+  λ (+ w : U64) →
+    match (same w (toU64 1)) motive (λ _ → Keep)
+      | wtrue => kKeep
+      | wfalse => kClose
+
+def respStatusWord : run Π (+ s : RespStatus) → U64 :=
+  λ (+ s : RespStatus) →
+    match s motive (λ _ → U64)
+      | rsNeedMore => toU64 0
+      | rsOk => toU64 1
+      | rsErr => toU64 2
+
+def respStatusOf : run Π (+ w : U64) → RespStatus :=
+  λ (+ w : U64) →
+    match (same w (toU64 1)) motive (λ _ → RespStatus)
+      | wtrue => rsOk
+      | wfalse =>
+          (match (same w (toU64 2)) motive (λ _ → RespStatus)
+            | wtrue => rsErr
+            | wfalse => rsNeedMore)
+
+def respErrWord : run Π (+ e : RespErr) → U64 :=
+  λ (+ e : RespErr) →
+    match e motive (λ _ → U64)
+      | reNone => toU64 0
+      | reBadLineEnd => toU64 1
+      | reLineTooLong => toU64 2
+      | reHeaderTooLarge => toU64 3
+      | reTooManyFields => toU64 4
+      | reBadStatusLine => toU64 5
+      | reBadFieldName => toU64 6
+      | reBadFieldVal => toU64 7
+      | reBadCl => toU64 8
+      | reBadTe => toU64 9
+      | reTeAndCl => toU64 10
+      | reUnsupportedTe => toU64 11
+
+def respErrOf : run Π (+ w : U64) → RespErr :=
+  λ (+ w : U64) →
+    match (same w (toU64 0)) motive (λ _ → RespErr)
+      | wtrue => reNone
+      | wfalse =>
+          (match (same w (toU64 1)) motive (λ _ → RespErr)
+            | wtrue => reBadLineEnd
+            | wfalse =>
+                (match (same w (toU64 2)) motive (λ _ → RespErr)
+                  | wtrue => reLineTooLong
+                  | wfalse =>
+                      (match (same w (toU64 3)) motive (λ _ → RespErr)
+                        | wtrue => reHeaderTooLarge
+                        | wfalse =>
+                            (match (same w (toU64 4)) motive (λ _ → RespErr)
+                              | wtrue => reTooManyFields
+                              | wfalse =>
+                                  (match (same w (toU64 5)) motive (λ _ → RespErr)
+                                    | wtrue => reBadStatusLine
+                                    | wfalse =>
+                                        (match (same w (toU64 6)) motive (λ _ → RespErr)
+                                          | wtrue => reBadFieldName
+                                          | wfalse =>
+                                              (match (same w (toU64 7)) motive (λ _ → RespErr)
+                                                | wtrue => reBadFieldVal
+                                                | wfalse =>
+                                                    (match (same w (toU64 8)) motive (λ _ → RespErr)
+                                                      | wtrue => reBadCl
+                                                      | wfalse =>
+                                                          (match (same w (toU64 9)) motive (λ _ → RespErr)
+                                                            | wtrue => reBadTe
+                                                            | wfalse =>
+                                                                (match (same w (toU64 10)) motive (λ _ → RespErr)
+                                                                  | wtrue => reTeAndCl
+                                                                  | wfalse => reUnsupportedTe))))))))))
+
+def chunkStatusWord : run Π (+ s : ChunkStatus) → U64 :=
+  λ (+ s : ChunkStatus) →
+    match s motive (λ _ → U64)
+      | ckNeedMore => toU64 0
+      | ckData => toU64 1
+      | ckDone => toU64 2
+      | ckBad => toU64 3
+
+def chunkStatusOf : run Π (+ w : U64) → ChunkStatus :=
+  λ (+ w : U64) →
+    match (same w (toU64 0)) motive (λ _ → ChunkStatus)
+      | wtrue => ckNeedMore
+      | wfalse =>
+          (match (same w (toU64 1)) motive (λ _ → ChunkStatus)
+            | wtrue => ckData
+            | wfalse =>
+                (match (same w (toU64 2)) motive (λ _ → ChunkStatus)
+                  | wtrue => ckDone
+                  | wfalse => ckBad))
+
+-- Character classes (RFC 9110 §5.5, §5.6.2; RFC 9112 §4, §7.1).
+
+def isDigit : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → u8In b (toU8 48) (toU8 57)
+
+def isAlpha : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (u8In b (toU8 65) (toU8 90)) (u8In b (toU8 97) (toU8 122))
+
+def lower : run Π (+ b : U8) → U8 :=
+  λ (+ b : U8) →
+    match (u8In b (toU8 65) (toU8 90)) motive (λ _ → U8)
+      | wtrue => addi b (toU8 32)
+      | wfalse => b
+
+def isOws : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (eqi b (toU8 32)) (eqi b (toU8 9))
+
+def isCtl : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (eqi b (toU8 127)) (lti b (toU8 32))
+
+-- Field value and reason-phrase octet: HTAB / SP / VCHAR / obs-text.
+-- Excludes all CTL (including NUL, CR, LF, DEL).
+def isValOct : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (wnot (isCtl b)) (eqi b (toU8 9))
+
+-- RFC 9110 §5.6.2 tchar marks besides ALPHA and DIGIT.
+def isMark : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) →
+    wor (eqi b (toU8 33))
+      (wor (eqi b (toU8 35))
+        (wor (eqi b (toU8 36))
+          (wor (eqi b (toU8 37))
+            (wor (eqi b (toU8 38))
+              (wor (eqi b (toU8 39))
+                (wor (eqi b (toU8 42))
+                  (wor (eqi b (toU8 43))
+                    (wor (eqi b (toU8 45))
+                      (wor (eqi b (toU8 46))
+                        (wor (eqi b (toU8 94))
+                          (wor (eqi b (toU8 95))
+                            (wor (eqi b (toU8 96))
+                              (wor (eqi b (toU8 124))
+                                (eqi b (toU8 126)))))))))))))))
+
+def isTchar : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (wor (isAlpha b) (isDigit b)) (isMark b)
+
+def hexVal : run Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (isDigit b) motive (λ _ → U64)
+      | wtrue => asU64 (subi b (toU8 48))
+      | wfalse =>
+          (match (u8In (lower b) (toU8 97) (toU8 102)) motive (λ _ → U64)
+            | wtrue => asU64 (subi (lower b) (toU8 87))
+            | wfalse => toU64 16)
+
+def isHex : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → lti (hexVal b) (toU64 16)
+
+-- RFC 9110 §5.6.4 qdtext and quoted-pair octets (for chunk-ext).
+def isQdtext : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) →
+    wor (eqi b (toU8 9))
+      (wor (eqi b (toU8 32))
+        (wor (eqi b (toU8 33))
+          (wor (u8In b (toU8 35) (toU8 91))
+            (wor (u8In b (toU8 93) (toU8 126))
+              (lei (toU8 128) b)))))
+
+def isQpair : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) →
+    wor (eqi b (toU8 9))
+      (wor (eqi b (toU8 32))
+        (wor (u8In b (toU8 33) (toU8 126))
+          (lei (toU8 128) b)))
+
+-- Slice predicates and trimming (zero allocation).
+
+def stopBit : run U64 := toU64 9223372036854775808
+
+def clsStep : run Π (+ ok : WBool) → Π (+ acc : U64) → U64 :=
+  λ (+ ok : WBool) → λ (+ acc : U64) →
+    match (isNil (andi acc stopBit)) motive (λ _ → U64)
+      | wtrue =>
+          (match ok motive (λ _ → U64)
+            | wtrue => addi acc (toU64 1)
+            | wfalse => ori acc stopBit)
+      | wfalse => acc
+
+def allTchar : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand (wnot (isNil (sliceLen s)))
+      (same
+        (andi
+          (sliceFold U64 (toU64 0)
+            (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → clsStep (isTchar b) acc)
+            s)
+          (noti stopBit))
+        (sliceLen s))
+
+def allValOct : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    same
+      (andi
+        (sliceFold U64 (toU64 0)
+          (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → clsStep (isValOct b) acc)
+          s)
+        (noti stopBit))
+      (sliceLen s)
+
+def hasByte : run Π (+ s : Slice) → Π (+ want : U8) → WBool :=
+  λ (+ s : Slice) → λ (+ want : U8) →
+    lti (sliceLen (sliceUntil s want)) (sliceLen s)
+
+def nameEqStep : run Π (s : Slice) → Π (w : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (s : Slice) → λ (w : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ acc : U64) →
+    match (isNil acc) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi (lower b) (lower (byteAt w (byteIdx s r)))) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+      | wfalse => acc
+
+def nameEq : run Π (+ s : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ w : Slice) →
+    match (same (sliceLen s) (sliceLen w)) motive (λ _ → WBool)
+      | wtrue =>
+          isNil
+            (sliceFold U64 (toU64 0)
+              (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → nameEqStep s w b r acc)
+              s)
+      | wfalse => wfalse
+
+def leadOwsSlow : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    andi
+      (sliceFold U64 (toU64 0)
+        (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → clsStep (isOws b) acc)
+        s)
+      (noti stopBit)
+
+def leadOws : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (sliceGet s (toU64 0)) motive (λ _ → U64)
+      | wsome b0 =>
+          (match (isOws b0) motive (λ _ → U64)
+            | wtrue =>
+                (match (sliceGet s (toU64 1)) motive (λ _ → U64)
+                  | wsome b1 =>
+                      (match (isOws b1) motive (λ _ → U64)
+                        | wtrue => addi (toU64 2) (leadOwsSlow (slice s (toU64 2) (subi (sliceLen s) (toU64 2))))
+                        | wfalse => toU64 1)
+                  | wnone => toU64 1)
+            | wfalse => toU64 0)
+      | wnone => toU64 0
+
+def trailOwsSlow : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    sliceFold U64 (toU64 0)
+      (λ (b : U8) → λ (r : Slice) → λ (acc : U64) →
+        match (isOws b) motive (λ _ → U64)
+          | wtrue => acc
+          | wfalse => addi (byteIdx s r) (toU64 1))
+      s
+
+def trailOws : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (isNil (sliceLen s)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (sliceGet s (subi (sliceLen s) (toU64 1))) motive (λ _ → U64)
+            | wsome b =>
+                (match (isOws b) motive (λ _ → U64)
+                  | wtrue => trailOwsSlow s
+                  | wfalse => sliceLen s)
+            | wnone => toU64 0)
+
+def trimOwsFrom : run Π (+ s : Slice) → Π (+ l : U64) → Slice :=
+  λ (+ s : Slice) → λ (+ l : U64) →
+    slice s l (trailOws (slice s l (subi (sliceLen s) l)))
+
+def trimOws : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) → trimOwsFrom s (leadOws s)
+
+-- Framing predicates (RFC 9112 §6.3, §9.3).
+
+def isInformational : run Π (+ code : U64) → WBool :=
+  λ (+ code : U64) → wand (lei (toU64 100) code) (lei code (toU64 199))
+
+def isSuccess2xx : run Π (+ code : U64) → WBool :=
+  λ (+ code : U64) → wand (lei (toU64 200) code) (lei code (toU64 299))
+
+-- Responses that never carry a message body (RFC 9112 §6.3 rules 1-2):
+-- HEAD, 1xx, 204, 304, and 2xx to CONNECT.
+def isNoBody : run Π (+ rk : ReqKind) → Π (+ code : U64) → WBool :=
+  λ (+ rk : ReqKind) → λ (+ code : U64) →
+    match rk motive (λ _ → WBool)
+      | rkNormal =>
+          wor (isInformational code) (wor (same code (toU64 204)) (same code (toU64 304)))
+      | rkHead => wtrue
+      | rkConnect =>
+          wor (isSuccess2xx code)
+            (wor (isInformational code) (wor (same code (toU64 204)) (same code (toU64 304))))
+
+-- Pure body framing mode decision for a validated header block.
+def bodyModeOf : run Π (+ rk : ReqKind) → Π (+ code : U64) → Π (+ sawTE : WBool) → Π (+ sawCL : WBool) → BodyMode :=
+  λ (+ rk : ReqKind) → λ (+ code : U64) → λ (+ sawTE : WBool) → λ (+ sawCL : WBool) →
+    match (isNoBody rk code) motive (λ _ → BodyMode)
+      | wtrue => bmNone
+      | wfalse =>
+          (match sawTE motive (λ _ → BodyMode)
+            | wtrue => bmChunked
+            | wfalse =>
+                (match sawCL motive (λ _ → BodyMode)
+                  | wtrue => bmLength
+                  | wfalse => bmClose))
+
+-- Pure connection persistence decision (RFC 9112 §9.3).
+-- A close-delimited body, 101 Switching Protocols, 2xx CONNECT tunnel,
+-- or Connection: close always closes. Otherwise HTTP/1.1 keeps unless
+-- closed, and HTTP/1.0 keeps only when Connection: keep-alive was sent.
+def keepOf : run Π (+ rk : ReqKind) → Π (+ ver : RespVer) → Π (+ code : U64) → Π (+ mode : BodyMode) → Π (+ connClose : WBool) → Π (+ connKeep : WBool) → Keep :=
+  λ (+ rk : ReqKind) → λ (+ ver : RespVer) → λ (+ code : U64) → λ (+ mode : BodyMode) → λ (+ connClose : WBool) → λ (+ connKeep : WBool) →
+    match mode motive (λ _ → Keep)
+      | bmNone =>
+          (match (wor (same code (toU64 101)) (wand (same (reqKindWord rk) (toU64 2)) (isSuccess2xx code))) motive (λ _ → Keep)
+            | wtrue => kClose
+            | wfalse =>
+                (match connClose motive (λ _ → Keep)
+                  | wtrue => kClose
+                  | wfalse =>
+                      (match ver motive (λ _ → Keep)
+                        | rvNone => kClose
+                        | rv10 =>
+                            (match connKeep motive (λ _ → Keep)
+                              | wtrue => kKeep
+                              | wfalse => kClose)
+                        | rv11 => kKeep)))
+      | bmLength =>
+          (match connClose motive (λ _ → Keep)
+            | wtrue => kClose
+            | wfalse =>
+                (match ver motive (λ _ → Keep)
+                  | rvNone => kClose
+                  | rv10 =>
+                      (match connKeep motive (λ _ → Keep)
+                        | wtrue => kKeep
+                        | wfalse => kClose)
+                  | rv11 => kKeep))
+      | bmChunked =>
+          (match connClose motive (λ _ → Keep)
+            | wtrue => kClose
+            | wfalse =>
+                (match ver motive (λ _ → Keep)
+                  | rvNone => kClose
+                  | rv10 =>
+                      (match connKeep motive (λ _ → Keep)
+                        | wtrue => kKeep
+                        | wfalse => kClose)
+                  | rv11 => kKeep))
+      | bmClose => kClose
+
+-- Status-line parsing (RFC 9112 §4):
+--   status-line = HTTP-version SP status-code [ SP [ reason-phrase ] ]
+--   HTTP-version = "HTTP/1.1" / "HTTP/1.0"
+--   status-code = 3DIGIT, 100..999
+--   reason-phrase = *( HTAB / SP / VCHAR / obs-text )
+
+def statusVerWord : run Π (+ line : Slice) → U64 :=
+  λ (+ line : Slice) →
+    match (lti (sliceLen line) (toU64 12)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (sliceEq (slice line (toU64 0) (toU64 8)) b"HTTP/1.1") motive (λ _ → U64)
+            | wtrue => toU64 2
+            | wfalse =>
+                (match (sliceEq (slice line (toU64 0) (toU64 8)) b"HTTP/1.0") motive (λ _ → U64)
+                  | wtrue => toU64 1
+                  | wfalse => toU64 0))
+
+def statusCodeOf : run Π (+ line : Slice) → U64 :=
+  λ (+ line : Slice) →
+    match (lti (sliceLen line) (toU64 12)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (wand (eqi (byteAt line (toU64 8)) (toU8 32))
+                   (wand (u8In (byteAt line (toU64 9)) (toU8 49) (toU8 57))
+                     (wand (isDigit (byteAt line (toU64 10)))
+                       (isDigit (byteAt line (toU64 11)))))) motive (λ _ → U64)
+            | wtrue =>
+                addi
+                  (addi
+                    (muli (asU64 (subi (byteAt line (toU64 9)) (toU8 48))) (toU64 100))
+                    (muli (asU64 (subi (byteAt line (toU64 10)) (toU8 48))) (toU64 10)))
+                  (asU64 (subi (byteAt line (toU64 11)) (toU8 48)))
+            | wfalse => toU64 0)
+
+def statusTailOk : run Π (+ line : Slice) → WBool :=
+  λ (+ line : Slice) →
+    match (same (sliceLen line) (toU64 12)) motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse =>
+          (match (eqi (byteAt line (toU64 12)) (toU8 32)) motive (λ _ → WBool)
+            | wtrue => allValOct (slice line (toU64 13) (subi (sliceLen line) (toU64 13)))
+            | wfalse => wfalse)
+
+-- Content-Length parsing: strict 1*DIGIT, checked U64 (0..2^64-1).
+
+def clPush : run Π (+ acc : ClNum) → Π (+ b : U8) → ClNum :=
+  λ (+ acc : ClNum) → λ (+ b : U8) →
+    match acc motive (λ _ → ClNum)
+      | clNum ok val =>
+          (match (wand (wnot (isNil ok)) (isDigit b)) motive (λ _ → ClNum)
+            | wtrue =>
+                (match (mulc val (toU64 10)) motive (λ _ → ClNum)
+                  | wsome t =>
+                      (match (addc t (asU64 (subi b (toU8 48)))) motive (λ _ → ClNum)
+                        | wsome u => clNum (toU64 1) u
+                        | wnone => clNum (toU64 0) (toU64 0))
+                  | wnone => clNum (toU64 0) (toU64 0))
+            | wfalse => clNum (toU64 0) (toU64 0))
+
+def parseClNum : run Π (+ v : Slice) → ClNum :=
+  λ (+ v : Slice) →
+    match (isNil (sliceLen v)) motive (λ _ → ClNum)
+      | wtrue => clNum (toU64 0) (toU64 0)
+      | wfalse =>
+          sliceFold ClNum (clNum (toU64 1) (toU64 0))
+            (λ (b : U8) → λ (_r : Slice) → λ (acc : ClNum) → clPush acc b)
+            v
+
+-- Connection token-list matching (RFC 9110 §5.6.1, §7.6.1).
+
+def tokSep : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (isOws b) (eqi b (toU8 44))
+
+def tokPast : run Π (+ w : Slice) → U64 :=
+  λ (+ w : Slice) → addi (sliceLen w) (toU64 1)
+
+def tokAdv : run Π (+ w : Slice) → Π (+ idx : U64) → Π (+ b : U8) → U64 :=
+  λ (+ w : Slice) → λ (+ idx : U64) → λ (+ b : U8) →
+    match (same idx (tokPast w)) motive (λ _ → U64)
+      | wtrue => idx
+      | wfalse =>
+          (match (lti idx (sliceLen w)) motive (λ _ → U64)
+            | wtrue =>
+                (match (eqi (lower b) (lower (byteAt w idx))) motive (λ _ → U64)
+                  | wtrue => addi idx (toU64 1)
+                  | wfalse => tokPast w)
+            | wfalse => tokPast w)
+
+def tokMark : run Π (+ w : Slice) → Π (+ idx : U64) → Π (+ hit : U64) → U64 :=
+  λ (+ w : Slice) → λ (+ idx : U64) → λ (+ hit : U64) →
+    match (same hit (toU64 1)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (same idx (sliceLen w)) motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse => toU64 0)
+
+def tokStep : run Π (+ w : Slice) → Π (+ st : TokSt) → Π (+ b : U8) → TokSt :=
+  λ (+ w : Slice) → λ (+ st : TokSt) → λ (+ b : U8) →
+    match st motive (λ _ → TokSt)
+      | tokSt ph idx hit =>
+          (match (same hit (toU64 1)) motive (λ _ → TokSt)
+            | wtrue => st
+            | wfalse =>
+                (match (tokSep b) motive (λ _ → TokSt)
+                  | wtrue =>
+                      (match (same ph (toU64 1)) motive (λ _ → TokSt)
+                        | wtrue => tokSt (toU64 0) (toU64 0) (tokMark w idx hit)
+                        | wfalse => tokSt (toU64 0) (toU64 0) hit)
+                  | wfalse =>
+                      (match (isNil ph) motive (λ _ → TokSt)
+                        | wtrue => tokSt (toU64 1) (tokAdv w (toU64 0) b) hit
+                        | wfalse => tokSt (toU64 1) (tokAdv w idx b) hit)))
+
+def tokDone : run Π (+ w : Slice) → Π (+ st : TokSt) → WBool :=
+  λ (+ w : Slice) → λ (+ st : TokSt) →
+    match st motive (λ _ → WBool)
+      | tokSt ph idx hit =>
+          (match (same ph (toU64 1)) motive (λ _ → WBool)
+            | wtrue => same (tokMark w idx hit) (toU64 1)
+            | wfalse => same hit (toU64 1))
+
+def hasToken : run Π (+ s : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ w : Slice) →
+    match (isNil (sliceLen w)) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse =>
+          (match (nameEq s w) motive (λ _ → WBool)
+            | wtrue => wtrue
+            | wfalse =>
+                tokDone w
+                  (sliceFold TokSt (tokSt (toU64 0) (toU64 0) (toU64 0))
+                    (λ (b : U8) → λ (_r : Slice) → λ (st : TokSt) → tokStep w st b)
+                    s))
+
+-- Transfer-Encoding parsing (RFC 9112 §6.1).
+-- Strictly rejects empty elements, parameters (';'), non-tchar bytes,
+-- duplicate 'chunked', and 'chunked' followed by another coding.
+-- Accumulates across multiple Transfer-Encoding header lines.
+
+def chunkedOct : run Π (+ i : U64) → U8 :=
+  λ (+ i : U64) →
+    match (same i (toU64 0)) motive (λ _ → U8)
+      | wtrue => toU8 99
+      | wfalse =>
+          (match (same i (toU64 1)) motive (λ _ → U8)
+            | wtrue => toU8 104
+            | wfalse =>
+                (match (same i (toU64 2)) motive (λ _ → U8)
+                  | wtrue => toU8 117
+                  | wfalse =>
+                      (match (same i (toU64 3)) motive (λ _ → U8)
+                        | wtrue => toU8 110
+                        | wfalse =>
+                            (match (same i (toU64 4)) motive (λ _ → U8)
+                              | wtrue => toU8 107
+                              | wfalse =>
+                                  (match (same i (toU64 5)) motive (λ _ → U8)
+                                    | wtrue => toU8 101
+                                    | wfalse =>
+                                        (match (same i (toU64 6)) motive (λ _ → U8)
+                                          | wtrue => toU8 100
+                                          | wfalse => toU8 0))))))
+
+def teChar : run Π (+ idx : U64) → Π (+ b : U8) → U64 :=
+  λ (+ idx : U64) → λ (+ b : U8) →
+    match (same idx (toU64 8)) motive (λ _ → U64)
+      | wtrue => toU64 8
+      | wfalse =>
+          (match (eqi (lower b) (chunkedOct idx)) motive (λ _ → U64)
+            | wtrue => addi idx (toU64 1)
+            | wfalse => toU64 8)
+
+def teClose : run Π (+ st : TeSt) → TeSt :=
+  λ (+ st : TeSt) →
+    match st motive (λ _ → TeSt)
+      | teSt _ph idx fl =>
+          (match (hasBit fl (toU64 1)) motive (λ _ → TeSt)
+            | wtrue => st
+            | wfalse =>
+                (match (same idx (toU64 7)) motive (λ _ → TeSt)
+                  | wtrue =>
+                      (match (hasBit fl (toU64 4)) motive (λ _ → TeSt)
+                        | wtrue => teSt (toU64 2) idx (clrBit (setBit (setBit fl (toU64 8)) (toU64 32)) (toU64 16))
+                        | wfalse => teSt (toU64 2) idx (clrBit (setBit (setBit fl (toU64 4)) (toU64 32)) (toU64 16)))
+                  | wfalse =>
+                      (match (isNil idx) motive (λ _ → TeSt)
+                        | wtrue => teSt (toU64 2) idx (setBit fl (toU64 1))
+                        | wfalse => teSt (toU64 2) idx (clrBit (clrBit (setBit fl (toU64 2)) (toU64 16)) (toU64 32)))))
+
+def teComma : run Π (+ st : TeSt) → TeSt :=
+  λ (+ st : TeSt) →
+    match st motive (λ _ → TeSt)
+      | teSt _ph _idx fl =>
+          (match (hasBit fl (toU64 1)) motive (λ _ → TeSt)
+            | wtrue => st
+            | wfalse => teSt (toU64 0) (toU64 0) (setBit fl (toU64 16)))
+
+def teBefore : run Π (+ fl : U64) → Π (+ b : U8) → TeSt :=
+  λ (+ fl : U64) → λ (+ b : U8) →
+    match (isOws b) motive (λ _ → TeSt)
+      | wtrue => teSt (toU64 0) (toU64 0) fl
+      | wfalse =>
+          (match (eqi b (toU8 44)) motive (λ _ → TeSt)
+            | wtrue => teSt (toU64 0) (toU64 0) (setBit fl (toU64 1))
+            | wfalse =>
+                (match (isTchar b) motive (λ _ → TeSt)
+                  | wtrue => teSt (toU64 1) (teChar (toU64 0) b) (clrBit fl (toU64 16))
+                  | wfalse => teSt (toU64 0) (toU64 0) (setBit fl (toU64 1))))
+
+def teInside : run Π (+ idx : U64) → Π (+ fl : U64) → Π (+ b : U8) → TeSt :=
+  λ (+ idx : U64) → λ (+ fl : U64) → λ (+ b : U8) →
+    match (isOws b) motive (λ _ → TeSt)
+      | wtrue => teClose (teSt (toU64 1) idx fl)
+      | wfalse =>
+          (match (eqi b (toU8 44)) motive (λ _ → TeSt)
+            | wtrue => teComma (teClose (teSt (toU64 1) idx fl))
+            | wfalse =>
+                (match (isTchar b) motive (λ _ → TeSt)
+                  | wtrue => teSt (toU64 1) (teChar idx b) fl
+                  | wfalse => teSt (toU64 1) idx (setBit fl (toU64 1))))
+
+def teAfter : run Π (+ fl : U64) → Π (+ b : U8) → TeSt :=
+  λ (+ fl : U64) → λ (+ b : U8) →
+    match (isOws b) motive (λ _ → TeSt)
+      | wtrue => teSt (toU64 2) (toU64 0) fl
+      | wfalse =>
+          (match (eqi b (toU8 44)) motive (λ _ → TeSt)
+            | wtrue => teSt (toU64 0) (toU64 0) (setBit fl (toU64 16))
+            | wfalse => teSt (toU64 2) (toU64 0) (setBit fl (toU64 1)))
+
+def teByte : run Π (+ st : TeSt) → Π (+ b : U8) → TeSt :=
+  λ (+ st : TeSt) → λ (+ b : U8) →
+    match st motive (λ _ → TeSt)
+      | teSt ph idx fl =>
+          (match (hasBit fl (toU64 1)) motive (λ _ → TeSt)
+            | wtrue => st
+            | wfalse =>
+                (match (isNil ph) motive (λ _ → TeSt)
+                  | wtrue => teBefore fl b
+                  | wfalse =>
+                      (match (same ph (toU64 1)) motive (λ _ → TeSt)
+                        | wtrue => teInside idx fl b
+                        | wfalse => teAfter fl b)))
+
+def teFinish : run Π (+ st : TeSt) → TeSt :=
+  λ (+ st : TeSt) →
+    match st motive (λ _ → TeSt)
+      | teSt ph idx fl =>
+          (match (same ph (toU64 1)) motive (λ _ → TeSt)
+            | wtrue => teClose (teSt ph idx fl)
+            | wfalse =>
+                (match (isNil ph) motive (λ _ → TeSt)
+                  | wtrue => teSt ph idx (setBit fl (toU64 1))
+                  | wfalse => st))
+
+def teScanLine : run Π (+ seed : U64) → Π (+ v : Slice) → U64 :=
+  λ (+ seed : U64) → λ (+ v : Slice) →
+    match (teFinish (sliceFold TeSt (teSt (toU64 0) (toU64 0) seed)
+            (λ (b : U8) → λ (_r : Slice) → λ (st : TeSt) → teByte st b)
+            v)) motive (λ _ → U64)
+      | teSt _ph _idx fl => fl
+
+-- Seed the TE line parser with prior Transfer-Encoding state bits from HScan.fl.
+-- HScan.fl: 4 teChunked, 8 teOther, 16 teLastChunked, 32 teBad.
+-- TeSt.fl:  1 bad, 2 other, 4 chunked, 8 chunked-twice, 32 last-was-chunked.
+def teSeedFrom : run Π (+ fl : U64) → U64 :=
+  λ (+ fl : U64) →
+    ori
+      (ori
+        (match (hasBit fl (toU64 32)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0)
+        (match (hasBit fl (toU64 8)) motive (λ _ → U64) | wtrue => toU64 2 | wfalse => toU64 0))
+      (ori
+        (match (hasBit fl (toU64 4)) motive (λ _ → U64) | wtrue => toU64 4 | wfalse => toU64 0)
+        (match (hasBit fl (toU64 16)) motive (λ _ → U64) | wtrue => toU64 32 | wfalse => toU64 0))
+
+def teMergeToFl : run Π (+ fl : U64) → Π (+ tfl : U64) → U64 :=
+  λ (+ fl : U64) → λ (+ tfl : U64) →
+    ori
+      (clrBit (setBit fl (toU64 2)) (toU64 60))
+      (ori
+        (ori
+          (match (hasBit tfl (toU64 4)) motive (λ _ → U64) | wtrue => toU64 4 | wfalse => toU64 0)
+          (match (hasBit tfl (toU64 2)) motive (λ _ → U64) | wtrue => toU64 8 | wfalse => toU64 0))
+        (ori
+          (match (hasBit tfl (toU64 32)) motive (λ _ → U64) | wtrue => toU64 16 | wfalse => toU64 0)
+          (match (wor (hasBit tfl (toU64 1)) (hasBit tfl (toU64 8))) motive (λ _ → U64)
+            | wtrue => toU64 32
+            | wfalse => toU64 0)))
+
+-- Header block scanner (single pass over bytes up to CRLF CRLF).
+
+def hsStart : run HScan :=
+  hscan (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def hsErr : run Π (+ e : RespErr) → Π (+ ls : U64) → Π (+ nfields : U64) → HScan :=
+  λ (+ e : RespErr) → λ (+ ls : U64) → λ (+ nfields : U64) →
+    hscan (toU64 3) (respErrWord e) ls (toU64 0) (toU64 0) (toU64 0) (toU64 0) nfields (toU64 0)
+
+def hsApplyCl : run Π (+ lsNext : U64) → Π (+ ver : U64) → Π (+ code : U64) → Π (+ fl : U64) → Π (+ nfields : U64) → Π (+ rawVal : Slice) → HScan :=
+  λ (+ lsNext : U64) → λ (+ ver : U64) → λ (+ code : U64) → λ (+ fl : U64) → λ (+ nfields : U64) → λ (+ rawVal : Slice) →
+    match (hasBit fl (toU64 1)) motive (λ _ → HScan)
+      | wtrue => hsErr reBadCl lsNext nfields
+      | wfalse =>
+          (match (parseClNum (trimOws rawVal)) motive (λ _ → HScan)
+            | clNum ok val =>
+                (match (isNil ok) motive (λ _ → HScan)
+                  | wtrue => hsErr reBadCl lsNext nfields
+                  | wfalse =>
+                      (match (hasBit fl (toU64 2)) motive (λ _ → HScan)
+                        | wtrue => hsErr reTeAndCl lsNext nfields
+                        | wfalse =>
+                            hscan (toU64 1) (toU64 0) lsNext ver code
+                              (match (isNil val) motive (λ _ → U64)
+                                | wtrue => setBit fl (toU64 1)
+                                | wfalse => setBit (setBit fl (toU64 1)) (toU64 256))
+                              val nfields (toU64 0))))
+
+def hsApplyTe : run Π (+ lsNext : U64) → Π (+ ver : U64) → Π (+ code : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ nfields : U64) → Π (+ rawVal : Slice) → HScan :=
+  λ (+ lsNext : U64) → λ (+ ver : U64) → λ (+ code : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ nfields : U64) → λ (+ rawVal : Slice) →
+    match (hasBit fl (toU64 1)) motive (λ _ → HScan)
+      | wtrue => hsErr reTeAndCl lsNext nfields
+      | wfalse =>
+          (match (same ver (toU64 1)) motive (λ _ → HScan)
+            | wtrue => hsErr reBadTe lsNext nfields
+            | wfalse =>
+                hscan (toU64 1) (toU64 0) lsNext ver code
+                  (teMergeToFl fl (teScanLine (teSeedFrom fl) (trimOws rawVal)))
+                  cl nfields (toU64 0))
+
+def hsApplyConn : run Π (+ fl : U64) → Π (+ v : Slice) → U64 :=
+  λ (+ fl : U64) → λ (+ v : Slice) →
+    ori
+      (match (hasToken v b"close") motive (λ _ → U64) | wtrue => setBit fl (toU64 64) | wfalse => fl)
+      (match (hasToken v b"keep-alive") motive (λ _ → U64) | wtrue => toU64 128 | wfalse => toU64 0)
+
+def hsField : run Π (+ lsNext : U64) → Π (+ ver : U64) → Π (+ code : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ nfields : U64) → Π (+ nm : Slice) → Π (+ rawVal : Slice) → HScan :=
+  λ (+ lsNext : U64) → λ (+ ver : U64) → λ (+ code : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ nfields : U64) → λ (+ nm : Slice) → λ (+ rawVal : Slice) →
+    match (allTchar nm) motive (λ _ → HScan)
+      | wtrue =>
+          (match (allValOct rawVal) motive (λ _ → HScan)
+            | wtrue =>
+                (match (nameEq nm b"content-length") motive (λ _ → HScan)
+                  | wtrue => hsApplyCl lsNext ver code fl nfields rawVal
+                  | wfalse =>
+                      (match (nameEq nm b"transfer-encoding") motive (λ _ → HScan)
+                        | wtrue => hsApplyTe lsNext ver code fl cl nfields rawVal
+                        | wfalse =>
+                            (match (nameEq nm b"connection") motive (λ _ → HScan)
+                              | wtrue => hscan (toU64 1) (toU64 0) lsNext ver code (hsApplyConn fl (trimOws rawVal)) cl nfields (toU64 0)
+                              | wfalse => hscan (toU64 1) (toU64 0) lsNext ver code fl cl nfields (toU64 0))))
+            | wfalse => hsErr reBadFieldVal lsNext nfields)
+      | wfalse => hsErr reBadFieldName lsNext nfields
+
+def hsHeaderLine : run Π (+ line : Slice) → Π (+ colOff : U64) → Π (+ lsNext : U64) → Π (+ ver : U64) → Π (+ code : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ nfields : U64) → HScan :=
+  λ (+ line : Slice) → λ (+ colOff : U64) → λ (+ lsNext : U64) → λ (+ ver : U64) → λ (+ code : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ nfields : U64) →
+    match (same colOff (sliceLen line)) motive (λ _ → HScan)
+      | wtrue => hsErr reBadFieldName lsNext nfields
+      | wfalse =>
+          hsField lsNext ver code fl cl nfields
+            (slice line (toU64 0) colOff)
+            (slice line (addi colOff (toU64 1)) (subi (subi (sliceLen line) colOff) (toU64 1)))
+
+def hsStatusLine : run Π (+ line : Slice) → Π (+ lsNext : U64) → HScan :=
+  λ (+ line : Slice) → λ (+ lsNext : U64) →
+    match (wand (wnot (isNil (statusVerWord line)))
+             (wand (wnot (isNil (statusCodeOf line))) (statusTailOk line))) motive (λ _ → HScan)
+      | wtrue => hscan (toU64 1) (toU64 0) lsNext (statusVerWord line) (statusCodeOf line) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+      | wfalse => hsErr reBadStatusLine lsNext (toU64 0)
+
+-- Called on each '\n' at index i in buf while ph is 0 or 1.
+def hsOnLfBody : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ ls : U64) → Π (+ ph : U64) → Π (+ ver : U64) → Π (+ code : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ nfields : U64) → Π (+ maxLine : U64) → Π (+ maxHeader : U64) → Π (+ maxFields : U64) → HScan :=
+  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ ls : U64) → λ (+ ph : U64) → λ (+ ver : U64) → λ (+ code : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ nfields : U64) → λ (+ maxLine : U64) → λ (+ maxHeader : U64) → λ (+ maxFields : U64) →
+    match (lti maxHeader (addi i (toU64 1))) motive (λ _ → HScan)
+      | wtrue => hsErr reHeaderTooLarge ls nfields
+      | wfalse =>
+          (match (lti maxLine (subi (addi i (toU64 1)) ls)) motive (λ _ → HScan)
+            | wtrue => hsErr reLineTooLong ls nfields
+            | wfalse =>
+                (match (wor (same i ls) (wnot (eqi (byteAt buf (subi i (toU64 1))) (toU8 13)))) motive (λ _ → HScan)
+                  | wtrue => hsErr reBadLineEnd ls nfields
+                  | wfalse =>
+                      (match (hasByte (slice buf ls (subi (subi i (toU64 1)) ls)) (toU8 13)) motive (λ _ → HScan)
+                        | wtrue => hsErr reBadLineEnd ls nfields
+                        | wfalse =>
+                            (match (isNil ph) motive (λ _ → HScan)
+                              | wtrue => hsStatusLine (slice buf ls (subi (subi i (toU64 1)) ls)) (addi i (toU64 1))
+                              | wfalse =>
+                                  (match (same (subi i (toU64 1)) ls) motive (λ _ → HScan)
+                                    | wtrue => hscan (toU64 2) (toU64 0) (addi i (toU64 1)) ver code fl cl nfields (addi i (toU64 1))
+                                    | wfalse =>
+                                        (match (lti maxFields (addi nfields (toU64 1))) motive (λ _ → HScan)
+                                          | wtrue => hsErr reTooManyFields ls nfields
+                                          | wfalse =>
+                                              hsHeaderLine
+                                                (slice buf ls (subi (subi i (toU64 1)) ls))
+                                                (sliceLen (sliceUntil (slice buf ls (subi (subi i (toU64 1)) ls)) (toU8 58)))
+                                                (addi i (toU64 1)) ver code fl cl (addi nfields (toU64 1))))))))
+
+def hsStep : run Π (+ buf : Slice) → Π (+ maxLine : U64) → Π (+ maxHeader : U64) → Π (+ maxFields : U64) → Π (+ b : U8) → Π (+ i : U64) → Π (+ st : HScan) → HScan :=
+  λ (+ buf : Slice) → λ (+ maxLine : U64) → λ (+ maxHeader : U64) → λ (+ maxFields : U64) → λ (+ b : U8) → λ (+ i : U64) → λ (+ st : HScan) →
+    match st motive (λ _ → HScan)
+      | hscan ph _err ls ver code fl cl nfields _hend =>
+          (match (wor (same ph (toU64 2)) (same ph (toU64 3))) motive (λ _ → HScan)
+            | wtrue => st
+            | wfalse =>
+                (match (eqi b (toU8 10)) motive (λ _ → HScan)
+                  | wtrue => hsOnLfBody buf i ls ph ver code fl cl nfields maxLine maxHeader maxFields
+                  | wfalse => st))
+
+-- Check unfinished trailing bytes after the last LF for limits or bare CR.
+-- A single trailing '\r' as the very last byte of the buffer is a split CRLF
+-- (not a bare CR); any '\r' before the last byte is a bare CR.
+def tailHasBareCr : run Π (+ tl : Slice) → WBool :=
+  λ (+ tl : Slice) →
+    match (lti (sliceLen tl) (toU64 2)) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => hasByte (slice tl (toU64 0) (subi (sliceLen tl) (toU64 1))) (toU8 13)
+
+def mkErr : run Π (+ e : RespErr) → Π (+ nfields : U64) → HeadRes :=
+  λ (+ e : RespErr) → λ (+ nfields : U64) →
+    headRes (toU64 2) (respErrWord e) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) nfields
+
+def mkNeed : run Π (+ nfields : U64) → HeadRes :=
+  λ (+ nfields : U64) →
+    headRes (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) nfields
+
+-- Final cross-header validation once CRLF CRLF is reached.
+def hsCommit : run Π (+ rk : ReqKind) → Π (+ ver : U64) → Π (+ code : U64) → Π (+ fl : U64) → Π (+ cl : U64) → Π (+ nfields : U64) → Π (+ hend : U64) → HeadRes :=
+  λ (+ rk : ReqKind) → λ (+ ver : U64) → λ (+ code : U64) → λ (+ fl : U64) → λ (+ cl : U64) → λ (+ nfields : U64) → λ (+ hend : U64) →
+    -- Both TE and CL (already caught during scan, guarded here too).
+    match (wand (hasBit fl (toU64 2)) (hasBit fl (toU64 1))) motive (λ _ → HeadRes)
+      | wtrue => mkErr reTeAndCl nfields
+      | wfalse =>
+          -- TE syntax error, duplicate chunked, or chunked not final.
+          (match (wand (hasBit fl (toU64 2))
+                   (wor (hasBit fl (toU64 32))
+                     (wand (hasBit fl (toU64 4)) (wnot (hasBit fl (toU64 16)))))) motive (λ _ → HeadRes)
+            | wtrue => mkErr reBadTe nfields
+            | wfalse =>
+                -- TE forbidden on 1xx or 204 (RFC 9112 §6.1).
+                (match (wand (hasBit fl (toU64 2)) (wor (isInformational code) (same code (toU64 204)))) motive (λ _ → HeadRes)
+                  | wtrue => mkErr reBadTe nfields
+                  | wfalse =>
+                      -- Non-zero Content-Length forbidden on 1xx or 204 (RFC 9112 §6.2;
+                      -- Content-Length: 0 on 204 is accepted for interop with render.muro).
+                      (match (wand (hasBit fl (toU64 256)) (wor (isInformational code) (same code (toU64 204)))) motive (λ _ → HeadRes)
+                        | wtrue => mkErr reBadCl nfields
+                        | wfalse =>
+                            -- Unsupported transfer coding (e.g. gzip or gzip, chunked).
+                            (match (wand (hasBit fl (toU64 2)) (hasBit fl (toU64 8))) motive (λ _ → HeadRes)
+                              | wtrue => mkErr reUnsupportedTe nfields
+                              | wfalse =>
+                                  (match (bodyModeOf rk code (hasBit fl (toU64 2)) (hasBit fl (toU64 1))) motive (λ _ → HeadRes)
+                                    | bmNone =>
+                                        headRes (toU64 1) (toU64 0) ver code (toU64 0)
+                                          (keepWord (keepOf rk (respVerOf ver) code bmNone (hasBit fl (toU64 64)) (hasBit fl (toU64 128))))
+                                          hend cl (match (hasBit fl (toU64 1)) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0) nfields
+                                    | bmLength =>
+                                        headRes (toU64 1) (toU64 0) ver code (toU64 1)
+                                          (keepWord (keepOf rk (respVerOf ver) code bmLength (hasBit fl (toU64 64)) (hasBit fl (toU64 128))))
+                                          hend cl (toU64 1) nfields
+                                    | bmChunked =>
+                                        headRes (toU64 1) (toU64 0) ver code (toU64 2)
+                                          (keepWord (keepOf rk (respVerOf ver) code bmChunked (hasBit fl (toU64 64)) (hasBit fl (toU64 128))))
+                                          hend (toU64 0) (toU64 0) nfields
+                                    | bmClose =>
+                                        headRes (toU64 1) (toU64 0) ver code (toU64 3)
+                                          (keepWord (keepOf rk (respVerOf ver) code bmClose (hasBit fl (toU64 64)) (hasBit fl (toU64 128))))
+                                          hend (toU64 0) (toU64 0) nfields)))))
+
+def hsFinish : run Π (+ rk : ReqKind) → Π (+ cap : Slice) → Π (+ origLen : U64) → Π (+ maxLine : U64) → Π (+ maxHeader : U64) → Π (+ st : HScan) → HeadRes :=
+  λ (+ rk : ReqKind) → λ (+ cap : Slice) → λ (+ origLen : U64) → λ (+ maxLine : U64) → λ (+ maxHeader : U64) → λ (+ st : HScan) →
+    match st motive (λ _ → HeadRes)
+      | hscan ph err ls ver code fl cl nfields hend =>
+          (match (same ph (toU64 3)) motive (λ _ → HeadRes)
+            | wtrue => headRes (toU64 2) err (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) nfields
+            | wfalse =>
+                (match (same ph (toU64 2)) motive (λ _ → HeadRes)
+                  | wtrue => hsCommit rk ver code fl cl nfields hend
+                  | wfalse =>
+                      -- Headers incomplete: check total header limit, current line limit, and bare CR.
+                      (match (lti maxHeader origLen) motive (λ _ → HeadRes)
+                        | wtrue => mkErr reHeaderTooLarge nfields
+                        | wfalse =>
+                            (match (lti maxLine (subi (sliceLen cap) ls)) motive (λ _ → HeadRes)
+                              | wtrue => mkErr reLineTooLong nfields
+                              | wfalse =>
+                                  (match (tailHasBareCr (slice cap ls (subi (sliceLen cap) ls))) motive (λ _ → HeadRes)
+                                    | wtrue => mkErr reBadLineEnd nfields
+                                    | wfalse => mkNeed nfields)))))
+
+-- Cap the scanned prefix to maxHeader + 1 bytes so parseHead never scans
+-- past the header limit into a large body.
+def capLen : run Π (+ n : U64) → Π (+ maxHeader : U64) → U64 :=
+  λ (+ n : U64) → λ (+ maxHeader : U64) →
+    match (addc maxHeader (toU64 1)) motive (λ _ → U64)
+      | wsome m1 => minWord n m1
+      | wnone => n
+
+def parseHeadCap : run Π (+ rk : ReqKind) → Π (+ maxLine : U64) → Π (+ maxHeader : U64) → Π (+ maxFields : U64) → Π (+ cap : Slice) → Π (+ origLen : U64) → HeadRes :=
+  λ (+ rk : ReqKind) → λ (+ maxLine : U64) → λ (+ maxHeader : U64) → λ (+ maxFields : U64) → λ (+ cap : Slice) → λ (+ origLen : U64) →
+    hsFinish rk cap origLen maxLine maxHeader
+      (sliceFold HScan hsStart
+        (λ (b : U8) → λ (r : Slice) → λ (st : HScan) → hsStep cap maxLine maxHeader maxFields b (byteIdx cap r) st)
+        cap)
+
+def parseHead : run Π (+ rk : ReqKind) → Π (+ maxLine : U64) → Π (+ maxHeader : U64) → Π (+ maxFields : U64) → Π (+ s : Slice) → HeadRes :=
+  λ (+ rk : ReqKind) → λ (+ maxLine : U64) → λ (+ maxHeader : U64) → λ (+ maxFields : U64) → λ (+ s : Slice) →
+    parseHeadCap rk maxLine maxHeader maxFields (slice s (toU64 0) (capLen (sliceLen s) maxHeader)) (sliceLen s)
+
+def parseHeadDefault : run Π (+ rk : ReqKind) → Π (+ s : Slice) → HeadRes :=
+  λ (+ rk : ReqKind) → λ (+ s : Slice) →
+    parseHead rk defaultMaxLine defaultMaxHeader defaultMaxFields s
+
+-- HeadRes getters.
+
+def headStatus : run Π (+ r : HeadRes) → RespStatus :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → RespStatus)
+      | headRes st _ _ _ _ _ _ _ _ _ => respStatusOf st
+
+def headStatusWord : run Π (+ r : HeadRes) → U64 :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → U64)
+      | headRes st _ _ _ _ _ _ _ _ _ => st
+
+def headErr : run Π (+ r : HeadRes) → RespErr :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → RespErr)
+      | headRes _ err _ _ _ _ _ _ _ _ => respErrOf err
+
+def headErrWord : run Π (+ r : HeadRes) → U64 :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → U64)
+      | headRes _ err _ _ _ _ _ _ _ _ => err
+
+def headVer : run Π (+ r : HeadRes) → RespVer :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → RespVer)
+      | headRes _ _ ver _ _ _ _ _ _ _ => respVerOf ver
+
+def headCode : run Π (+ r : HeadRes) → U64 :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → U64)
+      | headRes _ _ _ code _ _ _ _ _ _ => code
+
+def headBodyMode : run Π (+ r : HeadRes) → BodyMode :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → BodyMode)
+      | headRes _ _ _ _ mode _ _ _ _ _ => bodyModeOfWord mode
+
+def headKeep : run Π (+ r : HeadRes) → Keep :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → Keep)
+      | headRes _ _ _ _ _ keep _ _ _ _ => keepOfWord keep
+
+def headEnd : run Π (+ r : HeadRes) → U64 :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → U64)
+      | headRes _ _ _ _ _ _ hend _ _ _ => hend
+
+def headContentLength : run Π (+ r : HeadRes) → U64 :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → U64)
+      | headRes _ _ _ _ _ _ _ cl _ _ => cl
+
+def headHasContentLength : run Π (+ r : HeadRes) → WBool :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → WBool)
+      | headRes _ _ _ _ _ _ _ _ sawCL _ => same sawCL (toU64 1)
+
+def headFieldCount : run Π (+ r : HeadRes) → U64 :=
+  λ (+ r : HeadRes) →
+    match r motive (λ _ → U64)
+      | headRes _ _ _ _ _ _ _ _ _ nf => nf
+
+-- Reason phrase view from a response buffer whose status line succeeded.
+-- Returns an empty sub-slice inside s when the reason phrase is absent.
+def reasonViewLine : run Π (+ line : Slice) → Slice :=
+  λ (+ line : Slice) →
+    match (lti (toU64 13) (sliceLen line)) motive (λ _ → Slice)
+      | wtrue => slice line (toU64 13) (subi (sliceLen line) (toU64 13))
+      | wfalse => slice line (toU64 0) (toU64 0)
+
+def reasonViewAt : run Π (+ s : Slice) → Π (+ lf : U64) → Slice :=
+  λ (+ s : Slice) → λ (+ lf : U64) →
+    match (wand (lti lf (sliceLen s)) (wnot (isNil lf))) motive (λ _ → Slice)
+      | wtrue =>
+          (match (eqi (byteAt s (subi lf (toU64 1))) (toU8 13)) motive (λ _ → Slice)
+            | wtrue => reasonViewLine (slice s (toU64 0) (subi lf (toU64 1)))
+            | wfalse => slice s (toU64 0) (toU64 0))
+      | wfalse => slice s (toU64 0) (toU64 0)
+
+def reasonView : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) → reasonViewAt s (sliceLen (sliceUntil s (toU8 10)))
+
+-- Header field accessors over a validated response header block (zero allocation).
+-- Mode 0: count headers.
+-- Mode 1: find first value whose name matches `want` (ASCII case-insensitive), OWS-trimmed.
+-- Mode 2: name at 0-based `index`.
+-- Mode 3: OWS-trimmed value at 0-based `index`.
+-- Missing header returns empty slice past the buffer (slice s (sliceLen s + 1) 0).
+-- Present header with empty value returns an empty slice inside s.
+
+def hfBlank : run HFind :=
+  hfind (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def hfTake : run Π (+ mode : U64) → Π (+ want : Slice) → Π (+ index : U64) → Π (+ nm : Slice) → Π (+ n : U64) → Π (+ hit : U64) → WBool :=
+  λ (+ mode : U64) → λ (+ want : Slice) → λ (+ index : U64) → λ (+ nm : Slice) → λ (+ n : U64) → λ (+ hit : U64) →
+    match (wor (isNil mode) (wnot (isNil hit))) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse =>
+          (match (same mode (toU64 1)) motive (λ _ → WBool)
+            | wtrue => nameEq nm want
+            | wfalse =>
+                (match (wor (same mode (toU64 2)) (same mode (toU64 3))) motive (λ _ → WBool)
+                  | wtrue => same n index
+                  | wfalse => wfalse))
+
+def hfStoreVal : run Π (+ buf : Slice) → Π (+ i : U64) → Π (+ n : U64) → Π (+ vOff : U64) → Π (+ vLen : U64) → Π (+ lead : U64) → HFind :=
+  λ (+ buf : Slice) → λ (+ i : U64) → λ (+ n : U64) → λ (+ vOff : U64) → λ (+ vLen : U64) → λ (+ lead : U64) →
+    hfind (toU64 1) (addi n (toU64 1)) (addi i (toU64 1))
+      (addi vOff lead)
+      (trailOws (slice buf (addi vOff lead) (subi vLen lead)))
+      (toU64 1)
+
+def hfRecord : run Π (+ buf : Slice) → Π (+ mode : U64) → Π (+ i : U64) → Π (+ n : U64) → Π (+ ls : U64) → Π (+ colOff : U64) → Π (+ lineLen : U64) → HFind :=
+  λ (+ buf : Slice) → λ (+ mode : U64) → λ (+ i : U64) → λ (+ n : U64) → λ (+ ls : U64) → λ (+ colOff : U64) → λ (+ lineLen : U64) →
+    match (same mode (toU64 2)) motive (λ _ → HFind)
+      | wtrue => hfind (toU64 1) (addi n (toU64 1)) (addi i (toU64 1)) ls colOff (toU64 1)
+      | wfalse =>
+          hfStoreVal buf i n (addi (addi ls colOff) (toU64 1)) (subi (subi lineLen colOff) (toU64 1))
+            (leadOws (slice buf (addi (addi ls colOff) (toU64 1)) (subi (subi lineLen colOff) (toU64 1))))
+
+def hfLine : run Π (+ buf : Slice) → Π (+ mode : U64) → Π (+ want : Slice) → Π (+ index : U64) → Π (+ i : U64) → Π (+ n : U64) → Π (+ ls : U64) → Π (+ a0 : U64) → Π (+ a1 : U64) → Π (+ hit : U64) → Π (+ lineLen : U64) → Π (+ colOff : U64) → HFind :=
+  λ (+ buf : Slice) → λ (+ mode : U64) → λ (+ want : Slice) → λ (+ index : U64) → λ (+ i : U64) → λ (+ n : U64) → λ (+ ls : U64) → λ (+ a0 : U64) → λ (+ a1 : U64) → λ (+ hit : U64) → λ (+ lineLen : U64) → λ (+ colOff : U64) →
+    match (same colOff lineLen) motive (λ _ → HFind)
+      | wtrue => hfind (toU64 1) n (addi i (toU64 1)) a0 a1 hit
+      | wfalse =>
+          (match (hfTake mode want index (slice buf ls colOff) n hit) motive (λ _ → HFind)
+            | wtrue => hfRecord buf mode i n ls colOff lineLen
+            | wfalse => hfind (toU64 1) (addi n (toU64 1)) (addi i (toU64 1)) a0 a1 hit)
+
+def hfOnLf : run Π (+ buf : Slice) → Π (+ mode : U64) → Π (+ want : Slice) → Π (+ index : U64) → Π (+ i : U64) → Π (+ ph : U64) → Π (+ n : U64) → Π (+ ls : U64) → Π (+ a0 : U64) → Π (+ a1 : U64) → Π (+ hit : U64) → HFind :=
+  λ (+ buf : Slice) → λ (+ mode : U64) → λ (+ want : Slice) → λ (+ index : U64) → λ (+ i : U64) → λ (+ ph : U64) → λ (+ n : U64) → λ (+ ls : U64) → λ (+ a0 : U64) → λ (+ a1 : U64) → λ (+ hit : U64) →
+    match (isNil ph) motive (λ _ → HFind)
+      | wtrue => hfind (toU64 1) n (addi i (toU64 1)) a0 a1 hit
+      | wfalse =>
+          (match (wor (same i ls) (wnot (eqi (byteAt buf (subi i (toU64 1))) (toU8 13)))) motive (λ _ → HFind)
+            | wtrue => hfind (toU64 2) n ls a0 a1 hit
+            | wfalse =>
+                (match (same (subi i (toU64 1)) ls) motive (λ _ → HFind)
+                  | wtrue => hfind (toU64 2) n (addi i (toU64 1)) a0 a1 hit
+                  | wfalse =>
+                      hfLine buf mode want index i n ls a0 a1 hit
+                        (subi (subi i (toU64 1)) ls)
+                        (sliceLen (sliceUntil (slice buf ls (subi (subi i (toU64 1)) ls)) (toU8 58)))))
+
+def hfStep : run Π (+ buf : Slice) → Π (+ mode : U64) → Π (+ want : Slice) → Π (+ index : U64) → Π (+ b : U8) → Π (+ i : U64) → Π (+ st : HFind) → HFind :=
+  λ (+ buf : Slice) → λ (+ mode : U64) → λ (+ want : Slice) → λ (+ index : U64) → λ (+ b : U8) → λ (+ i : U64) → λ (+ st : HFind) →
+    match st motive (λ _ → HFind)
+      | hfind ph n ls a0 a1 hit =>
+          (match (same ph (toU64 2)) motive (λ _ → HFind)
+            | wtrue => st
+            | wfalse =>
+                (match (eqi b (toU8 10)) motive (λ _ → HFind)
+                  | wtrue => hfOnLf buf mode want index i ph n ls a0 a1 hit
+                  | wfalse => st))
+
+def headerWalk : run Π (+ buf : Slice) → Π (+ mode : U64) → Π (+ want : Slice) → Π (+ index : U64) → HFind :=
+  λ (+ buf : Slice) → λ (+ mode : U64) → λ (+ want : Slice) → λ (+ index : U64) →
+    sliceFold HFind hfBlank
+      (λ (b : U8) → λ (r : Slice) → λ (st : HFind) → hfStep buf mode want index b (byteIdx buf r) st)
+      buf
+
+def hfSlice : run Π (+ buf : Slice) → Π (+ st : HFind) → Slice :=
+  λ (+ buf : Slice) → λ (+ st : HFind) →
+    match st motive (λ _ → Slice)
+      | hfind _ph _n _ls a0 a1 hit =>
+          (match (same hit (toU64 1)) motive (λ _ → Slice)
+            | wtrue => slice buf a0 a1
+            | wfalse => slice buf (addi (sliceLen buf) (toU64 1)) (toU64 0))
+
+def headerCount : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (headerWalk s (toU64 0) b"" (toU64 0)) motive (λ _ → U64)
+      | hfind _ph n _ls _a0 _a1 _hit => n
+
+def hasHeader : run Π (+ s : Slice) → Π (+ want : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ want : Slice) →
+    match (headerWalk s (toU64 1) want (toU64 0)) motive (λ _ → WBool)
+      | hfind _ph _n _ls _a0 _a1 hit => same hit (toU64 1)
+
+def findHeader : run Π (+ s : Slice) → Π (+ want : Slice) → Slice :=
+  λ (+ s : Slice) → λ (+ want : Slice) →
+    hfSlice s (headerWalk s (toU64 1) want (toU64 0))
+
+def headerName : run Π (+ s : Slice) → Π (+ index : U64) → Slice :=
+  λ (+ s : Slice) → λ (+ index : U64) →
+    hfSlice s (headerWalk s (toU64 2) b"" index)
+
+def headerValue : run Π (+ s : Slice) → Π (+ index : U64) → Slice :=
+  λ (+ s : Slice) → λ (+ index : U64) →
+    hfSlice s (headerWalk s (toU64 3) b"" index)
+
+-- Fixed-length and no-body framing helpers over a buffer after parseHead succeeded.
+-- All arithmetic is overflow-safe (subtracts hend from sliceLen before comparing to cl).
+
+def fixedBodyReady : run Π (+ r : HeadRes) → Π (+ s : Slice) → WBool :=
+  λ (+ r : HeadRes) → λ (+ s : Slice) →
+    match r motive (λ _ → WBool)
+      | headRes st _ _ _ mode _ hend cl _ _ =>
+          (match (wand (same st (toU64 1)) (lei hend (sliceLen s))) motive (λ _ → WBool)
+            | wtrue =>
+                (match (same mode (toU64 0)) motive (λ _ → WBool)
+                  | wtrue => wtrue
+                  | wfalse =>
+                      (match (same mode (toU64 1)) motive (λ _ → WBool)
+                        | wtrue => lei cl (subi (sliceLen s) hend)
+                        | wfalse => wfalse))
+            | wfalse => wfalse)
+
+def fixedFramedEnd : run Π (+ r : HeadRes) → Π (+ s : Slice) → U64 :=
+  λ (+ r : HeadRes) → λ (+ s : Slice) →
+    match r motive (λ _ → U64)
+      | headRes st _ _ _ mode _ hend cl _ _ =>
+          (match (wand (same st (toU64 1)) (lei hend (sliceLen s))) motive (λ _ → U64)
+            | wtrue =>
+                (match (same mode (toU64 0)) motive (λ _ → U64)
+                  | wtrue => hend
+                  | wfalse =>
+                      (match (wand (same mode (toU64 1)) (lei cl (subi (sliceLen s) hend))) motive (λ _ → U64)
+                        | wtrue => addi hend cl
+                        | wfalse => toU64 0))
+            | wfalse => toU64 0)
+
+def fixedBodyView : run Π (+ r : HeadRes) → Π (+ s : Slice) → Slice :=
+  λ (+ r : HeadRes) → λ (+ s : Slice) →
+    match r motive (λ _ → Slice)
+      | headRes st _ _ _ mode _ hend cl _ _ =>
+          (match (wand (same st (toU64 1)) (wand (same mode (toU64 1)) (wand (lei hend (sliceLen s)) (lei cl (subi (sliceLen s) hend))))) motive (λ _ → Slice)
+            | wtrue => slice s hend cl
+            | wfalse => slice s (toU64 0) (toU64 0))
+
+-- Incremental chunked transfer-coding decoder (RFC 9112 §7.1).
+-- Handles chunk-size (strict hex, checked U64), RFC 9112 §7.1.1 chunk-ext,
+-- bounded chunk-size line length, data span delivery in O(1), data CRLF,
+-- and bounded trailer section (tchar field names, valOct values, CRLF).
+
+def chunkStart : run Ck :=
+  ck (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def ckFail : run Π (+ total : U64) → Ck :=
+  λ (+ total : U64) →
+    ck (toU64 9) (toU64 0) (toU64 0) total (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def ckPh : run Π (+ st : Ck) → U64 :=
+  λ (+ st : Ck) →
+    match st motive (λ _ → U64)
+      | ck ph _ _ _ _ _ _ _ => ph
+
+def ckRem : run Π (+ st : Ck) → U64 :=
+  λ (+ st : Ck) →
+    match st motive (λ _ → U64)
+      | ck _ _ rem _ _ _ _ _ => rem
+
+def ckTotal : run Π (+ st : Ck) → U64 :=
+  λ (+ st : Ck) →
+    match st motive (λ _ → U64)
+      | ck _ _ _ total _ _ _ _ => total
+
+def ckTrailerFields : run Π (+ st : Ck) → U64 :=
+  λ (+ st : Ck) →
+    match st motive (λ _ → U64)
+      | ck _ _ _ _ _ _ _ tf => tf
+
+def ckIsDone : run Π (+ st : Ck) → WBool :=
+  λ (+ st : Ck) → same (ckPh st) (toU64 8)
+
+def ckIsBad : run Π (+ st : Ck) → WBool :=
+  λ (+ st : Ck) → same (ckPh st) (toU64 9)
+
+-- Checked hex accumulation: acc * 16 + digit, failing on U64 overflow.
+def ckLenHex : run Π (+ acc : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ ll : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Π (+ b : U8) → Ck :=
+  λ (+ acc : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ ll : U64) → λ (+ tb : U64) → λ (+ tf : U64) → λ (+ b : U8) →
+    match (mulc acc (toU64 16)) motive (λ _ → Ck)
+      | wsome hi =>
+          (match (addc hi (hexVal b)) motive (λ _ → Ck)
+            | wsome nxt => ck (toU64 0) nxt (toU64 0) total (setBit fl (toU64 8)) ll tb tf
+            | wnone => ckFail total)
+      | wnone => ckFail total
+
+def ckLenStep : run Π (+ maxLine : U64) → Π (+ acc : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ ll : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Π (+ b : U8) → Ck :=
+  λ (+ maxLine : U64) → λ (+ acc : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ ll : U64) → λ (+ tb : U64) → λ (+ tf : U64) → λ (+ b : U8) →
+    match (lti maxLine (addi ll (toU64 1))) motive (λ _ → Ck)
+      | wtrue => ckFail total
+      | wfalse =>
+          (match (isHex b) motive (λ _ → Ck)
+            | wtrue => ckLenHex acc total fl (addi ll (toU64 1)) tb tf b
+            | wfalse =>
+                (match (eqi b (toU8 59)) motive (λ _ → Ck)
+                  | wtrue =>
+                      (match (hasBit fl (toU64 8)) motive (λ _ → Ck)
+                        | wtrue => ck (toU64 1) (toU64 0) acc total (clrBit fl (toU64 8)) (addi ll (toU64 1)) tb tf
+                        | wfalse => ckFail total)
+                  | wfalse =>
+                      (match (eqi b (toU8 13)) motive (λ _ → Ck)
+                        | wtrue =>
+                            (match (hasBit fl (toU64 8)) motive (λ _ → Ck)
+                              | wtrue =>
+                                  (match (isNil acc) motive (λ _ → Ck)
+                                    | wtrue => ck (toU64 2) (toU64 0) acc total (setBit (clrBit fl (toU64 8)) (toU64 4)) (addi ll (toU64 1)) tb tf
+                                    | wfalse => ck (toU64 2) (toU64 0) acc total (clrBit fl (toU64 8)) (addi ll (toU64 1)) tb tf)
+                              | wfalse => ckFail total)
+                        | wfalse =>
+                            (match (wand (isOws b) (hasBit fl (toU64 8))) motive (λ _ → Ck)
+                              | wtrue => ck (toU64 1) (toU64 8) acc total (clrBit fl (toU64 8)) (addi ll (toU64 1)) tb tf
+                              | wfalse => ckFail total))))
+
+-- RFC 9112 §7.1.1 chunk-ext state machine (acc = 0..8).
+def ckExtGo : run Π (+ ext : U64) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ ll : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Ck :=
+  λ (+ ext : U64) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ ll : U64) → λ (+ tb : U64) → λ (+ tf : U64) →
+    ck (toU64 1) ext rem total fl ll tb tf
+
+def ckExtCrOk : run Π (+ ext : U64) → WBool :=
+  λ (+ ext : U64) →
+    wor (same ext (toU64 1)) (wor (same ext (toU64 4)) (same ext (toU64 6)))
+
+def ckExtOn : run Π (+ ext : U64) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ ll : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Π (+ b : U8) → Ck :=
+  λ (+ ext : U64) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ ll : U64) → λ (+ tb : U64) → λ (+ tf : U64) → λ (+ b : U8) →
+    match (same ext (toU64 0)) motive (λ _ → Ck)
+      | wtrue =>
+          (match (isOws b) motive (λ _ → Ck)
+            | wtrue => ckExtGo (toU64 0) rem total fl ll tb tf
+            | wfalse =>
+                (match (isTchar b) motive (λ _ → Ck)
+                  | wtrue => ckExtGo (toU64 1) rem total fl ll tb tf
+                  | wfalse => ckFail total))
+      | wfalse =>
+          (match (same ext (toU64 1)) motive (λ _ → Ck)
+            | wtrue =>
+                (match (isTchar b) motive (λ _ → Ck)
+                  | wtrue => ckExtGo (toU64 1) rem total fl ll tb tf
+                  | wfalse =>
+                      (match (isOws b) motive (λ _ → Ck)
+                        | wtrue => ckExtGo (toU64 2) rem total fl ll tb tf
+                        | wfalse =>
+                            (match (eqi b (toU8 61)) motive (λ _ → Ck)
+                              | wtrue => ckExtGo (toU64 3) rem total fl ll tb tf
+                              | wfalse =>
+                                  (match (eqi b (toU8 59)) motive (λ _ → Ck)
+                                    | wtrue => ckExtGo (toU64 0) rem total fl ll tb tf
+                                    | wfalse => ckFail total))))
+            | wfalse =>
+                (match (same ext (toU64 2)) motive (λ _ → Ck)
+                  | wtrue =>
+                      (match (isOws b) motive (λ _ → Ck)
+                        | wtrue => ckExtGo (toU64 2) rem total fl ll tb tf
+                        | wfalse =>
+                            (match (eqi b (toU8 61)) motive (λ _ → Ck)
+                              | wtrue => ckExtGo (toU64 3) rem total fl ll tb tf
+                              | wfalse =>
+                                  (match (eqi b (toU8 59)) motive (λ _ → Ck)
+                                    | wtrue => ckExtGo (toU64 0) rem total fl ll tb tf
+                                    | wfalse => ckFail total)))
+                  | wfalse =>
+                      (match (same ext (toU64 3)) motive (λ _ → Ck)
+                        | wtrue =>
+                            (match (isOws b) motive (λ _ → Ck)
+                              | wtrue => ckExtGo (toU64 3) rem total fl ll tb tf
+                              | wfalse =>
+                                  (match (isTchar b) motive (λ _ → Ck)
+                                    | wtrue => ckExtGo (toU64 4) rem total fl ll tb tf
+                                    | wfalse =>
+                                        (match (eqi b (toU8 34)) motive (λ _ → Ck)
+                                          | wtrue => ckExtGo (toU64 5) rem total fl ll tb tf
+                                          | wfalse => ckFail total)))
+                        | wfalse =>
+                            (match (same ext (toU64 4)) motive (λ _ → Ck)
+                              | wtrue =>
+                                  (match (isTchar b) motive (λ _ → Ck)
+                                    | wtrue => ckExtGo (toU64 4) rem total fl ll tb tf
+                                    | wfalse =>
+                                        (match (isOws b) motive (λ _ → Ck)
+                                          | wtrue => ckExtGo (toU64 8) rem total fl ll tb tf
+                                          | wfalse =>
+                                              (match (eqi b (toU8 59)) motive (λ _ → Ck)
+                                                | wtrue => ckExtGo (toU64 0) rem total fl ll tb tf
+                                                | wfalse => ckFail total)))
+                              | wfalse =>
+                                  (match (same ext (toU64 5)) motive (λ _ → Ck)
+                                    | wtrue =>
+                                        (match (eqi b (toU8 34)) motive (λ _ → Ck)
+                                          | wtrue => ckExtGo (toU64 6) rem total fl ll tb tf
+                                          | wfalse =>
+                                              (match (eqi b (toU8 92)) motive (λ _ → Ck)
+                                                | wtrue => ckExtGo (toU64 7) rem total fl ll tb tf
+                                                | wfalse =>
+                                                    (match (isQdtext b) motive (λ _ → Ck)
+                                                      | wtrue => ckExtGo (toU64 5) rem total fl ll tb tf
+                                                      | wfalse => ckFail total)))
+                                    | wfalse =>
+                                        (match (same ext (toU64 6)) motive (λ _ → Ck)
+                                          | wtrue =>
+                                              (match (isOws b) motive (λ _ → Ck)
+                                                | wtrue => ckExtGo (toU64 8) rem total fl ll tb tf
+                                                | wfalse =>
+                                                    (match (eqi b (toU8 59)) motive (λ _ → Ck)
+                                                      | wtrue => ckExtGo (toU64 0) rem total fl ll tb tf
+                                                      | wfalse => ckFail total))
+                                          | wfalse =>
+                                              (match (same ext (toU64 7)) motive (λ _ → Ck)
+                                                | wtrue =>
+                                                    (match (isQpair b) motive (λ _ → Ck)
+                                                      | wtrue => ckExtGo (toU64 5) rem total fl ll tb tf
+                                                      | wfalse => ckFail total)
+                                                | wfalse =>
+                                                    (match (same ext (toU64 8)) motive (λ _ → Ck)
+                                                      | wtrue =>
+                                                          (match (isOws b) motive (λ _ → Ck)
+                                                            | wtrue => ckExtGo (toU64 8) rem total fl ll tb tf
+                                                            | wfalse =>
+                                                                (match (eqi b (toU8 59)) motive (λ _ → Ck)
+                                                                  | wtrue => ckExtGo (toU64 0) rem total fl ll tb tf
+                                                                  | wfalse => ckFail total))
+                                                      | wfalse => ckFail total))))))))
+
+def ckExtStep : run Π (+ maxLine : U64) → Π (+ ext : U64) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ ll : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Π (+ b : U8) → Ck :=
+  λ (+ maxLine : U64) → λ (+ ext : U64) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ ll : U64) → λ (+ tb : U64) → λ (+ tf : U64) → λ (+ b : U8) →
+    match (lti maxLine (addi ll (toU64 1))) motive (λ _ → Ck)
+      | wtrue => ckFail total
+      | wfalse =>
+          (match (eqi b (toU8 10)) motive (λ _ → Ck)
+            | wtrue => ckFail total
+            | wfalse =>
+                (match (eqi b (toU8 13)) motive (λ _ → Ck)
+                  | wtrue =>
+                      (match (ckExtCrOk ext) motive (λ _ → Ck)
+                        | wtrue =>
+                            (match (isNil rem) motive (λ _ → Ck)
+                              | wtrue => ck (toU64 2) (toU64 0) rem total (setBit fl (toU64 4)) (addi ll (toU64 1)) tb tf
+                              | wfalse => ck (toU64 2) (toU64 0) rem total fl (addi ll (toU64 1)) tb tf)
+                        | wfalse => ckFail total)
+                  | wfalse => ckExtOn ext rem total fl (addi ll (toU64 1)) tb tf b))
+
+def ckLenLfStep : run Π (+ maxLine : U64) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ ll : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Π (+ b : U8) → Ck :=
+  λ (+ maxLine : U64) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ ll : U64) → λ (+ tb : U64) → λ (+ tf : U64) → λ (+ b : U8) →
+    match (lti maxLine (addi ll (toU64 1))) motive (λ _ → Ck)
+      | wtrue => ckFail total
+      | wfalse =>
+          (match (eqi b (toU8 10)) motive (λ _ → Ck)
+            | wtrue =>
+                (match (hasBit fl (toU64 4)) motive (λ _ → Ck)
+                  | wtrue => ck (toU64 6) (toU64 0) (toU64 0) total fl (toU64 0) tb tf
+                  | wfalse => ck (toU64 3) (toU64 0) rem total fl (toU64 0) tb tf)
+            | wfalse => ckFail total)
+
+def ckDataStep : run Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Ck :=
+  λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ tb : U64) → λ (+ tf : U64) →
+    match (isNil rem) motive (λ _ → Ck)
+      | wtrue => ckFail total
+      | wfalse =>
+          (match (addc total (toU64 1)) motive (λ _ → Ck)
+            | wsome nt =>
+                (match (isNil (subi rem (toU64 1))) motive (λ _ → Ck)
+                  | wtrue => ck (toU64 4) (toU64 0) (toU64 0) nt fl (toU64 0) tb tf
+                  | wfalse => ck (toU64 3) (toU64 0) (subi rem (toU64 1)) nt fl (toU64 0) tb tf)
+            | wnone => ckFail total)
+
+def ckDataCrStep : run Π (+ total : U64) → Π (+ fl : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Π (+ b : U8) → Ck :=
+  λ (+ total : U64) → λ (+ fl : U64) → λ (+ tb : U64) → λ (+ tf : U64) → λ (+ b : U8) →
+    match (eqi b (toU8 13)) motive (λ _ → Ck)
+      | wtrue => ck (toU64 5) (toU64 0) (toU64 0) total fl (toU64 0) tb tf
+      | wfalse => ckFail total
+
+def ckDataLfStep : run Π (+ total : U64) → Π (+ fl : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Π (+ b : U8) → Ck :=
+  λ (+ total : U64) → λ (+ fl : U64) → λ (+ tb : U64) → λ (+ tf : U64) → λ (+ b : U8) →
+    match (eqi b (toU8 10)) motive (λ _ → Ck)
+      | wtrue => ck (toU64 0) (toU64 0) (toU64 0) total (clrBit (clrBit fl (toU64 8)) (toU64 4)) (toU64 0) tb tf
+      | wfalse => ckFail total
+
+def ckTrStep : run Π (+ maxLine : U64) → Π (+ maxTrailer : U64) → Π (+ maxFields : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ ll : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Π (+ b : U8) → Ck :=
+  λ (+ maxLine : U64) → λ (+ maxTrailer : U64) → λ (+ maxFields : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ ll : U64) → λ (+ tb : U64) → λ (+ tf : U64) → λ (+ b : U8) →
+    match (wor (lti maxLine (addi ll (toU64 1))) (lti maxTrailer (addi tb (toU64 1)))) motive (λ _ → Ck)
+      | wtrue => ckFail total
+      | wfalse =>
+          (match (eqi b (toU8 13)) motive (λ _ → Ck)
+            | wtrue =>
+                (match (hasBit fl (toU64 32)) motive (λ _ → Ck)
+                  | wtrue =>
+                      (match (hasBit fl (toU64 16)) motive (λ _ → Ck)
+                        | wtrue => ck (toU64 7) (toU64 0) (toU64 0) total (clrBit fl (toU64 64)) (addi ll (toU64 1)) (addi tb (toU64 1)) tf
+                        | wfalse => ckFail total)
+                  | wfalse => ck (toU64 7) (toU64 0) (toU64 0) total (setBit fl (toU64 64)) (addi ll (toU64 1)) (addi tb (toU64 1)) tf)
+            | wfalse =>
+                (match (eqi b (toU8 10)) motive (λ _ → Ck)
+                  | wtrue => ckFail total
+                  | wfalse =>
+                      (match (hasBit fl (toU64 16)) motive (λ _ → Ck)
+                        | wtrue =>
+                            (match (isValOct b) motive (λ _ → Ck)
+                              | wtrue => ck (toU64 6) (toU64 0) (toU64 0) total (setBit fl (toU64 32)) (addi ll (toU64 1)) (addi tb (toU64 1)) tf
+                              | wfalse => ckFail total)
+                        | wfalse =>
+                            (match (eqi b (toU8 58)) motive (λ _ → Ck)
+                              | wtrue =>
+                                  (match (hasBit fl (toU64 32)) motive (λ _ → Ck)
+                                    | wtrue => ck (toU64 6) (toU64 0) (toU64 0) total (setBit (setBit fl (toU64 16)) (toU64 32)) (addi ll (toU64 1)) (addi tb (toU64 1)) tf
+                                    | wfalse => ckFail total)
+                              | wfalse =>
+                                  (match (wand (isTchar b) (wor (hasBit fl (toU64 32)) (wnot (lti maxFields (addi tf (toU64 1)))))) motive (λ _ → Ck)
+                                    | wtrue => ck (toU64 6) (toU64 0) (toU64 0) total (setBit fl (toU64 32)) (addi ll (toU64 1)) (addi tb (toU64 1)) tf
+                                    | wfalse => ckFail total)))))
+
+def ckTrLfStep : run Π (+ maxLine : U64) → Π (+ maxTrailer : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ ll : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Π (+ b : U8) → Ck :=
+  λ (+ maxLine : U64) → λ (+ maxTrailer : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ ll : U64) → λ (+ tb : U64) → λ (+ tf : U64) → λ (+ b : U8) →
+    match (wor (lti maxLine (addi ll (toU64 1))) (lti maxTrailer (addi tb (toU64 1)))) motive (λ _ → Ck)
+      | wtrue => ckFail total
+      | wfalse =>
+          (match (eqi b (toU8 10)) motive (λ _ → Ck)
+            | wtrue =>
+                (match (hasBit fl (toU64 64)) motive (λ _ → Ck)
+                  | wtrue => ck (toU64 8) (toU64 0) (toU64 0) total fl (toU64 0) (addi tb (toU64 1)) tf
+                  | wfalse => ck (toU64 6) (toU64 0) (toU64 0) total (clrBit (clrBit (clrBit fl (toU64 16)) (toU64 32)) (toU64 64)) (toU64 0) (addi tb (toU64 1)) (addi tf (toU64 1)))
+            | wfalse => ckFail total)
+
+def ckByte : run Π (+ maxLine : U64) → Π (+ maxTrailer : U64) → Π (+ maxFields : U64) → Π (+ st : Ck) → Π (+ b : U8) → Ck :=
+  λ (+ maxLine : U64) → λ (+ maxTrailer : U64) → λ (+ maxFields : U64) → λ (+ st : Ck) → λ (+ b : U8) →
+    match st motive (λ _ → Ck)
+      | ck ph acc rem total fl ll tb tf =>
+          (match (wor (same ph (toU64 8)) (same ph (toU64 9))) motive (λ _ → Ck)
+            | wtrue => st
+            | wfalse =>
+                (match (same ph (toU64 0)) motive (λ _ → Ck)
+                  | wtrue => ckLenStep maxLine acc total fl ll tb tf b
+                  | wfalse =>
+                      (match (same ph (toU64 1)) motive (λ _ → Ck)
+                        | wtrue => ckExtStep maxLine acc rem total fl ll tb tf b
+                        | wfalse =>
+                            (match (same ph (toU64 2)) motive (λ _ → Ck)
+                              | wtrue => ckLenLfStep maxLine rem total fl ll tb tf b
+                              | wfalse =>
+                                  (match (same ph (toU64 3)) motive (λ _ → Ck)
+                                    | wtrue => ckDataStep rem total fl tb tf
+                                    | wfalse =>
+                                        (match (same ph (toU64 4)) motive (λ _ → Ck)
+                                          | wtrue => ckDataCrStep total fl tb tf b
+                                          | wfalse =>
+                                              (match (same ph (toU64 5)) motive (λ _ → Ck)
+                                                | wtrue => ckDataLfStep total fl tb tf b
+                                                | wfalse =>
+                                                    (match (same ph (toU64 6)) motive (λ _ → Ck)
+                                                      | wtrue => ckTrStep maxLine maxTrailer maxFields total fl ll tb tf b
+                                                      | wfalse => ckTrLfStep maxLine maxTrailer total fl ll tb tf b))))))))
+
+-- O(1) bulk chunk-data consumption (never folds over payload bytes).
+def ckTakeData : run Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ tb : U64) → Π (+ tf : U64) → Π (+ n : U64) → ChunkStep :=
+  λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ tb : U64) → λ (+ tf : U64) → λ (+ n : U64) →
+    match (isNil n) motive (λ _ → ChunkStep)
+      | wtrue => chunkStep (toU64 0) (toU64 0) (toU64 0) (toU64 0) (ck (toU64 3) (toU64 0) rem total fl (toU64 0) tb tf)
+      | wfalse =>
+          (match (addc total (minWord rem n)) motive (λ _ → ChunkStep)
+            | wsome nt =>
+                (match (same (minWord rem n) rem) motive (λ _ → ChunkStep)
+                  | wtrue => chunkStep (toU64 1) rem (toU64 0) rem (ck (toU64 4) (toU64 0) (toU64 0) nt fl (toU64 0) tb tf)
+                  | wfalse => chunkStep (toU64 1) n (toU64 0) n (ck (toU64 3) (toU64 0) (subi rem n) nt fl (toU64 0) tb tf))
+            | wnone => chunkStep (toU64 3) (toU64 0) (toU64 0) (toU64 0) (ckFail total))
+
+-- Metadata-phase byte fold: stops at phase 3 (data), 8 (done), or 9 (bad).
+-- Only folds up to the chunk-size/trailer framing prefix (bounded by maxLine /
+-- maxTrailer + 1), never over payload bytes.
+def ckMetaStep : run Π (+ maxLine : U64) → Π (+ maxTrailer : U64) → Π (+ maxFields : U64) → Π (+ b : U8) → Π (+ m : CkMeta) → CkMeta :=
+  λ (+ maxLine : U64) → λ (+ maxTrailer : U64) → λ (+ maxFields : U64) → λ (+ b : U8) → λ (+ m : CkMeta) →
+    match m motive (λ _ → CkMeta)
+      | ckMeta st used stop =>
+          (match (wnot (isNil stop)) motive (λ _ → CkMeta)
+            | wtrue => m
+            | wfalse =>
+                (match (ckByte maxLine maxTrailer maxFields st b) motive (λ _ → CkMeta)
+                  | ck nph nacc nrem ntotal nfl nll ntb ntf =>
+                      (match (wor (same nph (toU64 3)) (wor (same nph (toU64 8)) (same nph (toU64 9)))) motive (λ _ → CkMeta)
+                        | wtrue => ckMeta (ck nph nacc nrem ntotal nfl nll ntb ntf) (addi used (toU64 1)) (toU64 1)
+                        | wfalse => ckMeta (ck nph nacc nrem ntotal nfl nll ntb ntf) (addi used (toU64 1)) (toU64 0))))
+
+-- Upper bound on metadata bytes a single chunkNext call can legally read
+-- before entering phase 3 (data), 8 (done), or 9 (bad):
+--   data CRLF (2) + chunk-size line (maxLine) + trailer section (maxTrailer) + 2.
+def ckMetaCap : run Π (+ maxLine : U64) → Π (+ maxTrailer : U64) → Π (+ n : U64) → U64 :=
+  λ (+ maxLine : U64) → λ (+ maxTrailer : U64) → λ (+ n : U64) →
+    match (addc maxLine maxTrailer) motive (λ _ → U64)
+      | wsome s1 =>
+          (match (addc s1 (toU64 4)) motive (λ _ → U64)
+            | wsome s2 => minWord n s2
+            | wnone => n)
+      | wnone => n
+
+def ckMetaFinish : run Π (+ s : Slice) → Π (+ m : CkMeta) → ChunkStep :=
+  λ (+ s : Slice) → λ (+ m : CkMeta) →
+    match m motive (λ _ → ChunkStep)
+      | ckMeta st used _stop =>
+          (match st motive (λ _ → ChunkStep)
+            | ck ph _acc rem total fl _ll tb tf =>
+                (match (same ph (toU64 9)) motive (λ _ → ChunkStep)
+                  | wtrue => chunkStep (toU64 3) used (toU64 0) (toU64 0) st
+                  | wfalse =>
+                      (match (same ph (toU64 8)) motive (λ _ → ChunkStep)
+                        | wtrue => chunkStep (toU64 2) used (toU64 0) (toU64 0) st
+                        | wfalse =>
+                            (match (same ph (toU64 3)) motive (λ _ → ChunkStep)
+                              | wtrue =>
+                                  (match (isNil (subi (sliceLen s) used)) motive (λ _ → ChunkStep)
+                                    | wtrue => chunkStep (toU64 0) used (toU64 0) (toU64 0) st
+                                    | wfalse =>
+                                        (match (addc total (minWord rem (subi (sliceLen s) used))) motive (λ _ → ChunkStep)
+                                          | wsome nt =>
+                                              (match (same (minWord rem (subi (sliceLen s) used)) rem) motive (λ _ → ChunkStep)
+                                                | wtrue => chunkStep (toU64 1) (addi used rem) used rem (ck (toU64 4) (toU64 0) (toU64 0) nt fl (toU64 0) tb tf)
+                                                | wfalse => chunkStep (toU64 1) (sliceLen s) used (subi (sliceLen s) used) (ck (toU64 3) (toU64 0) (subi rem (subi (sliceLen s) used)) nt fl (toU64 0) tb tf))
+                                          | wnone => chunkStep (toU64 3) used (toU64 0) (toU64 0) (ckFail total)))
+                              | wfalse => chunkStep (toU64 0) used (toU64 0) (toU64 0) st))))
+
+-- Incremental zero-allocation chunked step.
+-- Caller invokes in a loop, advancing the buffer by stepConsumed(step):
+--   ckData:     process slice(buf, stepDataOff, stepDataLen), repeat on remainder.
+--   ckNeedMore: read more socket bytes (consumed == sliceLen(buf)).
+--   ckDone:     body complete; buf[stepConsumed..] starts next pipelined response.
+--   ckBad:      framing error; close connection.
+def chunkNext : run Π (+ maxLine : U64) → Π (+ maxTrailer : U64) → Π (+ maxFields : U64) → Π (+ st : Ck) → Π (+ s : Slice) → ChunkStep :=
+  λ (+ maxLine : U64) → λ (+ maxTrailer : U64) → λ (+ maxFields : U64) → λ (+ st : Ck) → λ (+ s : Slice) →
+    match st motive (λ _ → ChunkStep)
+      | ck ph _acc rem total fl _ll tb tf =>
+          (match (same ph (toU64 9)) motive (λ _ → ChunkStep)
+            | wtrue => chunkStep (toU64 3) (toU64 0) (toU64 0) (toU64 0) st
+            | wfalse =>
+                (match (same ph (toU64 8)) motive (λ _ → ChunkStep)
+                  | wtrue => chunkStep (toU64 2) (toU64 0) (toU64 0) (toU64 0) st
+                  | wfalse =>
+                      (match (same ph (toU64 3)) motive (λ _ → ChunkStep)
+                        | wtrue => ckTakeData rem total fl tb tf (sliceLen s)
+                        | wfalse =>
+                            ckMetaFinish s
+                              (sliceFold CkMeta (ckMeta st (toU64 0) (toU64 0))
+                                (λ (b : U8) → λ (_r : Slice) → λ (m : CkMeta) → ckMetaStep maxLine maxTrailer maxFields b m)
+                                (slice s (toU64 0) (ckMetaCap maxLine maxTrailer (sliceLen s)))))))
+
+def chunkNextDefault : run Π (+ st : Ck) → Π (+ s : Slice) → ChunkStep :=
+  λ (+ st : Ck) → λ (+ s : Slice) →
+    chunkNext defaultMaxLine defaultMaxHeader defaultMaxFields st s
+
+-- ChunkStep getters.
+
+def stepStatus : run Π (+ cs : ChunkStep) → ChunkStatus :=
+  λ (+ cs : ChunkStep) →
+    match cs motive (λ _ → ChunkStatus)
+      | chunkStep st _ _ _ _ => chunkStatusOf st
+
+def stepConsumed : run Π (+ cs : ChunkStep) → U64 :=
+  λ (+ cs : ChunkStep) →
+    match cs motive (λ _ → U64)
+      | chunkStep _ used _ _ _ => used
+
+def stepDataOff : run Π (+ cs : ChunkStep) → U64 :=
+  λ (+ cs : ChunkStep) →
+    match cs motive (λ _ → U64)
+      | chunkStep _ _ off _ _ => off
+
+def stepDataLen : run Π (+ cs : ChunkStep) → U64 :=
+  λ (+ cs : ChunkStep) →
+    match cs motive (λ _ → U64)
+      | chunkStep _ _ _ len _ => len
+
+def stepNext : run Π (+ cs : ChunkStep) → Ck :=
+  λ (+ cs : ChunkStep) →
+    match cs motive (λ _ → Ck)
+      | chunkStep _ _ _ _ nxt => nxt
+
+-- Single-pass whole-buffer chunked scan (for buffered responses and tests).
+-- Tracks consumed wire bytes cleanly, stopping at phase 8 (done) or 9 (bad).
+def ckScanStep : run Π (+ maxLine : U64) → Π (+ maxTrailer : U64) → Π (+ maxFields : U64) → Π (+ b : U8) → Π (+ m : CkMeta) → CkMeta :=
+  λ (+ maxLine : U64) → λ (+ maxTrailer : U64) → λ (+ maxFields : U64) → λ (+ b : U8) → λ (+ m : CkMeta) →
+    match m motive (λ _ → CkMeta)
+      | ckMeta st used stop =>
+          (match (wnot (isNil stop)) motive (λ _ → CkMeta)
+            | wtrue => m
+            | wfalse =>
+                (match (ckByte maxLine maxTrailer maxFields st b) motive (λ _ → CkMeta)
+                  | ck nph nacc nrem ntotal nfl nll ntb ntf =>
+                      (match (wor (same nph (toU64 8)) (same nph (toU64 9))) motive (λ _ → CkMeta)
+                        | wtrue => ckMeta (ck nph nacc nrem ntotal nfl nll ntb ntf) (addi used (toU64 1)) (toU64 1)
+                        | wfalse => ckMeta (ck nph nacc nrem ntotal nfl nll ntb ntf) (addi used (toU64 1)) (toU64 0))))
+
+def ckScanFinish : run Π (+ m : CkMeta) → ChunkScanRes :=
+  λ (+ m : CkMeta) →
+    match m motive (λ _ → ChunkScanRes)
+      | ckMeta st used _stop =>
+          (match st motive (λ _ → ChunkScanRes)
+            | ck ph _acc _rem total _fl _ll _tb _tf =>
+                (match (same ph (toU64 8)) motive (λ _ → ChunkScanRes)
+                  | wtrue => chunkScanRes (toU64 2) used total
+                  | wfalse =>
+                      (match (same ph (toU64 9)) motive (λ _ → ChunkScanRes)
+                        | wtrue => chunkScanRes (toU64 3) used total
+                        | wfalse => chunkScanRes (toU64 0) used total)))
+
+def chunkScan : run Π (+ maxLine : U64) → Π (+ maxTrailer : U64) → Π (+ maxFields : U64) → Π (+ s : Slice) → ChunkScanRes :=
+  λ (+ maxLine : U64) → λ (+ maxTrailer : U64) → λ (+ maxFields : U64) → λ (+ s : Slice) →
+    ckScanFinish
+      (sliceFold CkMeta (ckMeta chunkStart (toU64 0) (toU64 0))
+        (λ (b : U8) → λ (_r : Slice) → λ (m : CkMeta) → ckScanStep maxLine maxTrailer maxFields b m)
+        s)
+
+def chunkScanDefault : run Π (+ s : Slice) → ChunkScanRes :=
+  λ (+ s : Slice) →
+    chunkScan defaultMaxLine defaultMaxHeader defaultMaxFields s
+
+def scanStatus : run Π (+ r : ChunkScanRes) → ChunkStatus :=
+  λ (+ r : ChunkScanRes) →
+    match r motive (λ _ → ChunkStatus)
+      | chunkScanRes st _ _ => chunkStatusOf st
+
+def scanConsumed : run Π (+ r : ChunkScanRes) → U64 :=
+  λ (+ r : ChunkScanRes) →
+    match r motive (λ _ → U64)
+      | chunkScanRes _ used _ => used
+
+def scanTotal : run Π (+ r : ChunkScanRes) → U64 :=
+  λ (+ r : ChunkScanRes) →
+    match r motive (λ _ → U64)
+      | chunkScanRes _ _ total => total
+
+-- Boxed test-wrapper records and Nat helpers so closed equations run as ExUnit tests.
+
+data HeadView : Type where
+  headView : Π (+ st : RespStatus) → Π (+ err : RespErr) → Π (+ ver : RespVer) → Π (+ code : Nat) → Π (+ mode : BodyMode) → Π (+ keep : Keep) → Π (+ hend : Nat) → Π (+ cl : Nat) → Π (+ nf : Nat) → HeadView
+
+data ChunkScanView : Type where
+  chunkScanView : Π (+ st : ChunkStatus) → Π (+ used : Nat) → Π (+ total : Nat) → ChunkScanView
+
+def parseHeadView : run Π (+ rk : ReqKind) → Π (+ maxLine : Nat) → Π (+ maxHeader : Nat) → Π (+ maxFields : Nat) → Π (+ s : Slice) → HeadView :=
+  λ (+ rk : ReqKind) → λ (+ maxLine : Nat) → λ (+ maxHeader : Nat) → λ (+ maxFields : Nat) → λ (+ s : Slice) →
+    match (parseHead rk (toU64 maxLine) (toU64 maxHeader) (toU64 maxFields) s) motive (λ _ → HeadView)
+      | headRes st err ver code mode keep hend cl _sawCL nf =>
+          headView (respStatusOf st) (respErrOf err) (respVerOf ver) (toNat code) (bodyModeOfWord mode) (keepOfWord keep) (toNat hend) (toNat cl) (toNat nf)
+
+def parseHeadDefaultView : run Π (+ rk : ReqKind) → Π (+ s : Slice) → HeadView :=
+  λ (+ rk : ReqKind) → λ (+ s : Slice) →
+    match (parseHeadDefault rk s) motive (λ _ → HeadView)
+      | headRes st err ver code mode keep hend cl _sawCL nf =>
+          headView (respStatusOf st) (respErrOf err) (respVerOf ver) (toNat code) (bodyModeOfWord mode) (keepOfWord keep) (toNat hend) (toNat cl) (toNat nf)
+
+def parseHeadStatus : run Π (+ rk : ReqKind) → Π (+ s : Slice) → RespStatus :=
+  λ (+ rk : ReqKind) → λ (+ s : Slice) → headStatus (parseHeadDefault rk s)
+
+def parseHeadErr : run Π (+ rk : ReqKind) → Π (+ s : Slice) → RespErr :=
+  λ (+ rk : ReqKind) → λ (+ s : Slice) → headErr (parseHeadDefault rk s)
+
+def parseHeadLimErr : run Π (+ rk : ReqKind) → Π (+ maxLine : Nat) → Π (+ maxHeader : Nat) → Π (+ maxFields : Nat) → Π (+ s : Slice) → RespErr :=
+  λ (+ rk : ReqKind) → λ (+ maxLine : Nat) → λ (+ maxHeader : Nat) → λ (+ maxFields : Nat) → λ (+ s : Slice) →
+    headErr (parseHead rk (toU64 maxLine) (toU64 maxHeader) (toU64 maxFields) s)
+
+def parseHeadLimStatus : run Π (+ rk : ReqKind) → Π (+ maxLine : Nat) → Π (+ maxHeader : Nat) → Π (+ maxFields : Nat) → Π (+ s : Slice) → RespStatus :=
+  λ (+ rk : ReqKind) → λ (+ maxLine : Nat) → λ (+ maxHeader : Nat) → λ (+ maxFields : Nat) → λ (+ s : Slice) →
+    headStatus (parseHead rk (toU64 maxLine) (toU64 maxHeader) (toU64 maxFields) s)
+
+def chunkScanViewOf : run Π (+ maxLine : Nat) → Π (+ maxTrailer : Nat) → Π (+ maxFields : Nat) → Π (+ s : Slice) → ChunkScanView :=
+  λ (+ maxLine : Nat) → λ (+ maxTrailer : Nat) → λ (+ maxFields : Nat) → λ (+ s : Slice) →
+    match (chunkScan (toU64 maxLine) (toU64 maxTrailer) (toU64 maxFields) s) motive (λ _ → ChunkScanView)
+      | chunkScanRes st used total => chunkScanView (chunkStatusOf st) (toNat used) (toNat total)
+
+def chunkScanDefaultView : run Π (+ s : Slice) → ChunkScanView :=
+  λ (+ s : Slice) →
+    match (chunkScanDefault s) motive (λ _ → ChunkScanView)
+      | chunkScanRes st used total => chunkScanView (chunkStatusOf st) (toNat used) (toNat total)
+
+def headerCountN : run Π (+ s : Slice) → Nat :=
+  λ (+ s : Slice) → toNat (headerCount s)
+
+def findHeaderBytes : run Π (+ s : Slice) → Π (+ want : Slice) → Slice :=
+  λ (+ s : Slice) → λ (+ want : Slice) → findHeader s want
+
+def headerNameN : run Π (+ s : Slice) → Π (+ idx : Nat) → Slice :=
+  λ (+ s : Slice) → λ (+ idx : Nat) → headerName s (toU64 idx)
+
+def headerValueN : run Π (+ s : Slice) → Π (+ idx : Nat) → Slice :=
+  λ (+ s : Slice) → λ (+ idx : Nat) → headerValue s (toU64 idx)
+
+def fixedEndN : run Π (+ rk : ReqKind) → Π (+ s : Slice) → Nat :=
+  λ (+ rk : ReqKind) → λ (+ s : Slice) → toNat (fixedFramedEnd (parseHeadDefault rk s) s)
+
+-- Evidence: universal properties (RFC 9112 §6.3, §9.3, enum round-trips).
+
+def reqkind-word-rt : evidence Π (rk : ReqKind) → {reqKindOf (reqKindWord rk) ≡ rk : ReqKind} :=
+  λ (rk : ReqKind) →
+    match rk motive (λ x → {reqKindOf (reqKindWord x) ≡ x : ReqKind})
+      | rkNormal => refl
+      | rkHead => refl
+      | rkConnect => refl
+
+def respver-word-rt : evidence Π (v : RespVer) → {respVerOf (respVerWord v) ≡ v : RespVer} :=
+  λ (v : RespVer) →
+    match v motive (λ x → {respVerOf (respVerWord x) ≡ x : RespVer})
+      | rvNone => refl
+      | rv10 => refl
+      | rv11 => refl
+
+def bodymode-word-rt : evidence Π (m : BodyMode) → {bodyModeOfWord (bodyModeWord m) ≡ m : BodyMode} :=
+  λ (m : BodyMode) →
+    match m motive (λ x → {bodyModeOfWord (bodyModeWord x) ≡ x : BodyMode})
+      | bmNone => refl
+      | bmLength => refl
+      | bmChunked => refl
+      | bmClose => refl
+
+def keep-word-rt : evidence Π (k : Keep) → {keepOfWord (keepWord k) ≡ k : Keep} :=
+  λ (k : Keep) →
+    match k motive (λ x → {keepOfWord (keepWord x) ≡ x : Keep})
+      | kClose => refl
+      | kKeep => refl
+
+def respstatus-word-rt : evidence Π (s : RespStatus) → {respStatusOf (respStatusWord s) ≡ s : RespStatus} :=
+  λ (s : RespStatus) →
+    match s motive (λ x → {respStatusOf (respStatusWord x) ≡ x : RespStatus})
+      | rsNeedMore => refl
+      | rsOk => refl
+      | rsErr => refl
+
+def resperr-word-rt : evidence Π (e : RespErr) → {respErrOf (respErrWord e) ≡ e : RespErr} :=
+  λ (e : RespErr) →
+    match e motive (λ x → {respErrOf (respErrWord x) ≡ x : RespErr})
+      | reNone => refl
+      | reBadLineEnd => refl
+      | reLineTooLong => refl
+      | reHeaderTooLarge => refl
+      | reTooManyFields => refl
+      | reBadStatusLine => refl
+      | reBadFieldName => refl
+      | reBadFieldVal => refl
+      | reBadCl => refl
+      | reBadTe => refl
+      | reTeAndCl => refl
+      | reUnsupportedTe => refl
+
+def chunkstatus-word-rt : evidence Π (s : ChunkStatus) → {chunkStatusOf (chunkStatusWord s) ≡ s : ChunkStatus} :=
+  λ (s : ChunkStatus) →
+    match s motive (λ x → {chunkStatusOf (chunkStatusWord x) ≡ x : ChunkStatus})
+      | ckNeedMore => refl
+      | ckData => refl
+      | ckDone => refl
+      | ckBad => refl
+
+-- RFC 9112 §6.3 rule 1: HEAD responses never carry a body, for any status code and framing headers.
+def head-always-no-body : evidence Π (code : U64) → Π (te : WBool) → Π (cl : WBool) → {bodyModeOf rkHead code te cl ≡ bmNone : BodyMode} :=
+  λ (code : U64) → λ (te : WBool) → λ (cl : WBool) → refl
+
+-- RFC 9112 §6.3 rule 1: 100, 101, 103, 204, and 304 never carry a body, for any request kind and headers.
+def status-100-no-body : evidence Π (rk : ReqKind) → Π (te : WBool) → Π (cl : WBool) → {bodyModeOf rk (toU64 100) te cl ≡ bmNone : BodyMode} :=
+  λ (rk : ReqKind) → λ (te : WBool) → λ (cl : WBool) →
+    match rk motive (λ r → {bodyModeOf r (toU64 100) te cl ≡ bmNone : BodyMode})
+      | rkNormal => refl
+      | rkHead => refl
+      | rkConnect => refl
+
+def status-101-no-body : evidence Π (rk : ReqKind) → Π (te : WBool) → Π (cl : WBool) → {bodyModeOf rk (toU64 101) te cl ≡ bmNone : BodyMode} :=
+  λ (rk : ReqKind) → λ (te : WBool) → λ (cl : WBool) →
+    match rk motive (λ r → {bodyModeOf r (toU64 101) te cl ≡ bmNone : BodyMode})
+      | rkNormal => refl
+      | rkHead => refl
+      | rkConnect => refl
+
+def status-204-no-body : evidence Π (rk : ReqKind) → Π (te : WBool) → Π (cl : WBool) → {bodyModeOf rk (toU64 204) te cl ≡ bmNone : BodyMode} :=
+  λ (rk : ReqKind) → λ (te : WBool) → λ (cl : WBool) →
+    match rk motive (λ r → {bodyModeOf r (toU64 204) te cl ≡ bmNone : BodyMode})
+      | rkNormal => refl
+      | rkHead => refl
+      | rkConnect => refl
+
+def status-304-no-body : evidence Π (rk : ReqKind) → Π (te : WBool) → Π (cl : WBool) → {bodyModeOf rk (toU64 304) te cl ≡ bmNone : BodyMode} :=
+  λ (rk : ReqKind) → λ (te : WBool) → λ (cl : WBool) →
+    match rk motive (λ r → {bodyModeOf r (toU64 304) te cl ≡ bmNone : BodyMode})
+      | rkNormal => refl
+      | rkHead => refl
+      | rkConnect => refl
+
+-- RFC 9112 §6.3 rule 2: 200 CONNECT has no body (connection becomes tunnel).
+def connect-200-no-body : evidence Π (te : WBool) → Π (cl : WBool) → {bodyModeOf rkConnect (toU64 200) te cl ≡ bmNone : BodyMode} :=
+  λ (te : WBool) → λ (cl : WBool) → refl
+
+-- RFC 9112 §9.3: a close-delimited response always closes the connection.
+def close-delim-always-closes : evidence Π (rk : ReqKind) → Π (v : RespVer) → Π (code : U64) → Π (cc : WBool) → Π (ckp : WBool) → {keepOf rk v code bmClose cc ckp ≡ kClose : Keep} :=
+  λ (rk : ReqKind) → λ (v : RespVer) → λ (code : U64) → λ (cc : WBool) → λ (ckp : WBool) → refl
+
+-- RFC 9112 §9.3: Connection: close always closes (even if Connection: keep-alive also appeared).
+def conn-close-always-closes : evidence Π (+ rk : ReqKind) → Π (v : RespVer) → Π (+ code : U64) → Π (m : BodyMode) → Π (ckp : WBool) → {keepOf rk v code m wtrue ckp ≡ kClose : Keep} :=
+  λ (+ rk : ReqKind) → λ (v : RespVer) → λ (+ code : U64) → λ (m : BodyMode) → λ (ckp : WBool) →
+    match m motive (λ bm → {keepOf rk v code bm wtrue ckp ≡ kClose : Keep})
+      | bmNone =>
+          (match (wor (same code (toU64 101)) (wand (same (reqKindWord rk) (toU64 2)) (isSuccess2xx code))) motive (λ b → {(match b motive (λ _ → Keep) | wtrue => kClose | wfalse => kClose) ≡ kClose : Keep})
+            | wtrue => refl
+            | wfalse => refl)
+      | bmLength => refl
+      | bmChunked => refl
+      | bmClose => refl
+
+-- 101 Switching Protocols never stays in the HTTP/1.1 keep-alive pool.
+def status-101-closes : evidence Π (rk : ReqKind) → Π (v : RespVer) → Π (cc : WBool) → Π (ckp : WBool) → {keepOf rk v (toU64 101) bmNone cc ckp ≡ kClose : Keep} :=
+  λ (rk : ReqKind) → λ (v : RespVer) → λ (cc : WBool) → λ (ckp : WBool) → refl
+
+-- 200 CONNECT tunnel never stays in the HTTP/1.1 keep-alive pool.
+def connect-200-closes : evidence Π (v : RespVer) → Π (cc : WBool) → Π (ckp : WBool) → {keepOf rkConnect v (toU64 200) bmNone cc ckp ≡ kClose : Keep} :=
+  λ (v : RespVer) → λ (cc : WBool) → λ (ckp : WBool) → refl
+
+-- HTTP/1.0 without Connection: keep-alive always closes.
+def http10-default-closes : evidence Π (+ rk : ReqKind) → Π (+ code : U64) → Π (m : BodyMode) → Π (+ cc : WBool) → {keepOf rk rv10 code m cc wfalse ≡ kClose : Keep} :=
+  λ (+ rk : ReqKind) → λ (+ code : U64) → λ (m : BodyMode) → λ (+ cc : WBool) →
+    match m motive (λ bm → {keepOf rk rv10 code bm cc wfalse ≡ kClose : Keep})
+      | bmNone =>
+          (match (wor (same code (toU64 101)) (wand (same (reqKindWord rk) (toU64 2)) (isSuccess2xx code))) motive (λ b → {(match b motive (λ _ → Keep) | wtrue => kClose | wfalse => (match cc motive (λ _ → Keep) | wtrue => kClose | wfalse => kClose)) ≡ kClose : Keep})
+            | wtrue => refl
+            | wfalse =>
+                (match cc motive (λ c → {(match c motive (λ _ → Keep) | wtrue => kClose | wfalse => kClose) ≡ kClose : Keep})
+                  | wtrue => refl
+                  | wfalse => refl))
+      | bmLength =>
+          (match cc motive (λ c → {(match c motive (λ _ → Keep) | wtrue => kClose | wfalse => kClose) ≡ kClose : Keep})
+            | wtrue => refl
+            | wfalse => refl)
+      | bmChunked =>
+          (match cc motive (λ c → {(match c motive (λ _ → Keep) | wtrue => kClose | wfalse => kClose) ≡ kClose : Keep})
+            | wtrue => refl
+            | wfalse => refl)
+      | bmClose => refl
+
+-- HTTP/1.1 with Content-Length or chunked and no Connection: close keeps alive.
+def http11-cl-keeps : evidence Π (rk : ReqKind) → Π (code : U64) → Π (ckp : WBool) → {keepOf rk rv11 code bmLength wfalse ckp ≡ kKeep : Keep} :=
+  λ (rk : ReqKind) → λ (code : U64) → λ (ckp : WBool) → refl
+
+def http11-chunked-keeps : evidence Π (rk : ReqKind) → Π (code : U64) → Π (ckp : WBool) → {keepOf rk rv11 code bmChunked wfalse ckp ≡ kKeep : Keep} :=
+  λ (rk : ReqKind) → λ (code : U64) → λ (ckp : WBool) → refl
+
+-- Closed equations (each runs as an ExUnit test too).
+
+-- Status line & basic framing.
+def resp-200-cl : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    ≡ headView rsOk reNone rv11 200 bmLength kKeep 38 5 1 : HeadView} := refl
+
+def resp-200-no-reason : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n"
+    ≡ headView rsOk reNone rv11 200 bmLength kKeep 35 0 1 : HeadView} := refl
+
+def resp-200-empty-reason : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n"
+    ≡ headView rsOk reNone rv11 200 bmLength kKeep 36 0 1 : HeadView} := refl
+
+def resp-200-chunked : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    ≡ headView rsOk reNone rv11 200 bmChunked kKeep 47 0 1 : HeadView} := refl
+
+def resp-200-chunked-case : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 200 OK\r\ntransfer-encoding: \tChUnKeD \r\n\r\n"
+    ≡ headView rsOk reNone rv11 200 bmChunked kKeep 49 0 1 : HeadView} := refl
+
+def resp-200-close-delim : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody"
+    ≡ headView rsOk reNone rv11 200 bmClose kClose 45 0 1 : HeadView} := refl
+
+def resp-200-close-delim-beats-ka : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n"
+    ≡ headView rsOk reNone rv11 200 bmClose kClose 43 0 1 : HeadView} := refl
+
+def resp-10-default-close : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nabc"
+    ≡ headView rsOk reNone rv10 200 bmLength kClose 38 3 1 : HeadView} := refl
+
+def resp-10-keep-alive : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\nContent-Length: 3\r\n\r\nabc"
+    ≡ headView rsOk reNone rv10 200 bmLength kKeep 62 3 2 : HeadView} := refl
+
+def resp-11-conn-close : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 200 OK\r\nConnection: keep-alive, close\r\nContent-Length: 0\r\n\r\n"
+    ≡ headView rsOk reNone rv11 200 bmLength kClose 69 0 2 : HeadView} := refl
+
+def resp-11-conn-close-then-ka : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 200 OK\r\nConnection: close\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"
+    ≡ headView rsOk reNone rv11 200 bmLength kClose 81 0 3 : HeadView} := refl
+
+-- No-body responses: HEAD, 1xx, 204, 304, 2xx CONNECT.
+def resp-head-with-cl : evidence
+  {parseHeadDefaultView rkHead b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
+    ≡ headView rsOk reNone rv11 200 bmNone kKeep 40 100 1 : HeadView} := refl
+
+def resp-head-with-chunked : evidence
+  {parseHeadDefaultView rkHead b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    ≡ headView rsOk reNone rv11 200 bmNone kKeep 47 0 1 : HeadView} := refl
+
+def resp-100-continue : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 100 Continue\r\n\r\n"
+    ≡ headView rsOk reNone rv11 100 bmNone kKeep 25 0 0 : HeadView} := refl
+
+def resp-101-upgrade : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    ≡ headView rsOk reNone rv11 101 bmNone kClose 77 0 2 : HeadView} := refl
+
+def resp-103-hints : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"
+    ≡ headView rsOk reNone rv11 103 bmNone kKeep 57 0 1 : HeadView} := refl
+
+def resp-204-empty : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 204 No Content\r\n\r\n"
+    ≡ headView rsOk reNone rv11 204 bmNone kKeep 27 0 0 : HeadView} := refl
+
+def resp-204-cl-zero : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+    ≡ headView rsOk reNone rv11 204 bmNone kKeep 46 0 1 : HeadView} := refl
+
+def resp-304-with-cl : evidence
+  {parseHeadDefaultView rkNormal b"HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n"
+    ≡ headView rsOk reNone rv11 304 bmNone kKeep 49 42 1 : HeadView} := refl
+
+def resp-connect-200 : evidence
+  {parseHeadDefaultView rkConnect b"HTTP/1.1 200 Connection Established\r\n\r\n"
+    ≡ headView rsOk reNone rv11 200 bmNone kClose 39 0 0 : HeadView} := refl
+
+def resp-connect-407 : evidence
+  {parseHeadDefaultView rkConnect b"HTTP/1.1 407 Proxy Auth Required\r\nContent-Length: 4\r\n\r\nauth"
+    ≡ headView rsOk reNone rv11 407 bmLength kKeep 55 4 1 : HeadView} := refl
+
+-- Incomplete buffers (need-more).
+def resp-need-empty : evidence {parseHeadStatus rkNormal b"" ≡ rsNeedMore : RespStatus} := refl
+def resp-need-partial-status : evidence {parseHeadStatus rkNormal b"HTTP/1.1 200" ≡ rsNeedMore : RespStatus} := refl
+def resp-need-split-crlf : evidence {parseHeadStatus rkNormal b"HTTP/1.1 200 OK\r" ≡ rsNeedMore : RespStatus} := refl
+def resp-need-no-blank : evidence {parseHeadStatus rkNormal b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n" ≡ rsNeedMore : RespStatus} := refl
+def resp-need-final-cr : evidence {parseHeadStatus rkNormal b"HTTP/1.1 200 OK\r\n\r" ≡ rsNeedMore : RespStatus} := refl
+
+-- Malformed line endings (bare LF, bare CR).
+def resp-err-bare-lf-status : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\n\n" ≡ reBadLineEnd : RespErr} := refl
+def resp-err-bare-lf-hdr : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nX: 1\n\r\n" ≡ reBadLineEnd : RespErr} := refl
+def resp-err-bare-cr-status : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 O\rK\r\n\r\n" ≡ reBadLineEnd : RespErr} := refl
+def resp-err-bare-cr-val : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n" ≡ reBadLineEnd : RespErr} := refl
+def resp-err-bare-cr-partial : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\rX" ≡ reBadLineEnd : RespErr} := refl
+
+-- Malformed status lines.
+def resp-err-ver-h2 : evidence {parseHeadErr rkNormal b"HTTP/2.0 200 OK\r\n\r\n" ≡ reBadStatusLine : RespErr} := refl
+def resp-err-ver-case : evidence {parseHeadErr rkNormal b"http/1.1 200 OK\r\n\r\n" ≡ reBadStatusLine : RespErr} := refl
+def resp-err-code-099 : evidence {parseHeadErr rkNormal b"HTTP/1.1 099 Bad\r\n\r\n" ≡ reBadStatusLine : RespErr} := refl
+def resp-err-code-short : evidence {parseHeadErr rkNormal b"HTTP/1.1 20 OK\r\n\r\n" ≡ reBadStatusLine : RespErr} := refl
+def resp-err-code-nosp : evidence {parseHeadErr rkNormal b"HTTP/1.1 200OK\r\n\r\n" ≡ reBadStatusLine : RespErr} := refl
+def resp-err-double-sp : evidence {parseHeadErr rkNormal b"HTTP/1.1  200 OK\r\n\r\n" ≡ reBadStatusLine : RespErr} := refl
+def resp-err-reason-nul : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 O\x00K\r\n\r\n" ≡ reBadStatusLine : RespErr} := refl
+
+-- Malformed header names and values (obs-fold, space before colon, CTL).
+def resp-err-obs-fold : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\n\r\n" ≡ reBadFieldName : RespErr} := refl
+def resp-err-space-before-colon : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\n" ≡ reBadFieldName : RespErr} := refl
+def resp-err-no-colon : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nNoColon\r\n\r\n" ≡ reBadFieldName : RespErr} := refl
+def resp-err-empty-name : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\n: val\r\n\r\n" ≡ reBadFieldName : RespErr} := refl
+def resp-err-val-nul : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nX: a\x00b\r\n\r\n" ≡ reBadFieldVal : RespErr} := refl
+def resp-err-val-del : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nX: a\x7fb\r\n\r\n" ≡ reBadFieldVal : RespErr} := refl
+
+-- Framing & smuggling rejection (RFC 9112 §6.1, §6.2, §6.3).
+def resp-err-te-and-cl : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n" ≡ reTeAndCl : RespErr} := refl
+def resp-err-cl-and-te : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n" ≡ reTeAndCl : RespErr} := refl
+def resp-err-dup-cl-same : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n" ≡ reBadCl : RespErr} := refl
+def resp-err-dup-cl-diff : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n" ≡ reBadCl : RespErr} := refl
+def resp-err-cl-list : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\n" ≡ reBadCl : RespErr} := refl
+def resp-err-cl-plus : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n" ≡ reBadCl : RespErr} := refl
+def resp-err-cl-empty : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nContent-Length:\r\n\r\n" ≡ reBadCl : RespErr} := refl
+def resp-err-cl-overflow : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n" ≡ reBadCl : RespErr} := refl
+def resp-err-cl-on-204 : evidence {parseHeadErr rkNormal b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n" ≡ reBadCl : RespErr} := refl
+def resp-err-cl-on-100 : evidence {parseHeadErr rkNormal b"HTTP/1.1 100 Continue\r\nContent-Length: 1\r\n\r\n" ≡ reBadCl : RespErr} := refl
+def resp-err-te-on-10 : evidence {parseHeadErr rkNormal b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" ≡ reBadTe : RespErr} := refl
+def resp-err-te-on-204 : evidence {parseHeadErr rkNormal b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n" ≡ reBadTe : RespErr} := refl
+def resp-err-te-on-100 : evidence {parseHeadErr rkNormal b"HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n" ≡ reBadTe : RespErr} := refl
+def resp-err-te-param : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked;q=1\r\n\r\n" ≡ reBadTe : RespErr} := refl
+def resp-err-te-double-chunked : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n" ≡ reBadTe : RespErr} := refl
+def resp-err-te-double-line : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n" ≡ reBadTe : RespErr} := refl
+def resp-err-te-not-final : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n" ≡ reBadTe : RespErr} := refl
+def resp-err-te-gzip : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n" ≡ reUnsupportedTe : RespErr} := refl
+def resp-err-te-gzip-chunked : evidence {parseHeadErr rkNormal b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n" ≡ reUnsupportedTe : RespErr} := refl
+
+-- Bounded line, header, and field-count limits.
+def resp-lim-line-exact : evidence
+  {parseHeadLimStatus rkNormal 17 64 8 b"HTTP/1.1 200 OK\r\n\r\n" ≡ rsOk : RespStatus} := refl
+
+def resp-lim-line-over : evidence
+  {parseHeadLimErr rkNormal 16 64 8 b"HTTP/1.1 200 OK\r\n\r\n" ≡ reLineTooLong : RespErr} := refl
+
+def resp-lim-line-partial-over : evidence
+  {parseHeadLimErr rkNormal 10 64 8 b"HTTP/1.1 200 OK" ≡ reLineTooLong : RespErr} := refl
+
+def resp-lim-hdr-exact : evidence
+  {parseHeadLimStatus rkNormal 64 19 8 b"HTTP/1.1 200 OK\r\n\r\n" ≡ rsOk : RespStatus} := refl
+
+def resp-lim-hdr-over : evidence
+  {parseHeadLimErr rkNormal 64 18 8 b"HTTP/1.1 200 OK\r\n\r\n" ≡ reHeaderTooLarge : RespErr} := refl
+
+def resp-lim-hdr-body-beyond : evidence
+  {parseHeadLimStatus rkNormal 64 38 8 b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello world!" ≡ rsOk : RespStatus} := refl
+
+def resp-lim-fields-exact : evidence
+  {parseHeadLimStatus rkNormal 64 128 2 b"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\n" ≡ rsOk : RespStatus} := refl
+
+def resp-lim-fields-over : evidence
+  {parseHeadLimErr rkNormal 64 128 1 b"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\n" ≡ reTooManyFields : RespErr} := refl
+
+-- Header accessors and fixed framing.
+def resp-hdr-count : evidence
+  {headerCountN b"HTTP/1.1 200 OK\r\nHost: a\r\nX-Foo:  bar \t\r\n\r\n" ≡ 2 : Nat} := refl
+
+def resp-hdr-find : evidence
+  {findHeaderBytes b"HTTP/1.1 200 OK\r\nX-Foo:  bar \t\r\n\r\n" b"x-foo" ≡ b"bar" : Slice} := refl
+
+def resp-hdr-name-0 : evidence
+  {headerNameN b"HTTP/1.1 200 OK\r\nX-Foo: bar\r\n\r\n" 0 ≡ b"X-Foo" : Slice} := refl
+
+def resp-hdr-val-0 : evidence
+  {headerValueN b"HTTP/1.1 200 OK\r\nX-Foo:  bar \r\n\r\n" 0 ≡ b"bar" : Slice} := refl
+
+def resp-reason-ok : evidence
+  {reasonView b"HTTP/1.1 404 Not Found\r\n\r\n" ≡ b"Not Found" : Slice} := refl
+
+def resp-reason-empty : evidence
+  {reasonView b"HTTP/1.1 200\r\n\r\n" ≡ b"" : Slice} := refl
+
+def resp-fixed-end-cl : evidence
+  {fixedEndN rkNormal b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloNEXT" ≡ 43 : Nat} := refl
+
+def resp-fixed-end-head : evidence
+  {fixedEndN rkHead b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nNEXT" ≡ 38 : Nat} := refl
+
+-- Chunked transfer-coding equations.
+def chunk-empty : evidence
+  {chunkScanDefaultView b"0\r\n\r\n" ≡ chunkScanView ckDone 5 0 : ChunkScanView} := refl
+
+def chunk-hello : evidence
+  {chunkScanDefaultView b"5\r\nhello\r\n0\r\n\r\n" ≡ chunkScanView ckDone 15 5 : ChunkScanView} := refl
+
+def chunk-two-pipelined : evidence
+  {chunkScanDefaultView b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\nNEXT" ≡ chunkScanView ckDone 24 9 : ChunkScanView} := refl
+
+def chunk-ext-quoted : evidence
+  {chunkScanDefaultView b"3;a=1;b=\"x\\\"y\"\r\nabc\r\n0;last\r\n\r\n" ≡ chunkScanView ckDone 31 3 : ChunkScanView} := refl
+
+def chunk-trailers : evidence
+  {chunkScanDefaultView b"2\r\nhi\r\n0\r\nX-Check: ok\r\n\r\n" ≡ chunkScanView ckDone 25 2 : ChunkScanView} := refl
+
+def chunk-need-more : evidence
+  {chunkScanDefaultView b"5\r\nhel" ≡ chunkScanView ckNeedMore 6 3 : ChunkScanView} := refl
+
+def chunk-bad-bare-lf : evidence
+  {chunkScanDefaultView b"0\n\r\n" ≡ chunkScanView ckBad 2 0 : ChunkScanView} := refl
+
+def chunk-bad-ext-bare-semi : evidence
+  {chunkScanDefaultView b"0;\r\n\r\n" ≡ chunkScanView ckBad 3 0 : ChunkScanView} := refl
+
+def chunk-bad-bws-no-semi : evidence
+  {chunkScanDefaultView b"5 \r\nhello\r\n0\r\n\r\n" ≡ chunkScanView ckBad 3 0 : ChunkScanView} := refl
+
+def chunk-bad-data-crlf : evidence
+  {chunkScanDefaultView b"2\r\nhiXX" ≡ chunkScanView ckBad 6 2 : ChunkScanView} := refl
+
+def chunk-bad-trailer-nocolon : evidence
+  {chunkScanDefaultView b"0\r\nBadLine\r\n\r\n" ≡ chunkScanView ckBad 11 0 : ChunkScanView} := refl
+
+def chunk-bad-line-limit : evidence
+  {chunkScanViewOf 4 64 8 b"0000\r\n\r\n" ≡ chunkScanView ckBad 5 0 : ChunkScanView} := refl
+
+def chunk-bad-trailer-limit : evidence
+  {chunkScanViewOf 64 8 8 b"0\r\nX: 1234\r\n\r\n" ≡ chunkScanView ckBad 12 0 : ChunkScanView} := refl
+
+def chunk-bad-trailer-fields : evidence
+  {chunkScanViewOf 64 64 1 b"0\r\nA: 1\r\nB: 2\r\n\r\n" ≡ chunkScanView ckBad 10 0 : ChunkScanView} := refl
