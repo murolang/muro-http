@@ -19,7 +19,10 @@
 enum {
   H2_MIN_SLOTS = 64,
   H2_FIELDS = 128,
-  H2_OUT_PAUSE = 1 << 20,
+  /* Output high water. A busy connection refills this every batch, and
+     the allocator keeps the peak for the life of the socket. 64 KiB is
+     one default connection window; a larger batch only adds RSS. */
+  H2_OUT_PAUSE = 64 * 1024,
   H2_IN_MAX = 256 * 1024,
   /* Stream table bound: 2 * HOST_H2_MAX_STREAMS slots. */
   H2_MAX_SLOTS = 2 * HOST_H2_MAX_STREAMS,
@@ -290,7 +293,9 @@ static uint8_t *dyn_dup(const uint8_t *p, size_t n) {
 static int grow(uint8_t **b, size_t *n, size_t *cap, const void *p, size_t k) {
   if (k > (size_t)-1 - *n) return -1;
   if (*n + k > *cap) {
-    size_t nc = *cap ? *cap : 256;
+    /* Small requests never touch more than a couple of hundred bytes.
+       Starting at 256 kept that slack on every reused stream slot. */
+    size_t nc = *cap ? *cap : 64;
     while (nc < *n + k) {
       if (nc > ((size_t)-1) / 2) return -1;
       nc *= 2;
@@ -1035,7 +1040,7 @@ static int fields_set(H2Stream *s, const uint8_t *str, size_t str_len, const H2S
     if (grow(&s->fstr, &used, &s->fstr_cap, NULL, str_len ? str_len : 1) < 0) return -1;
   }
   if (s->fields_cap < nt || !s->fields) {
-    int want = nt < 16 ? 16 : nt;
+    int want = nt < 8 ? 8 : nt;
     H2Field *f = realloc(s->fields, (size_t)want * sizeof *f);
     if (!f) return -1;
     s->fields = f;
@@ -1399,8 +1404,14 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
       body = NULL;
     else
 #endif
-    body = keep_copy(&c->xb, &c->xb_cap, resp.body, resp.body_len);
-    body_n = resp.body_len;
+    {
+      size_t placed = 0;
+      if (grow(&s->resp_body, &placed, &s->resp_body_cap, resp.body, resp.body_len) < 0) body = NULL;
+      else {
+        body = s->resp_body;
+        body_n = resp.body_len;
+      }
+    }
     if (!body) {
       muro_http_reset();
       if (!ended) {
@@ -2090,7 +2101,10 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
     return -1;
   }
   if (!no_body && body_len && body) {
-    if (grow(&s->resp_body, &body_n, &s->resp_body_cap, body, body_len) < 0) {
+    /* maybe_respond copies the body straight into this buffer so the
+       arena can be reset. A second copy would double the bytes. */
+    if (body == s->resp_body) body_n = body_len;
+    else if (grow(&s->resp_body, &body_n, &s->resp_body_cap, body, body_len) < 0) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
     }

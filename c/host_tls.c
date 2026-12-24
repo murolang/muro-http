@@ -308,7 +308,11 @@ static int tls_attach(MuroHttpConfig *cfg, SSL_CTX_alpn_select_cb_func alpn) {
   );
   /* A short write is reported like write(2). The step keeps the span
      parked, so a retry after WANT_WRITE sends the same bytes. */
-  SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  /* RELEASE_BUFFERS drops the ~34 KiB read and write buffers of an
+     idle connection. A connection that is writing or reading still
+     holds them, so a saturated bench does not pay a realloc per record. */
+  SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
+                            SSL_MODE_RELEASE_BUFFERS);
   /* One read(2) takes every record that has arrived, instead of a
      5-octet header read and a body read per record. tls_pending
      reports what stays buffered. */
