@@ -500,9 +500,9 @@ rewritten first, the same way as HTTP/1.1. `HEAD`, 204, and 304 send no `DATA`. 
 `close_after` does not close the HTTP/2 connection.
 
 The server's first flight is a non-ACK `SETTINGS` (header table
-`hpack_advertisedHeaderTable()` (4096), push disabled, `h2_max_streams` concurrent streams (default 100, 1 through 256, set with `--h2-max-streams`), initial window `h2sem_recvInitialWindow(max_body)` (`clamp(max_body, 65535, 2^31-1)`),
+`hpack_advertisedHeaderTable()` (4096), push disabled, `h2_max_streams` concurrent streams (default 100, 1 through 256, set with `--h2-max-streams`), initial window `h2sem_recvInitialWindow(max_body)` (`clamp(max_body + 16384, 65535, 2^31-1)`),
 max frame 16384, max header list `h2_defaultMaxHeaderBlock()` (65536)). After a valid preface it adds a one-time connection
-`WINDOW_UPDATE` of `h2sem_recvConnRaise(max_body)` octets when `max_body > 65535`. Client `SETTINGS` is acked.
+`WINDOW_UPDATE` of `h2sem_recvConnRaise(max_body)` octets when `max_body > 49151`. Client `SETTINGS` is acked.
 `SETTINGS_HEADER_TABLE_SIZE` caps the encoder dynamic table via
 `hpack_encoderTableCap` (`min(peer, 4096)`).
 `SETTINGS_INITIAL_WINDOW_SIZE` adjusts every existing stream send
@@ -519,22 +519,32 @@ field block the host discards (a refused stream, a stream already
 reset, or a stream error on `HEADERS`) is still decoded, so the
 HPACK dynamic table stays aligned with the peer. A decode failure
 is `GOAWAY` `COMPRESSION_ERROR`. The request body is buffered up
-to `max_body`, then the handler runs. A body past that cap is
-answered `413` with no body and the connection stays up. An
+to `max_body`, then the handler runs. A declared `content-length`
+above `max_body` (without `END_STREAM`) is rejected at `HEADERS` with
+`413`, and a `DATA` frame past `max_body` is answered `413` with no
+body (`h2sem_bodyHeaderAdmit`, `h2sem_bodyDataAdmit`); if the client
+half is still open, the server immediately sends `RST_STREAM`
+`NO_ERROR` (RFC 9113 §8.1) to close the stream and free its slot,
+while the connection stays up. Concurrent uploads whose combined
+buffered bytes would exceed `h2sem_recvBodyBudget(max_body)`
+(`recvLimit - 16384` when `max_body` is at most 2147467263, and
+`min(max_body, 2^31-1)` from 2147467264 through 2147483647) are refused on the offending stream with
+`RST_STREAM` `REFUSED_STREAM` and release their held credit so active
+streams cannot deadlock. An
 allocation failure while copying a decoded field, building the
 HTTP/1.1 request image, updating the dynamic table, buffering
 the body, copying the handler response, or queueing the
 response is `GOAWAY` `INTERNAL_ERROR`, and the connection
 stops reading. Response `DATA` is split by the
 peer max frame size and by `dataSend` on the connection and stream
-windows, and it resumes when a `WINDOW_UPDATE` arrives. Receive windows start at `h2sem_recvInitialWindow(max_body)` and are
-managed by `h2sem_recvData` and `h2sem_recvRelease`: unbuffered
-octets (padding or dropped/413/reset frames) are refunded at once,
-while buffered request-body octets stay charged against the
-connection window until the body is released (after the handler
-response is copied, on 413 discard, on `RST_STREAM`, or on slot
-release), bounding buffered request bodies across a connection to
-`h2sem_recvLimit(max_body)`.
+windows, and it resumes when a `WINDOW_UPDATE` arrives. Receive windows start at `h2sem_recvInitialWindow(max_body)` (at least 16 KiB above `max_body` when `max_body` is at most 2147467263; from 2147467264 through 2147483647 the window stays at 2^31-1 and that headroom shrinks so the budget still covers `max_body`) and are managed by
+`h2sem_recvData` and `h2sem_recvRelease`: unbuffered octets (padding
+or dropped/413/refused/reset frames) are refunded at once, while
+buffered request-body octets stay charged against the connection
+window until the body is released (after the handler response is
+copied, on 413 discard, on `RST_STREAM`, or on slot release), bounding
+buffered request bodies across a connection to
+`h2sem_recvBodyBudget(max_body)`.
 
 A response `pull` is not capped by `max_body`. That limit applies
 to the request body only. The host calls `pull` with the number of

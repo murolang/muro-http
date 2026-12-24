@@ -2658,12 +2658,20 @@ static uint64_t wu_sum(const uint8_t *p, size_t n, uint32_t sid) {
   return total;
 }
 
-/* RFC 9113 §6.5.2 & §6.9 receive-window policy: sizing from max_body,
-   one-time connection raise, hold-until-release connection bound,
-   refund on handler completion / peer RST / 413 discard, and immediate
-   padding refund on both connection and stream windows. */
+/* RFC 9113 §6.5.2, §6.9, §8.1 receive-window policy: sizing with 16 KiB
+   headroom from max_body, one-time connection raise, hold-until-release
+   connection body budget (REFUSED_STREAM instead of deadlock), immediate
+   413 at HEADERS on content-length > max_body, 413 + RST_STREAM(NO_ERROR)
+   on open streams past max_body (including max_body >= 65535), refund on
+   handler completion / peer RST / 413 / REFUSED_STREAM, and padding refund. */
 static void test_recv_window_policy(void) {
   static const uint8_t POST_BLOCK[] = {0x83, 0x86, 0x84};
+  /* POST https / + content-length: 65536 (literal without indexing, idx 28 = 0x0f 0x0d) */
+  static const uint8_t POST_CL_65536[] = {0x83, 0x86, 0x84, 0x0f, 0x0d, 0x05, '6', '5', '5', '3', '6'};
+  /* POST https / + content-length: 65535 */
+  static const uint8_t POST_CL_65535[] = {0x83, 0x86, 0x84, 0x0f, 0x0d, 0x05, '6', '5', '5', '3', '5'};
+  /* POST https / + content-length: 1 */
+  static const uint8_t POST_CL_1[] = {0x83, 0x86, 0x84, 0x0f, 0x0d, 0x01, '1'};
   static uint8_t chunk[16384];
   uint8_t b[131072];
   size_t n, pn = 0;
@@ -2671,13 +2679,13 @@ static void test_recv_window_policy(void) {
   HostH2 *c;
   memset(chunk, 'a', sizeof chunk);
 
-  /* 1. Sizing: small max_body advertises 65535 and sends no initial conn WU;
-     larger max_body advertises max_body and sends one-time raise (max_body - 65535). */
+  /* 1. Sizing: max(max_body + 16384, 65535) capped at 2^31-1. */
   {
-    static const uint64_t caps[] = {0, 8, 65535, 100000, 8388608};
+    static const uint64_t caps[] = {0, 8, 49151, 49152, 65535, 100000, 8388608};
     for (size_t k = 0; k < sizeof(caps) / sizeof(caps[0]); k++) {
-      uint64_t want = caps[k] < 65535 ? 65535 : caps[k];
-      uint64_t want_raise = want - 65535;
+      uint64_t target = caps[k] + 16384u;
+      uint64_t want = target < 65535u ? 65535u : target;
+      uint64_t want_raise = want - 65535u;
       c = host_h2_new(handle, NULL, caps[k], 16);
       CHECK(c != NULL, "recv policy alloc %llu", (unsigned long long)caps[k]);
       if (!c) continue;
@@ -2698,8 +2706,11 @@ static void test_recv_window_policy(void) {
     }
   }
 
-  /* 2. Hold-until-release & connection bound: two streams fill all 65535
-     bytes with no WU emitted; 1 more byte triggers GOAWAY FLOW_CONTROL_ERROR (3). */
+  /* 2. Hold-until-release & connection body budget: with max_body 65535,
+     recvLimit is 81919 and recvBodyBudget is 65535. Two streams fill 65535
+     with no WU emitted (16384 headroom stays open); 1 more byte on stream 3
+     triggers RST_STREAM(REFUSED_STREAM) and refunds stream 3's 25535 bytes
+     so stream 1 can still finish cleanly (no deadlock, no GOAWAY). */
   c = host_h2_new(handle, NULL, 65535, 16);
   CHECK(c != NULL, "alloc recv bound");
   if (c) {
@@ -2723,10 +2734,57 @@ static void test_recv_window_policy(void) {
           (unsigned long long)wu_sum(p, pn, 0), (unsigned long long)wu_sum(p, pn, 1),
           (unsigned long long)wu_sum(p, pn, 3));
 
-    /* 1 byte past connection window -> GOAWAY FLOW_CONTROL_ERROR (3). */
-    n = put_frame(b, sizeof b, 0, 0x01, 3, chunk, 1);
-    CHECK(host_h2_input(c, b, n) < 0, "recv bound over 65535 rejected");
-    expect_goaway_code(c, 3, "recv bound over 65535");
+    /* 1 byte past connection body budget (still within 16384 headroom) ->
+       stream 3 gets RST_STREAM REFUSED_STREAM (7) and releases 25536 octets. */
+    n = put_frame(b, sizeof b, 0, 0x00, 3, chunk, 1);
+    CHECK(host_h2_input(c, b, n) == 0, "conn budget breach keeps conn open");
+    CHECK(!host_h2_closing(c), "conn budget breach no goaway");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && rst_code(p, pn, 3) == 7, "stream 3 refused got %ld want 7",
+          p ? rst_code(p, pn, 3) : -1L);
+    CHECK(wu_sum(p, pn, 0) == 25536, "stream 3 refuse refunded %llu want 25536",
+          (unsigned long long)wu_sum(p, pn, 0));
+    host_h2_consume(c, pn);
+
+    /* Stream 1 is unaffected and finishes cleanly with 200. */
+    n = put_frame(b, sizeof b, 0, 0x01, 1, chunk, 10000);
+    CHECK(host_h2_input(c, b, n) == 0, "stream 1 finishes after stream 3 refused");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 1) && rst_code(p, pn, 1) < 0, "stream 1 answered cleanly");
+    CHECK(wu_sum(p, pn, 0) == 50000, "stream 1 refunded %llu want 50000",
+          (unsigned long long)wu_sum(p, pn, 0));
+    host_h2_free(c);
+  }
+
+  /* 2b. With max_body 65535 the connection window keeps 16384 octets above
+     the body budget (recvLimit 81919, recvBodyBudget 65535). After stream 1
+     holds 40000 and stream 3 holds 25535, that headroom is what remains of
+     the connection window. One more 16384-octet DATA frame on stream 1 fits
+     in the window, so this is not a connection FLOW_CONTROL_ERROR. The
+     assertions are that host_h2_input returns 0 and the connection does not
+     close. The frame is past the body budget (the host refuses that stream);
+     this block does not assert a GOAWAY. */
+  c = host_h2_new(handle, NULL, 65535, 16);
+  CHECK(c != NULL, "alloc recv flow error");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "recv flow preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    /* 40000 on stream 1 and 25535 on stream 3 fill the body budget.
+       The connection window is the remaining 16384. */
+    n = put_frame(b, sizeof b, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 7232);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 3, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 9151);
+    CHECK(host_h2_input(c, b, n) == 0, "flow fill ok");
+    /* 16384 more octets fit in the remaining window. */
+    n = put_frame(b, sizeof b, 0, 0x00, 1, chunk, 16384);
+    CHECK(host_h2_input(c, b, n) == 0, "16384 fits headroom and refuses cleanly");
+    CHECK(!host_h2_closing(c), "still no goaway");
     host_h2_free(c);
   }
 
@@ -2748,7 +2806,7 @@ static void test_recv_window_policy(void) {
     n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 16384);
     n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 9151); /* 25535 */
     CHECK(host_h2_input(c, b, n) == 0, "recv refund fill ok");
-    /* Finish stream 1 with empty DATA+END_STREAM at window 0. */
+    /* Finish stream 1 with empty DATA+END_STREAM -> releases 40000. */
     n = put_frame(b, sizeof b, 0, 0x01, 1, NULL, 0);
     CHECK(host_h2_input(c, b, n) == 0, "recv refund end stream 1");
     p = host_h2_pending(c, &pn);
@@ -2767,7 +2825,119 @@ static void test_recv_window_policy(void) {
     host_h2_free(c);
   }
 
-  /* 4. Refund on peer RST_STREAM and on 413 body discard. */
+  /* 3b. Issue #126: max_body + 1 upload (with max_body >= 65535) does NOT stall:
+     headroom lets the overflowing DATA frame arrive, returns 413 + RST_STREAM(NO_ERROR)
+     when END_STREAM is clear, frees the stream slot, and handles in-flight trailing DATA. */
+  c = host_h2_new(handle, NULL, 65535, 1); /* max_streams = 1 proves slot closes! */
+  CHECK(c != NULL, "alloc 413 headroom+rst");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "413 headroom preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+
+    /* Upload exactly max_body (65535) bytes without END_STREAM, then 1 byte without END_STREAM. */
+    n = put_frame(b, sizeof b, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 16383); /* 65535 */
+    CHECK(host_h2_input(c, b, n) == 0, "upload exact 65535 ok");
+    p = host_h2_pending(c, &pn);
+    CHECK(wu_sum(p, pn, 0) == 0, "no WU at exact 65535");
+
+    /* Byte 65536 (no END_STREAM) fits in the 16384 headroom -> 413 + RST_STREAM(NO_ERROR).
+       A pipelined trailing DATA(500) in the same read refunds conn window and does not
+       kill the connection or emit a second RST_STREAM. */
+    n = put_frame(b, sizeof b, 0, 0x00, 1, chunk, 1);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 1, chunk, 500);
+    CHECK(host_h2_input(c, b, n) == 0, "byte 65536 + pipelined DATA triggers 413");
+    CHECK(!host_h2_closing(c), "413 stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 1) && contains(p, pn, "413"), "413 sent on stream 1");
+    CHECK(p && rst_code(p, pn, 1) == 0, "413 open stream sent RST_STREAM(NO_ERROR) got %ld",
+          p ? rst_code(p, pn, 1) : -1L);
+    CHECK(wu_sum(p, pn, 0) == 66036, "413 + pipelined DATA refunded %llu want 66036",
+          (unsigned long long)wu_sum(p, pn, 0));
+    host_h2_consume(c, pn);
+
+    /* A later DATA(200) after the closed slot has been released still refunds conn window
+       and replies RST_STREAM(STREAM_CLOSED) (5) without closing the connection. */
+    n = put_frame(b, sizeof b, 0, 0x01, 1, chunk, 200);
+    CHECK(host_h2_input(c, b, n) == 0, "late DATA after slot release ok");
+    CHECK(!host_h2_closing(c), "late DATA keeps conn open");
+    p = host_h2_pending(c, &pn);
+    CHECK(wu_sum(p, pn, 0) == 200, "late DATA refunded %llu want 200",
+          (unsigned long long)wu_sum(p, pn, 0));
+    CHECK(p && rst_code(p, pn, 1) == 5, "late DATA sent STREAM_CLOSED got %ld",
+          p ? rst_code(p, pn, 1) : -1L);
+    host_h2_consume(c, pn);
+
+    /* With max_streams == 1, stream 3 succeeds immediately because stream 1 is closed! */
+    n = put_frame(b, sizeof b, 1, 0x05, 3, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "stream 3 accepted after 413 closed slot");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 3) && rst_code(p, pn, 3) < 0, "stream 3 answered 200");
+    host_h2_free(c);
+  }
+
+  /* 3c. Issue #126: content-length > max_body at HEADERS returns 413 + RST_STREAM(NO_ERROR)
+     immediately; content-length > max_body WITH END_STREAM is PROTOCOL_ERROR (mismatch);
+     content-length == max_body is admitted. */
+  c = host_h2_new(handle, NULL, 65535, 1);
+  CHECK(c != NULL, "alloc 413 headers");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "413 headers preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+
+    /* content-length: 65536 (no END_STREAM) -> immediate 413 + RST_STREAM(NO_ERROR). */
+    n = put_frame(b, sizeof b, 1, 0x04, 1, POST_CL_65536, sizeof POST_CL_65536);
+    CHECK(host_h2_input(c, b, n) == 0, "cl 65536 at HEADERS");
+    CHECK(!host_h2_closing(c), "cl 65536 conn open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 1) && contains(p, pn, "413"), "cl 65536 sent 413");
+    CHECK(p && rst_code(p, pn, 1) == 0, "cl 65536 sent RST_STREAM(NO_ERROR) got %ld",
+          p ? rst_code(p, pn, 1) : -1L);
+    host_h2_consume(c, pn);
+
+    /* content-length: 65536 WITH END_STREAM -> RST_STREAM(PROTOCOL_ERROR) (1), not 413. */
+    n = put_frame(b, sizeof b, 1, 0x05, 3, POST_CL_65536, sizeof POST_CL_65536);
+    CHECK(host_h2_input(c, b, n) == 0, "cl 65536 + ES");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && !headers_on(p, pn, 3) && rst_code(p, pn, 3) == 1,
+          "cl 65536 + ES sent PROTOCOL_ERROR got %ld", p ? rst_code(p, pn, 3) : -1L);
+    host_h2_consume(c, pn);
+
+    /* content-length: 65535 (no END_STREAM) -> admitted, upload 65535 -> 200. */
+    n = put_frame(b, sizeof b, 1, 0x04, 5, POST_CL_65535, sizeof POST_CL_65535);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 5, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 5, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 5, chunk, 16384);
+    n += put_frame(b + n, sizeof b - n, 0, 0x01, 5, chunk, 16383);
+    CHECK(host_h2_input(c, b, n) == 0, "cl 65535 exact accepted");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 5) && !contains(p, pn, "413") && rst_code(p, pn, 5) < 0,
+          "cl 65535 exact answered 200");
+    host_h2_free(c);
+  }
+
+  /* 3d. max_body == 0: content-length: 1 at HEADERS gets 413 + RST_STREAM(NO_ERROR). */
+  c = host_h2_new(handle, NULL, 0, 1);
+  CHECK(c != NULL, "alloc max_body 0");
+  if (c) {
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_CL_1, sizeof POST_CL_1);
+    CHECK(host_h2_input(c, b, n) == 0, "max_body 0 cl 1");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 1) && contains(p, pn, "413") && rst_code(p, pn, 1) == 0,
+          "max_body 0 cl 1 -> 413 + NO_ERROR");
+    host_h2_free(c);
+  }
+
+  /* 4. Refund on peer RST_STREAM and on 413 body discard (both with END_STREAM
+     -> no RST_STREAM, and without END_STREAM -> RST_STREAM(NO_ERROR)). */
   c = host_h2_new(handle, NULL, 100, 16);
   CHECK(c != NULL, "alloc recv rst+413");
   if (c) {
@@ -2790,17 +2960,30 @@ static void test_recv_window_policy(void) {
           (unsigned long long)wu_sum(p, pn, 0));
     host_h2_consume(c, pn);
 
-    /* Stream 3 holds 60 bytes, then receives 60 more (> max_body 100) -> 413 and 120 refunded. */
+    /* Stream 3 holds 60 bytes, then receives 60 more WITH END_STREAM -> 413, no RST, 120 refunded. */
     n = put_frame(b, sizeof b, 1, 0x04, 3, POST_BLOCK, sizeof POST_BLOCK);
     n += put_frame(b + n, sizeof b - n, 0, 0x00, 3, chunk, 60);
     CHECK(host_h2_input(c, b, n) == 0, "413 hold 60");
     p = host_h2_pending(c, &pn);
     CHECK(wu_sum(p, pn, 0) == 0, "no WU before 413");
     n = put_frame(b, sizeof b, 0, 0x01, 3, chunk, 60);
-    CHECK(host_h2_input(c, b, n) == 0, "413 over max_body");
+    CHECK(host_h2_input(c, b, n) == 0, "413 over max_body + ES");
     p = host_h2_pending(c, &pn);
-    CHECK(p && contains(p, pn, "413"), "413 queued");
+    CHECK(p && contains(p, pn, "413") && rst_code(p, pn, 3) < 0,
+          "413 with ES sent no RST_STREAM");
     CHECK(wu_sum(p, pn, 0) == 120, "413 refunded %llu want 120",
+          (unsigned long long)wu_sum(p, pn, 0));
+    host_h2_consume(c, pn);
+
+    /* Stream 5 holds 60 bytes, then receives 60 more WITHOUT END_STREAM -> 413 + RST_STREAM(NO_ERROR) + 120 refunded. */
+    n = put_frame(b, sizeof b, 1, 0x04, 5, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 5, chunk, 60);
+    n += put_frame(b + n, sizeof b - n, 0, 0x00, 5, chunk, 60);
+    CHECK(host_h2_input(c, b, n) == 0, "413 over max_body no ES");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && contains(p, pn, "413") && rst_code(p, pn, 5) == 0,
+          "413 without ES sent RST_STREAM(NO_ERROR) got %ld", p ? rst_code(p, pn, 5) : -1L);
+    CHECK(wu_sum(p, pn, 0) == 120, "413 no-ES refunded %llu want 120",
           (unsigned long long)wu_sum(p, pn, 0));
     host_h2_free(c);
   }

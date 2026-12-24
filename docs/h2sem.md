@@ -65,6 +65,7 @@ run that starts from a non-negative window, the result is at least
 | `minWindow` | -2147483648 (-2^31), as I64 |
 | `defaultWindow` | 65535, the initial window of §6.9.2 |
 | `defaultWindowWord` | 65535 as U64 |
+| `recvHeadroom` | 16384 (one default `MAX_FRAME_SIZE` frame) as U64 |
 | `maxWindowWord` | 2147483647 as U64 |
 | `incrMask` | 0x7fffffff, the 31 increment bits |
 | `nilWin` | 0 as I64 |
@@ -167,22 +168,48 @@ this setting; a host does not call `initialUpdate` for it.
 | `initialPick old new w big over under` | the decision once the three tests are words |
 | `initialUpdate old new w` | the result above |
 
-### Receive-window sizing and refund policy (§6.5.2, §6.9)
+### Receive-window sizing, body admission, and refund policy (§6.5.2, §6.9, §8.1)
 
 ```
 recvLimit maxBody : U64
+recvBodyBudget maxBody : U64
 recvInitialWindow maxBody : U64
 recvConnRaise maxBody : U64
+bodyHeaderAdmit hasLen len maxBody endStream : BodyAdmit
+bodyDataAdmit streamHeld connHeld dataLen maxBody : BodyAdmit
 recvData c s held flen dataLen keep endStream : RecvAct
 recvRelease c held : RecvRel
 ```
 
 Given a configured request-body limit `maxBody`, `recvLimit` picks
-`max(maxBody, 65535)` capped at `2^31-1`. `recvInitialWindow` is the
-advertised `SETTINGS_INITIAL_WINDOW_SIZE` and each new stream's starting
-receive window; `recvConnRaise` is the one-time connection
-`WINDOW_UPDATE` increment after the preface (`0` when `maxBody ≤ 65535`,
-meaning send no frame).
+`max(satAdd(maxBody, recvHeadroom), 65535)` capped at `2^31-1`, where
+`recvHeadroom` is 16384 (one default `MAX_FRAME_SIZE` frame). When
+`maxBody + 16384` fits in `2^31-1` (`maxBody` at most 2147467263), the
+window keeps 16 KiB above the buffered-body budget, so an overflowing
+`DATA` frame can arrive and trigger `413` instead of stalling at window
+0 when `maxBody` is at least 65535. `recvBodyBudget` is that budget:
+`recvLimit maxBody - 16384` in this range (49151 for a small `maxBody`,
+and `maxBody` itself from 49152 through 2147467263). When
+`maxBody + 16384` is above `2^31-1`, `recvLimit` stays at `2^31-1` and
+the reserved headroom shrinks: `recvBodyBudget` is
+`min(maxBody, 2^31-1)`, so one stream can still buffer a legal body of
+exactly `maxBody` up to 2147483647. The budget is the maximum total
+buffered request-body octets held across all active streams on one
+connection.
+`recvInitialWindow` is the advertised `SETTINGS_INITIAL_WINDOW_SIZE`
+and each new stream's starting receive window; `recvConnRaise` is the
+one-time connection `WINDOW_UPDATE` increment after the preface (`0`
+when `maxBody ≤ 49151`, meaning send no frame).
+
+`bodyHeaderAdmit` checks a declared `content-length` when `HEADERS`
+completes without `END_STREAM`: `len > maxBody` gives `baTooLarge`
+(the host responds `413` and resets the stream with `NO_ERROR` at
+once); requests with `END_STREAM` set pass so a non-zero
+`content-length` is still caught as `PROTOCOL_ERROR` by `finishStream`
+(§8.1.1). `bodyDataAdmit` checks incoming body octets against the
+stream's `maxBody` first (`baTooLarge` → `413`) and then the connection
+buffer budget `recvBodyBudget maxBody` (`baConnFull` → `RST_STREAM`
+`REFUSED_STREAM`), with overflow-safe `overLength` arithmetic.
 
 `recvData` accounts one received `DATA` frame of `flen` flow-controlled
 octets carrying `dataLen` body octets (`flen - dataLen` is the pad
@@ -191,28 +218,34 @@ body octets are added to `held` and stay charged against the receive
 windows until `recvRelease`; any unbuffered padding octets are refunded
 at once to the connection window, and to the stream window as well when
 `endStream` is 0 (so heavy padding does not exhaust a stream window
-before `maxBody`). When `keep` is 0 (a dropped, reset, or 413-discarded
-frame), `flen` is refunded to the connection window at once and `0` to
-the stream. An empty frame (`flen = 0`) is always accepted with no
-`WINDOW_UPDATE`. Exceeding the connection window is a connection
-`FLOW_CONTROL_ERROR` with nothing changed; exceeding only the stream
-window is a stream `FLOW_CONTROL_ERROR` with `flen` refunded to the
-connection.
+before `maxBody`). When `keep` is 0 (a dropped, reset, refused, or
+413-discarded frame), `flen` is refunded to the connection window at
+once and `0` to the stream. An empty frame (`flen = 0`) is always
+accepted with no `WINDOW_UPDATE`. Exceeding the connection window is a
+connection `FLOW_CONTROL_ERROR` with nothing changed; exceeding only the
+stream window is a stream `FLOW_CONTROL_ERROR` with `flen` refunded to
+the connection.
 
 `recvRelease` returns a stream's `held` octets to the connection window
 when its buffered request body is released (after the response is copied
 out, on 413 discard, on `RST_STREAM`, or when the stream slot is
 released), emitting a stream 0 `WINDOW_UPDATE` of `held` when `held > 0`
-and clearing `held` to `0`. Keeping `conn + sum(held) = recvLimit`
-bounds buffered request bodies across the whole connection to at most
-`recvLimit maxBody`.
+and clearing `held` to `0`. The Nat trace invariant
+(`recv-trace-invariant`, `recv-conn-invariant`) proves
+`conn + sum(held) = recvLimit` in that model. It does not prove a
+headroom bound. The host enforces the headroom by admitting body octets
+through `bodyDataAdmit`, which keeps the buffered total within
+`recvBodyBudget`.
 
 | Function | Meaning |
 |---|---|
 | `maxPick le a b`, `maxWord a b` | the larger of two U64 words; a tie gives `b` |
-| `recvLimit maxBody` | `clamp(maxBody, 65535, 2^31-1)` |
+| `recvLimit maxBody` | `clamp(satAdd(maxBody, 16384), 65535, 2^31-1)` |
+| `recvBodyBudget maxBody` | connection buffered-body cap: `recvLimit - 16384` when `maxBody + 16384 <= 2^31-1`, otherwise `min(maxBody, 2^31-1)` |
 | `recvInitialWindow maxBody` | advertised `SETTINGS_INITIAL_WINDOW_SIZE` (`recvLimit maxBody`) |
 | `recvConnRaise maxBody` | one-time stream 0 `WINDOW_UPDATE` increment (`recvLimit maxBody - 65535`) |
+| `bodyHeaderAdmit hasLen len maxBody endStream` | `baTooLarge` if `hasLen ≠ 0`, `endStream = 0`, and `len > maxBody`, else `baOk` |
+| `bodyDataAdmit streamHeld connHeld dataLen maxBody` | `baOk`, `baTooLarge` (past `maxBody`), or `baConnFull` (past `recvBodyBudget maxBody`) |
 | `addWin w n` | `w + n` as I64 |
 | `recvKept flen dataLen keep` | `0` when `keep` is 0, else `minWord dataLen flen` |
 | `recvStreamRefund unkept keep endStream` | `0` when `keep` is 0 or `endStream` is non-zero, else `unkept` |
@@ -462,6 +495,18 @@ Every proof below holds for all arguments.
     `recv-release-ok`: releasing `0` sends no `WINDOW_UPDATE`, overflow
     or `held > 2^31-1` is a connection `FLOW_CONTROL_ERROR`, and
     otherwise `held` is returned to the connection window and cleared.
+  - `recv-budget-headroom`, `recv-budget-ceiling`, `body-header-no-len`,
+    `body-header-end-stream`, `body-header-too-large`, `body-data-zero`,
+    `body-data-stream-over`, `body-data-conn-full`: when
+    `maxBody + 16384 <= 2^31-1`, `recvBodyBudget = recvLimit - 16384`;
+    above that ceiling `recvBodyBudget = min(maxBody, 2^31-1)`. Header
+    and data admission check the stream limit first (`baTooLarge` before
+    `baConnFull`).
+  - `stepModel-preserves`, `recv-trace-invariant`, `recv-conn-invariant`:
+    inductive proof that `conn + sum(held) = recvLimit` in the Nat model,
+    across any trace of stream opens, buffered or rejected `DATA` frames,
+    drops, and body releases. Headroom is not part of this theorem. The
+    host keeps it by calling `bodyDataAdmit` before it buffers.
 - **Fields:**
   - `fault-sticks`, `fault-sticks-end`, `fault-sticks-end-with`: once
     set, a fault is never changed by `fieldStep`, `blockEnd`, or
@@ -492,7 +537,7 @@ Every proof below holds for all arguments.
   - `length-within`: otherwise `got` grows by `n`.
   - `length-short`: a different total at the end gives 19.
 
-The book also holds 241 closed equations, and each one is an ExUnit
+The book also holds 262 closed equations, and each one is an ExUnit
 test. They cover valid and invalid requests (CONNECT,
 OPTIONS `*`, other schemes, pseudo-header order), every
 pseudo-header fault, the 16 delimiter octets of RFC 9110 §5.6.2 in
