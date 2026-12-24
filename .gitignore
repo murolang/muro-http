@@ -4,6 +4,7 @@
 *.ez
 /tmp/
 c/test_classify
+c/test_response
 c/test_conn
 c/test_sess
 c/test_admit
@@ -57,6 +58,7 @@ c/conn.patched.c
 c/step_slice.patched.c
 fuzz/step_fuzz
 fuzz/step_fuzz_ref
+fuzz/response_fuzz
 fuzz/obj/
 fuzz/work/
 
