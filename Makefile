@@ -537,8 +537,20 @@ c/muro-static-tls: c/static_tls.o c/static_serve.o c/static_http.o c/static_cach
 c/arena.o: examples/arena/arena.c examples/json/json_arena.h examples/static/static_serve.h c/host_tls.h c/muro_http.h
 	$(CC) $(ALL_CFLAGS) -I examples/json -I examples/static -DMURO_HTTP_TLS -c -o $@ examples/arena/arena.c
 
-c/muro-arena: c/arena.o c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/arena.o c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
+# Optional POST /json handler. This repository does not ship
+# examples/json/json_post.c. An HttpArena entry copies it in before
+# make, and it is compiled alone so the other arena handlers stay a
+# small unit. The entry's arena.c declares json_post_handle.
+ifneq ($(wildcard examples/json/json_post.c),)
+c/json_post.o: examples/json/json_post.c examples/json/json_post.h $(wildcard examples/json/ryu/*)
+	$(CC) $(ALL_CFLAGS) -I examples/json -c -o $@ examples/json/json_post.c
+ARENA_JSON_POST := c/json_post.o
+else
+ARENA_JSON_POST :=
+endif
+
+c/muro-arena: c/arena.o $(ARENA_JSON_POST) c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/arena.o $(ARENA_JSON_POST) c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-count-ref-tls: c/count_tls.o c/host_tls.o $(REF_HOST)
 	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
