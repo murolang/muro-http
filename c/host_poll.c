@@ -55,6 +55,12 @@ struct HostPoll {
   int timer_on;
   uint64_t timer_at;
   int next_scan;
+  /* fd_ix[fd] is the index in pf[] or w[], or -1. The two arrays are
+     never both live. fd_ix_linear means the map could not grow, and
+     lookups scan. */
+  int *fd_ix;
+  int fd_ix_cap;
+  int fd_ix_linear;
 };
 
 uint64_t host_poll_now_ms(void) {
@@ -92,8 +98,48 @@ static const char *wanted(void) {
 #endif
 }
 
+static int fd_ix_grow(HostPoll *p, int fd) {
+  int cap;
+  int *n;
+  int i;
+  if (p->fd_ix_linear || fd < 0) return -1;
+  if (fd < p->fd_ix_cap) return 0;
+  cap = p->fd_ix_cap > 0 ? p->fd_ix_cap : 64;
+  while (cap <= fd) {
+    if (cap > (1 << 22)) {
+      p->fd_ix_linear = 1;
+      return -1;
+    }
+    cap *= 2;
+  }
+  n = realloc(p->fd_ix, (size_t)cap * sizeof *n);
+  if (!n) {
+    p->fd_ix_linear = 1;
+    return -1;
+  }
+  for (i = p->fd_ix_cap; i < cap; i++) n[i] = -1;
+  p->fd_ix = n;
+  p->fd_ix_cap = cap;
+  return 0;
+}
+
+static void fd_ix_set(HostPoll *p, int fd, int idx) {
+  if (fd < 0 || fd_ix_grow(p, fd) < 0) return;
+  p->fd_ix[fd] = idx;
+}
+
+static void fd_ix_clear(HostPoll *p, int fd) {
+  if (p->fd_ix_linear || !p->fd_ix || fd < 0 || fd >= p->fd_ix_cap) return;
+  p->fd_ix[fd] = -1;
+}
+
 static int find_fd(const HostPoll *p, int fd) {
   int i;
+  if (!p->fd_ix_linear && p->fd_ix && fd >= 0 && fd < p->fd_ix_cap) {
+    i = p->fd_ix[fd];
+    if (i < 0) return -1;
+    if (i < p->n && p->pf[i].fd == fd) return i;
+  }
   for (i = 0; i < p->n; i++) {
     if (p->pf[i].fd == fd) return i;
   }
@@ -101,11 +147,14 @@ static int find_fd(const HostPoll *p, int fd) {
 }
 
 static void drop_at(HostPoll *p, int i) {
+  int fd = p->pf[i].fd;
+  fd_ix_clear(p, fd);
   p->n -= 1;
   if (i < p->n) {
     p->pf[i] = p->pf[p->n];
     p->rd[i] = p->rd[p->n];
     p->co_pend[i] = p->co_pend[p->n];
+    fd_ix_set(p, p->pf[i].fd, i);
   }
   if (p->n <= 0) p->next_scan = 0;
   else if (p->next_scan >= p->n) p->next_scan = 0;
@@ -159,6 +208,11 @@ static int grow_pf(HostPoll *p) {
 
 static int find_w(const HostPoll *p, int fd) {
   int i;
+  if (!p->fd_ix_linear && p->fd_ix && fd >= 0 && fd < p->fd_ix_cap) {
+    i = p->fd_ix[fd];
+    if (i < 0) return -1;
+    if (i < p->wn && p->w[i].fd == fd) return i;
+  }
   for (i = 0; i < p->wn; i++) {
     if (p->w[i].fd == fd) return i;
   }
@@ -166,8 +220,13 @@ static int find_w(const HostPoll *p, int fd) {
 }
 
 static void drop_w(HostPoll *p, int i) {
+  int fd = p->w[i].fd;
+  fd_ix_clear(p, fd);
   p->wn -= 1;
-  if (i < p->wn) p->w[i] = p->w[p->wn];
+  if (i < p->wn) {
+    p->w[i] = p->w[p->wn];
+    fd_ix_set(p, p->w[i].fd, i);
+  }
 }
 
 static int grow_w(HostPoll *p) {
@@ -292,6 +351,7 @@ static int poll_watch(HostPoll *p, int fd, int read, int write) {
   p->pf[p->n].fd = fd;
   p->pf[p->n].events = ev;
   p->pf[p->n].revents = 0;
+  fd_ix_set(p, fd, p->n);
   p->n += 1;
   return 0;
 }
@@ -510,6 +570,7 @@ static int kq_watch(HostPoll *p, int fd, int read, int write) {
   p->w[p->wn].fd = fd;
   p->w[p->wn].read = read;
   p->w[p->wn].write = write;
+  fd_ix_set(p, fd, p->wn);
   p->wn += 1;
   return 0;
 }
@@ -562,8 +623,12 @@ static int kq_wait(HostPoll *p, HostEv *out, int max) {
       e->writable = 1;
       if (evs[i].flags & EV_EOF) e->hangup = 1;
     }
-    wi = find_w(p, fd);
-    if (e->hangup && (wi < 0 || !p->w[wi].read) && !e->writable) e->error = 1;
+    /* The watch row is only needed to tell a read interest from a
+       write-only watch when the peer hangs up. */
+    if (e->hangup) {
+      wi = find_w(p, fd);
+      if ((wi < 0 || !p->w[wi].read) && !e->writable) e->error = 1;
+    }
   }
   return finish_timer(p, out, count, max);
 }
@@ -658,6 +723,7 @@ static int ep_watch(HostPoll *p, int fd, int read, int write) {
   p->w[p->wn].fd = fd;
   p->w[p->wn].read = read;
   p->w[p->wn].write = write;
+  fd_ix_set(p, fd, p->wn);
   p->wn += 1;
   return 0;
 }
@@ -675,7 +741,6 @@ static int ep_wait(HostPoll *p, HostEv *out, int max) {
   for (i = 0; i < n; i++) {
     uint32_t r = evs[i].events;
     int fd = evs[i].data.fd;
-    int wi = find_w(p, fd);
     HostEv *e = &out[i];
     memset(e, 0, sizeof *e);
     e->fd = fd;
@@ -683,7 +748,12 @@ static int ep_wait(HostPoll *p, HostEv *out, int max) {
     if (r & EPOLLOUT) e->writable = 1;
     if (r & (EPOLLHUP | EPOLLRDHUP)) e->hangup = 1;
     if (r & EPOLLERR) e->error = 1;
-    if (e->hangup && (wi < 0 || !p->w[wi].read) && !e->writable) e->error = 1;
+    /* The watch row is only needed to tell a read interest from a
+       write-only watch when the peer hangs up. */
+    if (e->hangup) {
+      int wi = find_w(p, fd);
+      if ((wi < 0 || !p->w[wi].read) && !e->writable) e->error = 1;
+    }
   }
   return finish_timer(p, out, n, max);
 }
@@ -781,6 +851,7 @@ void host_poll_close(HostPoll *p) {
   free(p->rd);
   free(p->co_pend);
   free(p->w);
+  free(p->fd_ix);
   free(p);
 }
 
