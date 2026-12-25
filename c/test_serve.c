@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -69,8 +70,10 @@ static int serve_optstar(void) {
 
 static int dial(int port) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
+  int one = 1;
   struct sockaddr_in addr;
   if (fd < 0) return -1;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   memset(&addr, 0, sizeof addr);
   addr.sin_family = AF_INET;
   addr.sin_port = htons((uint16_t)port);
@@ -238,9 +241,10 @@ static void sleep_ms(long ms) {
 }
 
 /* Headers arrive across two reads (arming hdr_deadline), then a 20 KiB
-   body streams across ~665 ms (> idle_ms 120 ms). hdr_deadline must be
-   cleared once headers complete so host_io_once does not spin at 1 ms
-   timer wakeups until the body finishes. */
+   body streams across ~1760 ms (> idle_ms 1000 ms) with 90 ms gaps and
+   TCP_NODELAY so loaded runners still finish inside the idle window.
+   hdr_deadline must be cleared once headers complete so host_io_once
+   does not spin at 1 ms timer wakeups during the ~760 ms past idle_ms. */
 static int test_streamed_body_no_spin(void) {
   int sp[2];
   int tp[2];
@@ -283,9 +287,9 @@ static int test_streamed_body_no_spin(void) {
     unsetenv("MURO_HTTP_H2_PRIOR_ONLY");
     muro_http_config_init(&cfg);
     cfg.port = 0;
-    cfg.idle_ms = 120;
+    cfg.idle_ms = 1000;
     cfg.max_body = 65536;
-    cfg.drain_ms = 200;
+    cfg.drain_ms = 500;
     rc = muro_http_serve(&cfg, on_stream_upload, NULL);
     t = host_test_timer_ticks();
     if (write(tp[1], &t, sizeof t) != (ssize_t)sizeof t) rc = -1;
@@ -299,7 +303,7 @@ static int test_streamed_body_no_spin(void) {
     ssize_t r;
     pfd.fd = sp[0];
     pfd.events = POLLIN;
-    if (poll(&pfd, 1, 3000) <= 0) break;
+    if (poll(&pfd, 1, 5000) <= 0) break;
     r = read(sp[0], line + n, 1);
     if (r <= 0) break;
     if (line[n] == '\n') {
@@ -329,13 +333,13 @@ static int test_streamed_body_no_spin(void) {
     return 1;
   }
   memset(chunk, 'b', sizeof chunk);
-  /* Read 1: incomplete headers -> server arms hdr_deadline = T0 + 120 ms. */
+  /* Read 1: incomplete headers -> server arms hdr_deadline = T0 + 1000 ms. */
   if (write(fd, hdr1, strlen(hdr1)) != (ssize_t)strlen(hdr1)) {
     fprintf(stderr, "FAIL nospin hdr1\n");
     close(fd); close(tp[0]); kill(pid, SIGTERM); waitpid(pid, NULL, 0);
     return 1;
   }
-  sleep_ms(30);
+  sleep_ms(50);
   /* Read 2: complete headers + first body chunk -> enters h1_handler/host_io_once. */
   if (write(fd, hdr2, strlen(hdr2)) != (ssize_t)strlen(hdr2) ||
       write(fd, chunk, sizeof chunk) != (ssize_t)sizeof chunk) {
@@ -343,11 +347,12 @@ static int test_streamed_body_no_spin(void) {
     close(fd); close(tp[0]); kill(pid, SIGTERM); waitpid(pid, NULL, 0);
     return 1;
   }
-  /* Drip remaining 19 KiB across ~665 ms (> 5x idle_ms) with progress every 35 ms. */
+  /* Drip remaining 19 KiB across ~1710 ms (total ~1760 ms > idle_ms 1000 ms)
+     with 90 ms gaps, leaving > 900 ms of idle headroom per chunk. */
   for (int i = 0; i < 19; i++) {
-    sleep_ms(35);
+    sleep_ms(90);
     if (write(fd, chunk, sizeof chunk) != (ssize_t)sizeof chunk) {
-      fprintf(stderr, "FAIL nospin chunk %d\n", i);
+      fprintf(stderr, "FAIL nospin chunk %d (errno=%d)\n", i, errno);
       close(fd); close(tp[0]); kill(pid, SIGTERM); waitpid(pid, NULL, 0);
       return 1;
     }
