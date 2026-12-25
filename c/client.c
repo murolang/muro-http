@@ -997,12 +997,12 @@ static int asn1_string_len(const ASN1_STRING *s) {
 #endif
 }
 
-/* First commonName, same contract as X509_NAME_get_text_by_NID on every
-   OpenSSL this file builds against. lastpos -1 searches from the start,
-   so the first CN is used when several are present. Copies at most
-   buf_len - 1 bytes, writes a trailing NUL, and returns the byte count,
-   0 for an empty value, or -1 when the CN is absent. An embedded NUL is
-   payload, and a non-string value is still bounded by that copy limit. */
+/* First commonName for the caller: buf_len >= 2 and a non-negative
+   stored length. lastpos -1 searches from the start, so the first CN
+   is used when several are present. Copies at most buf_len - 1 bytes,
+   writes a trailing NUL, and returns the byte count, 0 for an empty
+   value, or -1 when the CN is absent. An embedded NUL is payload, and
+   a non-string value is still bounded by that copy limit. */
 static int subject_cn(const X509_NAME *name, char *buf, size_t buf_len) {
   int idx, sl, ncopy;
   const X509_NAME_ENTRY *ent;
@@ -1010,7 +1010,8 @@ static int subject_cn(const X509_NAME *name, char *buf, size_t buf_len) {
   const unsigned char *bytes;
 
   if (!name || !buf || buf_len < 2 || buf_len > (size_t)INT_MAX) return -1;
-  idx = X509_NAME_get_index_by_NID(name, NID_commonName, -1);
+  /* 1.1.1 takes a non-const X509_NAME *. 3.x and 4.x take const. */
+  idx = X509_NAME_get_index_by_NID((X509_NAME *)name, NID_commonName, -1);
   if (idx < 0) return -1;
   ent = X509_NAME_get_entry(name, idx);
   if (!ent) return -1;
