@@ -94,8 +94,9 @@ redirects, proxy, TLS names, and HTTP/2 retry disposition). See
 `GET /feed`, `POST /posts`, `POST /posts/:id/like`, SQLite, JWT),
 `c/muro-stream`, which pulls chunked and known-length bodies,
 `c/muro-json`, the HttpArena JSON endpoint, `c/muro-static`,
-which serves files under `/static/<name>`, and `c/muro-arena`, the
-one binary an HttpArena entry builds. Those servers are
+which serves files under `/static/<name>`, `c/muro-arena`, the
+one binary an HttpArena entry builds, and `c/muro-grpc`, unary
+GetSum over HTTP/2. Those servers are
 documented in [docs/examples.md](docs/examples.md).
 
 ### JSON
@@ -256,6 +257,7 @@ make c-conformance
 make c-tls-check      # needs OpenSSL and the openssl CLI
 make c-h2spec         # h2spec 2.6.0 on PATH and the openssl CLI
 make c-ws-check       # C WebSocket host and c/muro-ws-echo (in c-check)
+make c-grpc-check     # gRPC book driver and h2c/TLS wire tests (in c-check)
 make c-ws-sanitize    # the same under ASan and UBSan
 make c-ws-autobahn    # Autobahn fuzzingclient: docker, or WSTEST=path/to/wstest
 make c-ws-autobahn-main # the same client against c/muro-json at /ws
@@ -408,8 +410,9 @@ and the wait. The backend contract is
 | [docs/hpack.md](docs/hpack.md) | HPACK header compression book (RFC 7541) |
 | [docs/h2sem.md](docs/h2sem.md) | HTTP/2 flow-control windows and field-semantics book (RFC 9113) |
 | [docs/websocket.md](docs/websocket.md) | WebSocket framing, UTF-8, Close, and upgrade books (RFC 6455), and the C WebSocket host and echo server (`c/muro-ws-echo`) |
+| [docs/grpc.md](docs/grpc.md) | Unary gRPC over HTTP/2: framing, status map, SumRequest codec, and the GetSum example |
 | [docs/host.md](docs/host.md) | Host loop, reply order, writing a backend, limits |
-| [docs/examples.md](docs/examples.md) | Hello, stream, JSON, challenge, and static servers |
+| [docs/examples.md](docs/examples.md) | Hello, stream, JSON, challenge, static, and gRPC servers |
 | [docs/emitted.md](docs/emitted.md) | What muro emits and what is hand-written |
 | [docs/check.md](docs/check.md) | Book checks and C drivers |
 | [docs/security-audit.md](docs/security-audit.md) | HTTP/1.1 and HTTP/2 CVE audit, DoS bounds, and production-server quirks matrix |

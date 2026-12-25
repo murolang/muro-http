@@ -152,6 +152,15 @@ typedef struct MuroHttpResponse {
   MuroHttpPullEnd pull_end;
   uint32_t delay_ms;
   char allow_buf[64];
+  /* HTTP/2 trailing header lines, CRLF separated, same shape as
+     headers. NULL or trailers_len 0 sends none. With trailers set,
+     the response HEADERS and any DATA omit END_STREAM, and a following
+     HEADERS block carries END_STREAM. An empty body sends no DATA
+     between those two HEADERS blocks. HTTP/1.1 does not send this
+     block. The host copies the bytes before the handler returns.
+     Appended at the end so existing initializers keep their order. */
+  const char *trailers;
+  size_t trailers_len;
 } MuroHttpResponse;
 
 /* Return 0 to send resp. Return -1 to close without that resp.

@@ -36,7 +36,11 @@ enum {
   H2_KEEP_MAX = 16384,
   /* Response memos. One slot holds one shape, so a rotation of files
      does not overwrite the only block. Power of two for the mask. */
-  H2_RS_SLOTS = 64
+  H2_RS_SLOTS = 64,
+  /* Trailing header lines the handler may attach to one HTTP/2
+     response. A longer block is a stream error, not a connection
+     error: the response itself is what did not fit. */
+  H2_TRAIL_MAX = 8192
 };
 
 _Static_assert(H2_MAX_SLOTS % 64 == 0 && H2_MIN_SLOTS <= H2_MAX_SLOTS, "slot bitmap words");
@@ -121,6 +125,10 @@ typedef struct H2Stream {
      made; resp_enc is 1 once resp_block holds the block. */
   int resp_status, resp_send_len, resp_enc;
   size_t resp_clen, resp_extra_len;
+  /* 1 when a trailer HEADERS block follows this response. The lines
+     live in resp_trail_raw. Cleared with the rest of the head. */
+  int resp_trail;
+  size_t resp_trail_len;
   /* Response bytes still to be pulled. max_body limits the request
      body only. pull_known means the handler set content_length and
      pull_left is the remainder. drop_src runs pull_end once. These
@@ -148,6 +156,8 @@ typedef struct H2Stream {
   size_t resp_body_cap;
   uint8_t *resp_extra;
   size_t resp_extra_cap;
+  uint8_t *resp_trail_raw;
+  size_t resp_trail_raw_cap;
   /* fields[0..nfields) are the decoded request fields. */
   H2Field *fields;
   int fields_cap;
@@ -216,8 +226,9 @@ struct HostH2 {
   /* Decoded strings of the block being decoded. */
   uint8_t *scr;
   size_t scr_len, scr_cap;
-  /* The handler's header lines and body, copied before its arena is
-     reset. */
+  /* The handler's header lines, copied before its arena is reset.
+     Trailer lines use xb the same way. queue_response then copies
+     them onto the stream. The body is copied straight into resp_body. */
   uint8_t *xh;
   size_t xh_cap;
   uint8_t *xb;
@@ -516,6 +527,7 @@ static void stream_release(H2Stream *s) {
   keep_or_free(&s->resp_block, &s->resp_block_cap);
   keep_or_free(&s->resp_body, &s->resp_body_cap);
   keep_or_free(&s->resp_extra, &s->resp_extra_cap);
+  keep_or_free(&s->resp_trail_raw, &s->resp_trail_raw_cap);
   memset(s, 0, H2_STREAM_HEAD);
 }
 
@@ -529,6 +541,7 @@ static void stream_drop(H2Stream *s) {
   free(s->resp_block);
   free(s->resp_body);
   free(s->resp_extra);
+  free(s->resp_trail_raw);
   free(s->fields);
   free(s);
 }
@@ -798,6 +811,8 @@ static H2Stream *alloc_stream(HostH2 *c, uint64_t id) {
     s->resp_body_cap = 0;
     s->resp_extra = NULL;
     s->resp_extra_cap = 0;
+    s->resp_trail_raw = NULL;
+    s->resp_trail_raw_cap = 0;
     s->fields = NULL;
     s->fields_cap = 0;
     s->slot = c->nslots;
@@ -1038,7 +1053,8 @@ static int has_crlf(const uint8_t *p, size_t n) {
 
 static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int send_len,
                           size_t clen, const uint8_t *body, size_t body_len, const char *extra,
-                          size_t extra_len, int stream_body);
+                          size_t extra_len, int stream_body, const char *trailers,
+                          size_t trailers_len);
 
 static void maybe_respond(HostH2 *c, H2Stream *s);
 
@@ -1450,6 +1466,8 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   MuroHttpPull pull;
   MuroHttpPullEnd pull_end;
   void *pull_user;
+  char *trail = NULL;
+  size_t trail_n = 0;
   if (!s || s->responded || s->rst_sent || !s->headers_done || !s->end_recv || c->goaway) return;
   if (!c->handler) {
     stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -1482,7 +1500,15 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   pull = resp.pull;
   pull_user = resp.pull_user;
   pull_end = resp.pull_end;
-  if (rc >= 0) host_gzip_apply(&req, &resp, method_is(s, "HEAD"), 0);
+  /* A gRPC body must not be content-coded. Trailers also mean the
+     handler chose the bytes on the wire. */
+  if (rc >= 0 && resp.trailers && resp.trailers_len > H2_TRAIL_MAX) {
+    if (pull_end) pull_end(pull_user);
+    muro_http_reset();
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return;
+  }
+  if (rc >= 0 && !(resp.trailers && resp.trailers_len)) host_gzip_apply(&req, &resp, method_is(s, "HEAD"), 0);
   if (rc >= 0 && resp.headers && resp.headers_len) {
 #ifdef MURO_H2_TEST_HOOKS
     if (fail_nth(&h2_fail_resp))
@@ -1500,6 +1526,24 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
       return;
     }
     extra_n = resp.headers_len;
+  }
+  if (rc >= 0 && resp.trailers && resp.trailers_len) {
+#ifdef MURO_H2_TEST_HOOKS
+    if (fail_nth(&h2_fail_resp))
+      trail = NULL;
+    else
+#endif
+    trail = (char *)keep_copy(&c->xb, &c->xb_cap, resp.trailers, resp.trailers_len);
+    if (!trail) {
+      muro_http_reset();
+      if (!ended) {
+        ended = 1;
+        if (pull_end) pull_end(pull_user);
+      }
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return;
+    }
+    trail_n = resp.trailers_len;
   }
   if (rc >= 0 && !pull && resp.body && resp.body_len) {
 #ifdef MURO_H2_TEST_HOOKS
@@ -1542,7 +1586,7 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
       if (pull_end) pull_end(pull_user);
     }
     if (owe) {
-      if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway)
+      if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0, 0, NULL, 0) < 0 && !c->goaway)
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     } else
       stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -1563,7 +1607,7 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     if (head && resp.has_length) {
       if (resp.content_length > (uint64_t)SIZE_MAX) {
         if (owe) {
-          if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway)
+          if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0, 0, NULL, 0) < 0 && !c->goaway)
             goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
         } else
           stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -1574,7 +1618,8 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
       send_len = 1;
       clen = (size_t)resp.content_length;
     }
-    if (queue_response(c, s, status, 1, send_len, clen, NULL, 0, extra, extra_n, 0) < 0 && !c->goaway)
+    if (queue_response(c, s, status, 1, send_len, clen, NULL, 0, extra, extra_n, 0, trail, trail_n) < 0 &&
+        !c->goaway)
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     keep_or_free(&c->xh, &c->xh_cap);
     keep_or_free(&c->xb, &c->xb_cap);
@@ -1589,7 +1634,7 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
         if (pull_end) pull_end(pull_user);
       }
       if (owe) {
-        if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway)
+        if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0, 0, NULL, 0) < 0 && !c->goaway)
           goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       } else
         stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -1602,7 +1647,8 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
         ended = 1;
         if (pull_end) pull_end(pull_user);
       }
-      if (queue_response(c, s, status, 1, 1, 0, NULL, 0, extra, extra_n, 0) < 0 && !c->goaway)
+      if (queue_response(c, s, status, 1, 1, 0, NULL, 0, extra, extra_n, 0, trail, trail_n) < 0 &&
+          !c->goaway)
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       keep_or_free(&c->xh, &c->xh_cap);
       keep_or_free(&c->xb, &c->xb_cap);
@@ -1617,7 +1663,8 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     ended = 1;
     clen = known ? (size_t)left : 0;
     send_len = known ? 1 : 0;
-    if (queue_response(c, s, status, 0, send_len, clen, NULL, 0, extra, extra_n, 1) < 0 && !c->goaway)
+    if (queue_response(c, s, status, 0, send_len, clen, NULL, 0, extra, extra_n, 1, trail, trail_n) < 0 &&
+        !c->goaway)
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     if (c->goaway || !s->resp_ready) drop_src(s);
     keep_or_free(&c->xh, &c->xh_cap);
@@ -1634,7 +1681,8 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     body = NULL;
     body_n = 0;
   }
-  if (queue_response(c, s, status, no_body, send_len, clen, body, body_n, extra, extra_n, 0) < 0 &&
+  if (queue_response(c, s, status, no_body, send_len, clen, body, body_n, extra, extra_n, 0, trail,
+                     trail_n) < 0 &&
       !c->goaway)
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
   keep_or_free(&c->xh, &c->xh_cap);
@@ -2155,6 +2203,10 @@ static int encode_response(HostH2 *c, H2Stream *s) {
     }
     s->resp_no_body = 1;
     s->resp_body_len = 0;
+    /* The 500 ends the stream. A trailer block after it would be a
+       second HEADERS on a closed stream. */
+    s->resp_trail = 0;
+    s->resp_trail_len = 0;
   }
   /* The stream has not sent its block, so resp_block is free. */
   if (grow(&s->resp_block, &block_n, &s->resp_block_cap, final, fu) < 0) {
@@ -2193,13 +2245,19 @@ static int encode_response(HostH2 *c, H2Stream *s) {
 
 static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int send_len, size_t clen,
                           const uint8_t *body, size_t body_len, const char *extra, size_t extra_len,
-                          int stream_body) {
+                          int stream_body, const char *trailers, size_t trailers_len) {
   size_t body_n = 0;
   size_t extra_n = 0;
+  size_t raw_n = 0;
   if (!s || s->responded || s->rst_sent || c->goaway) return 0;
   if (status < 100 || status > 999) status = 500;
   /* The handler's header lines are only valid for this call. */
   if (extra && extra_len && grow(&s->resp_extra, &extra_n, &s->resp_extra_cap, extra, extra_len) < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  if (trailers && trailers_len &&
+      grow(&s->resp_trail_raw, &raw_n, &s->resp_trail_raw_cap, trailers, trailers_len) < 0) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return -1;
   }
@@ -2228,6 +2286,8 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
   s->resp_no_body = no_body;
   s->resp_body_len = body_n;
   s->resp_body_off = 0;
+  s->resp_trail = raw_n ? 1 : 0;
+  s->resp_trail_len = raw_n;
   s->resp_ready = 1;
   s->responded = 1;
   return 0;
@@ -2304,10 +2364,16 @@ static int send_pull(HostH2 *c, H2Stream *s) {
   uint64_t flags;
   if (!s->pull_live || !s->pull) {
     drop_src(s);
-    s->resp_ready = 0;
+    if (!s->resp_trail) s->resp_ready = 0;
     return 0;
   }
-  if (s->pull_known && s->pull_left == 0) return end_pull_frame(c, s);
+  if (s->pull_known && s->pull_left == 0) {
+    if (s->resp_trail) {
+      drop_src(s);
+      return 0;
+    }
+    return end_pull_frame(c, s);
+  }
   room = h2sem_sendable(c->send_conn, s->send_win, c->peer_max_frame);
   if (room == 0 || out_live(c) + 9 >= H2_OUT_PAUSE) return 0;
   space = H2_OUT_PAUSE - out_live(c) - 9;
@@ -2330,9 +2396,15 @@ static int send_pull(HostH2 *c, H2Stream *s) {
       stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return 0;
     }
+    if (s->resp_trail) {
+      drop_src(s);
+      return 0;
+    }
     return end_pull_frame(c, s);
   }
   last = s->pull_known && (uint64_t)r == s->pull_left;
+  /* Trailers still have to follow, so this DATA does not end the stream. */
+  if (s->resp_trail) last = 0;
   a = h2sem_dataSend(c->send_conn, s->send_win, c->peer_max_frame, (uint64_t)r);
   if (h2sem_acctClass(a) != h2sem_clsOkW()) {
     stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -2355,10 +2427,139 @@ static int send_pull(HostH2 *c, H2Stream *s) {
   flags = last ? h2_flagEndStream() : 0;
   write_hdr(c->outb + c->out_len, (uint64_t)r, (uint64_t)h2_muro__tag_FrameType_ftData, flags, s->id);
   c->out_len += 9 + (size_t)r;
-  if (last) {
+  if (s->pull_known && s->pull_left == 0) {
     drop_src(s);
-    s->resp_ready = 0;
+    if (!s->resp_trail) s->resp_ready = 0;
   }
+  return 1;
+}
+
+/* Trailer HEADERS with END_STREAM. Encoded here, after the response
+   header block has already updated the dynamic table, and not indexed:
+   a memo of the response headers stays valid. A block h2sem rejects
+   resets the stream and does not ack a table-size update. */
+static int send_trailers(HostH2 *c, H2Stream *s) {
+  uint8_t final[16384];
+  size_t fu = 0;
+  struct H2OutField fs[32];
+  int nf = 0;
+  h2sem_Hs hs;
+  const char *extra;
+  size_t extra_len;
+  size_t i = 0;
+  int k;
+  if (!s->resp_trail || !s->resp_trail_len || !s->resp_trail_raw) {
+    s->resp_trail = 0;
+    s->resp_ready = 0;
+    return 0;
+  }
+  if (h2_faultSid(s->st, h2_muro__tag_Event_evSendHeadersEnd, h2_muro__tag_Role_roleServer, s->id) !=
+      h2_muro__tag_Fault_fNone) {
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return 0;
+  }
+  extra = (const char *)s->resp_trail_raw;
+  extra_len = s->resp_trail_len;
+  while (i < extra_len) {
+    size_t eol = i, colon = 0, ns, ne, vs, ve, nl;
+    int saw = 0;
+    while (eol + 1 < extra_len && !(extra[eol] == '\r' && extra[eol + 1] == '\n')) eol++;
+    for (colon = i; colon < eol; colon++) {
+      if (extra[colon] == ':') {
+        saw = 1;
+        break;
+      }
+    }
+    if (saw) {
+      ns = i;
+      ne = colon;
+      vs = colon + 1;
+      while (vs < eol && (extra[vs] == ' ' || extra[vs] == '\t')) vs++;
+      ve = eol;
+      nl = ne - ns;
+      if (nl == 0 || nl >= sizeof fs[0].name || nf >= 32 || has_crlf((const uint8_t *)extra + vs, ve - vs)) {
+        stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+        return 0;
+      }
+      for (k = 0; k < (int)nl; k++) {
+        uint8_t ch = (uint8_t)extra[ns + (size_t)k];
+        if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch - 'A' + 'a');
+        fs[nf].name[k] = ch;
+      }
+      if (!skip_extra(fs[nf].name, nl)) {
+        fs[nf].np = NULL;
+        fs[nf].nl = nl;
+        fs[nf].vp = (const uint8_t *)extra + vs;
+        fs[nf].vl = ve - vs;
+        fs[nf].add = 0;
+        nf++;
+      }
+    }
+    if (eol + 1 >= extra_len) break;
+    i = eol + 2;
+  }
+  hs = h2sem_hsInit();
+  for (k = 0; k < nf; k++) {
+    hs = h2sem_fieldStep(h2sem_muro__tag_Mode_mTrailer, hs, S(out_name(&fs[k]), fs[k].nl),
+                         S(fs[k].vp, fs[k].vl));
+  }
+  hs = h2sem_blockEnd(h2sem_muro__tag_Mode_mTrailer, hs);
+  if (h2sem_hsFault(hs)) {
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return 0;
+  }
+  if (enc_write_updates(c, final, sizeof final, &fu) < 0) {
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return 0;
+  }
+  for (k = 0; k < nf; k++) {
+    if (enc_field(c, final, sizeof final, &fu, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl, 0, 0, 0) <
+        0) {
+      stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return 0;
+    }
+  }
+  enc_ack_updates(c);
+  if (apply_event(s, h2_muro__tag_Event_evSendHeadersEnd) != 0) {
+    s->resp_ready = 0;
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return 0;
+  }
+  if (fu == 0) {
+    if (put_frame(c, 0, (uint64_t)h2_muro__tag_FrameType_ftHeaders,
+                  h2_flagEndStream() | h2_flagEndHeaders(), s->id, NULL) < 0) {
+      s->resp_ready = 0;
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return 0;
+    }
+  } else {
+    size_t off = 0;
+    int first = 1;
+    while (off < fu) {
+      size_t n = fu - off;
+      uint64_t flags = 0;
+      uint64_t ty;
+      if ((uint64_t)n > c->peer_max_frame) n = (size_t)c->peer_max_frame;
+      if (n == 0) {
+        stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+        return 0;
+      }
+      if (off + n == fu) flags |= h2_flagEndHeaders();
+      if (first) flags |= h2_flagEndStream();
+      ty = first ? (uint64_t)h2_muro__tag_FrameType_ftHeaders
+                 : (uint64_t)h2_muro__tag_FrameType_ftContinuation;
+      if (put_frame(c, n, ty, flags, s->id, final + off) < 0) {
+        s->resp_ready = 0;
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+        return 0;
+      }
+      off += n;
+      first = 0;
+    }
+  }
+  s->resp_trail = 0;
+  s->resp_trail_len = 0;
+  s->resp_ready = 0;
   return 1;
 }
 
@@ -2388,7 +2589,9 @@ static int send_one(HostH2 *c, H2Stream *s) {
       }
       if (s->resp_no_body) drop_src(s);
     }
-    es = s->resp_no_body;
+    /* Trailers need a later HEADERS with END_STREAM, so this block
+       does not end the stream even when the body is empty. */
+    es = s->resp_no_body && !s->resp_trail;
     ev = es ? h2_muro__tag_Event_evSendHeadersEnd : h2_muro__tag_Event_evSendHeaders;
     if (apply_event(s, ev) != 0) {
       /* Checked above; the block is already in the table. */
@@ -2419,7 +2622,10 @@ static int send_one(HostH2 *c, H2Stream *s) {
     if (es) s->resp_ready = 0;
     return 1;
   }
-  if (s->pull_live) return send_pull(c, s);
+  if (s->pull_live) {
+    int wrote = send_pull(c, s);
+    if (wrote || s->pull_live) return wrote;
+  }
   if (s->resp_body && s->resp_body_off < s->resp_body_len) {
     uint64_t room = h2sem_sendable(c->send_conn, s->send_win, c->peer_max_frame);
     size_t left = s->resp_body_len - s->resp_body_off;
@@ -2432,6 +2638,7 @@ static int send_one(HostH2 *c, H2Stream *s) {
     a = h2sem_dataSend(c->send_conn, s->send_win, c->peer_max_frame, room);
     if (h2sem_acctClass(a) != h2sem_clsOkW()) return 0;
     last = s->resp_body_off + (size_t)room == s->resp_body_len;
+    if (s->resp_trail) last = 0;
     ev = last ? h2_muro__tag_Event_evSendDataEnd : h2_muro__tag_Event_evSendData;
     if (apply_event(s, ev) != 0) return 0;
     c->send_conn = h2sem_acctConn(a);
@@ -2443,9 +2650,11 @@ static int send_one(HostH2 *c, H2Stream *s) {
       return 0;
     }
     s->resp_body_off += (size_t)room;
+    if (s->resp_body_off == s->resp_body_len && s->resp_trail) return send_trailers(c, s);
     if (last) s->resp_ready = 0;
     return 1;
   }
+  if (s->resp_trail) return send_trailers(c, s);
   s->resp_ready = 0;
   return 0;
 }
@@ -2574,7 +2783,7 @@ static int reject_too_large(HostH2 *c, H2Stream *s) {
   s->discard = 1;
   release_req_body(c, s);
   if (c->goaway) return -1;
-  if (queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0, 0) < 0 && !c->goaway) {
+  if (queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0, 0, NULL, 0) < 0 && !c->goaway) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return -1;
   }

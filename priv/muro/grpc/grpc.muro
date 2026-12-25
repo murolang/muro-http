@@ -1,0 +1,999 @@
+-- gRPC over HTTP/2, unary calls (gRPC PROTOCOL-HTTP2).
+--
+-- This book decides, for octets and header values the host already
+-- holds: the 5-byte length-prefixed message (a compressed flag and a
+-- 4-byte big-endian length), the request checks for a unary call
+-- (POST, content-type application/grpc or application/grpc+subtype,
+-- te: trailers), the HTTP status or gRPC status that a failure maps
+-- to, and the protobuf codec for benchmark.SumRequest and SumReply
+-- (int32 fields, wire type 0). It does not read a socket, decode
+-- HPACK, or write frames. The host copies DATA and then a trailing
+-- HEADERS block with END_STREAM when the handler asks for trailers.
+--
+-- A set compressed flag is UNIMPLEMENTED (12): no grpc-encoding was
+-- negotiated. A flag above 1, a truncated frame, or extra bytes after
+-- the one message are INTERNAL (13). A length above the cap is
+-- RESOURCE_EXHAUSTED (8), and the cap is checked from the prefix
+-- before the payload has to be present. A protobuf body that is not
+-- one SumRequest is INVALID_ARGUMENT (3). An unknown path is
+-- UNIMPLEMENTED (12). Those four are HTTP 200 with content-type
+-- application/grpc and a trailer block (Trailers-Only is the same
+-- status with an empty body). A content-type that is not
+-- application/grpc is HTTP 415, a grpc content-type with a method
+-- other than POST is HTTP 405, and a missing or wrong te is HTTP 400.
+-- Those three are plain HTTP, with no grpc-status.
+--
+-- SumRequest is field 1 (a) and field 2 (b), both int32 varints.
+-- SumReply is field 1 (result). A negative int32 is the 10-byte
+-- sign-extended varint. The low 32 bits are the value. add32 wraps
+-- in those 32 bits. At most 8 protobuf fields are accepted. A longer
+-- body is INVALID_ARGUMENT. The default message cap is 4 MiB.
+-- A content subtype is at most 64 token octets.
+--
+-- `--backend c` emits c/generated/grpc.c with c_prefix grpc_.
+
+-- Types.
+
+-- Why a length-prefixed frame was not one uncompressed message.
+-- The C tag is the kind word: 0 ok, 1 more, 2 compressed, 3 oversize,
+-- 4 bad flag.
+data Fk : Type where
+  fkOk : Fk
+  fkMore : Fk
+  fkCompressed : Fk
+  fkOversize : Fk
+  fkBad : Fk
+
+-- Why a unary call is not GetSum. The C tag is the fault word.
+data CallFault : Type where
+  callOk : CallFault
+  callType : CallFault
+  callMethod : CallFault
+  callTe : CallFault
+  callPath : CallFault
+  callCompressed : CallFault
+  callBadFlag : CallFault
+  callTrunc : CallFault
+  callOversize : CallFault
+  callProto : CallFault
+
+-- How the host should answer. formMessage: HTTP 200, one DATA
+-- message, then trailers. formTrailers: HTTP 200, no message, then
+-- trailers (the error form of Trailers-Only). formHttp: a plain HTTP
+-- status and no grpc-status.
+data ReplyForm : Type where
+  formMessage : ReplyForm
+  formTrailers : ReplyForm
+  formHttp : ReplyForm
+
+-- grpc-message token for a fault. noteNone: omit it (success and
+-- the plain HTTP faults).
+data Note : Type where
+  noteNone : Note
+  noteUnimplemented : Note
+  noteCompressed : Note
+  noteBadFlag : Note
+  noteTruncated : Note
+  noteOversize : Note
+  noteBadBody : Note
+
+-- Content-type subtype scan. scMore: no token yet. scSaw: at least
+-- one. scStop: a semicolon after a token. scBad: refused.
+data Scan : Type where
+  scMore : Scan
+  scSaw : Scan
+  scStop : Scan
+  scBad : Scan
+
+-- kind 0 ok, 1 short, 2 compressed, 3 oversize, 4 bad flag.
+-- flen is the 4-byte length (0 when the 5-byte prefix is short).
+unboxed data Frame : Type where
+  fr : Π (+ kind : U64) → Π (+ flen : U64) → Frame
+
+-- ok 0 fail, 1 ok. a and b are the low 32 bits.
+unboxed data Sum : Type where
+  sum : Π (+ ok : U64) → Π (+ a : U64) → Π (+ b : U64) → Sum
+
+-- fault, http status, grpc-status, and the two int32 fields.
+-- a and b are 0 unless fault is callOk.
+unboxed data Verdict : Type where
+  vd : Π (+ fault : U64) → Π (+ http : U64) → Π (+ grpc : U64) → Π (+ a : U64) → Π (+ b : U64) → Verdict
+
+-- st 0 still reading, 1 done, 2 fail. i is the next index. n is
+-- the accumulated varint.
+unboxed data Vr : Type where
+  vr : Π (+ st : U64) → Π (+ i : U64) → Π (+ n : U64) → Vr
+
+-- ok 0 fail, 1 more fields, 2 the slice ended on a field boundary.
+unboxed data Step : Type where
+  step : Π (+ ok : U64) → Π (+ i : U64) → Π (+ a : U64) → Π (+ b : U64) → Step
+
+-- Words. Arithmetic goes through typed binders so a constructor
+-- field, which carries no width, is not an operand of addi.
+
+def isNil : run Π (+ n : U64) → WBool :=
+  λ (+ n : U64) → eqi n (toU64 0)
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wfalse
+
+def addw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → addi a b
+
+def subw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → subi a b
+
+def mulw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → muli a b
+
+def andw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → andi a b
+
+def orw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → ori a b
+
+def quot : run Π (+ x : U64) → Π (+ k : U64) → U64 :=
+  λ (+ x : U64) → λ (+ k : U64) →
+    match (divi x k) motive (λ _ → U64)
+      | wsome q => q
+      | wnone => toU64 0
+
+def oct : run Π (+ s : Slice) → Π (+ i : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U64)
+      | wsome b => asU64 b
+      | wnone => toU64 0
+
+-- 4 MiB. A length above this is grpc-status 8.
+def defaultMaxMsg : run U64 := toU64 4194304
+
+-- grpc-status is 0..16 (OK through UNAUTHENTICATED).
+def statusInRange : run Π (+ n : U64) → WBool :=
+  λ (+ n : U64) → lei n (toU64 16)
+
+def low32 : run Π (+ v : U64) → U64 :=
+  λ (+ v : U64) → andw v (toU64 4294967295)
+
+-- Bit 31 set: the int32 is negative and its varint is 10 bytes.
+def isNeg32 : run Π (+ v : U64) → WBool :=
+  λ (+ v : U64) → lei (toU64 2147483648) (low32 v)
+
+-- 32-bit wrap. Both operands are taken mod 2^32 first, and their
+-- sum fits in a U64 before the low 32 bits are kept.
+def add32 : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → low32 (addw (low32 a) (low32 b))
+
+-- Length-prefixed frame.
+
+def word4 : run Π (+ a : U64) → Π (+ b : U64) → Π (+ c : U64) → Π (+ d : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → λ (+ c : U64) → λ (+ d : U64) →
+    orw (mulw a (toU64 16777216)) (orw (mulw b (toU64 65536)) (orw (mulw c (toU64 256)) d))
+
+def frPick : run Π (+ s : Slice) → Π (+ n : U64) → Frame :=
+  λ (+ s : Slice) → λ (+ n : U64) →
+    match (same (sliceLen s) (addw (toU64 5) n)) motive (λ _ → Frame)
+      | wtrue => fr (toU64 0) n
+      | wfalse =>
+          (match (lti (sliceLen s) (addw (toU64 5) n)) motive (λ _ → Frame)
+            | wtrue => fr (toU64 1) n
+            | wfalse => fr (toU64 0) n)
+
+-- Flag 1 before the length cap. Flag above 1 is not a compression
+-- bit this book understands. A length above max is oversize even
+-- when the payload has not arrived.
+def frameOf : run Π (+ s : Slice) → Π (+ max : U64) → Π (+ flag : U64) → Π (+ n : U64) → Frame :=
+  λ (+ s : Slice) → λ (+ max : U64) → λ (+ flag : U64) → λ (+ n : U64) →
+    match (same flag (toU64 1)) motive (λ _ → Frame)
+      | wtrue => fr (toU64 2) n
+      | wfalse =>
+          (match (lti (toU64 1) flag) motive (λ _ → Frame)
+            | wtrue => fr (toU64 4) n
+            | wfalse =>
+                (match (lti max n) motive (λ _ → Frame)
+                  | wtrue => fr (toU64 3) n
+                  | wfalse => frPick s n))
+
+def parseFrame : run Π (+ s : Slice) → Π (+ max : U64) → Frame :=
+  λ (+ s : Slice) → λ (+ max : U64) →
+    match (lti (sliceLen s) (toU64 5)) motive (λ _ → Frame)
+      | wtrue => fr (toU64 1) (toU64 0)
+      | wfalse => frameOf s max (oct s (toU64 0)) (word4 (oct s (toU64 1)) (oct s (toU64 2)) (oct s (toU64 3)) (oct s (toU64 4)))
+
+def frameKind : run Π (+ f : Frame) → Fk :=
+  λ (+ f : Frame) →
+    match f motive (λ _ → Fk)
+      | fr kind flen =>
+          (match (same kind (toU64 0)) motive (λ _ → Fk)
+            | wtrue => fkOk
+            | wfalse =>
+                (match (same kind (toU64 1)) motive (λ _ → Fk)
+                  | wtrue => fkMore
+                  | wfalse =>
+                      (match (same kind (toU64 2)) motive (λ _ → Fk)
+                        | wtrue => fkCompressed
+                        | wfalse =>
+                            (match (same kind (toU64 3)) motive (λ _ → Fk)
+                              | wtrue => fkOversize
+                              | wfalse => fkBad))))
+
+def frameLen : run Π (+ f : Frame) → U64 :=
+  λ (+ f : Frame) →
+    match f motive (λ _ → U64)
+      | fr kind flen => flen
+
+-- The slice is exactly one uncompressed message under the cap.
+def exactOf : run Π (+ s : Slice) → Π (+ k : U64) → Π (+ n : U64) → WBool :=
+  λ (+ s : Slice) → λ (+ k : U64) → λ (+ n : U64) →
+    wand (isNil k) (same (sliceLen s) (addw (toU64 5) n))
+
+def frameExact : run Π (+ s : Slice) → Π (+ max : U64) → WBool :=
+  λ (+ s : Slice) → λ (+ max : U64) →
+    match (parseFrame s max) motive (λ _ → WBool)
+      | fr kind flen => exactOf s kind flen
+
+-- int32 varint. A negative value is sign-extended to 64 bits, which
+-- is always 10 bytes: the low 28 bits in the first four groups, then
+-- a group that forces the sign bits, four 0xFF groups, and 0x01.
+
+def posLen : run Π (+ v : U64) → U64 :=
+  λ (+ v : U64) →
+    match (lti v (toU64 128)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (lti v (toU64 16384)) motive (λ _ → U64)
+            | wtrue => toU64 2
+            | wfalse =>
+                (match (lti v (toU64 2097152)) motive (λ _ → U64)
+                  | wtrue => toU64 3
+                  | wfalse =>
+                      (match (lti v (toU64 268435456)) motive (λ _ → U64)
+                        | wtrue => toU64 4
+                        | wfalse => toU64 5)))
+
+def int32VarLen : run Π (+ v : U64) → U64 :=
+  λ (+ v : U64) →
+    match (isNeg32 v) motive (λ _ → U64)
+      | wtrue => toU64 10
+      | wfalse => posLen (low32 v)
+
+def powAt : run Π (+ i : U64) → U64 :=
+  λ (+ i : U64) →
+    match (same i (toU64 0)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (same i (toU64 1)) motive (λ _ → U64)
+            | wtrue => toU64 128
+            | wfalse =>
+                (match (same i (toU64 2)) motive (λ _ → U64)
+                  | wtrue => toU64 16384
+                  | wfalse =>
+                      (match (same i (toU64 3)) motive (λ _ → U64)
+                        | wtrue => toU64 2097152
+                        | wfalse =>
+                            (match (same i (toU64 4)) motive (λ _ → U64)
+                              | wtrue => toU64 268435456
+                              | wfalse => toU64 0))))
+
+def posByte : run Π (+ v : U64) → Π (+ i : U64) → U64 :=
+  λ (+ v : U64) → λ (+ i : U64) →
+    match (lei (posLen v) i) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          orw (andw (quot v (powAt i)) (toU64 127))
+            (match (lti (addw i (toU64 1)) (posLen v)) motive (λ _ → U64)
+              | wtrue => toU64 128
+              | wfalse => toU64 0)
+
+def negByte : run Π (+ v : U64) → Π (+ i : U64) → U64 :=
+  λ (+ v : U64) → λ (+ i : U64) →
+    match (same i (toU64 0)) motive (λ _ → U64)
+      | wtrue => orw (andw v (toU64 127)) (toU64 128)
+      | wfalse =>
+          (match (same i (toU64 1)) motive (λ _ → U64)
+            | wtrue => orw (andw (quot v (toU64 128)) (toU64 127)) (toU64 128)
+            | wfalse =>
+                (match (same i (toU64 2)) motive (λ _ → U64)
+                  | wtrue => orw (andw (quot v (toU64 16384)) (toU64 127)) (toU64 128)
+                  | wfalse =>
+                      (match (same i (toU64 3)) motive (λ _ → U64)
+                        | wtrue => orw (andw (quot v (toU64 2097152)) (toU64 127)) (toU64 128)
+                        | wfalse =>
+                            (match (same i (toU64 4)) motive (λ _ → U64)
+                              | wtrue => orw (andw (quot v (toU64 268435456)) (toU64 7)) (toU64 248)
+                              | wfalse =>
+                                  (match (lti i (toU64 9)) motive (λ _ → U64)
+                                    | wtrue => toU64 255
+                                    | wfalse =>
+                                        (match (same i (toU64 9)) motive (λ _ → U64)
+                                          | wtrue => toU64 1
+                                          | wfalse => toU64 0))))))
+
+def int32Byte : run Π (+ v : U64) → Π (+ i : U64) → U64 :=
+  λ (+ v : U64) → λ (+ i : U64) →
+    match (lei (int32VarLen v) i) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (isNeg32 v) motive (λ _ → U64)
+            | wtrue => negByte (low32 v) i
+            | wfalse => posByte (low32 v) i)
+
+-- SumReply: flag 0, a 4-byte length, field tag 0x08, then the varint.
+-- The length byte is 1 plus the varint length (at most 11).
+def replyFrameLen : run Π (+ sum : U64) → U64 :=
+  λ (+ sum : U64) → addw (toU64 6) (int32VarLen (low32 sum))
+
+def replyByte : run Π (+ sum : U64) → Π (+ i : U64) → U64 :=
+  λ (+ sum : U64) → λ (+ i : U64) →
+    match (lei (replyFrameLen sum) i) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (same i (toU64 0)) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse =>
+                (match (lti i (toU64 4)) motive (λ _ → U64)
+                  | wtrue => toU64 0
+                  | wfalse =>
+                      (match (same i (toU64 4)) motive (λ _ → U64)
+                        | wtrue => addw (toU64 1) (int32VarLen (low32 sum))
+                        | wfalse =>
+                            (match (same i (toU64 5)) motive (λ _ → U64)
+                              | wtrue => toU64 8
+                              | wfalse => int32Byte (low32 sum) (subw i (toU64 6))))))
+
+-- Varint decode, at most 10 bytes. The 10th byte may only be 0 or 1.
+-- Each product fits in a U64: the 9th group is at most 127 * 2^56,
+-- and the 10th adds at most 2^63 to an accumulator below 2^63.
+
+def vrByte : run Π (+ i : U64) → Π (+ n : U64) → Π (+ mul : U64) → Π (+ last : WBool) → Π (+ b : U64) → Vr :=
+  λ (+ i : U64) → λ (+ n : U64) → λ (+ mul : U64) → λ (+ last : WBool) → λ (+ b : U64) →
+    match last motive (λ _ → Vr)
+      | wtrue =>
+          (match (lti b (toU64 2)) motive (λ _ → Vr)
+            | wtrue => vr (toU64 1) (addw i (toU64 1)) (addw n (mulw b mul))
+            | wfalse => vr (toU64 2) i n)
+      | wfalse =>
+          (match (lti b (toU64 128)) motive (λ _ → Vr)
+            | wtrue => vr (toU64 1) (addw i (toU64 1)) (addw n (mulw b mul))
+            | wfalse => vr (toU64 0) (addw i (toU64 1)) (addw n (mulw (andw b (toU64 127)) mul)))
+
+def vrStep : run Π (+ s : Slice) → Π (+ st : U64) → Π (+ i : U64) → Π (+ n : U64) → Π (+ mul : U64) → Π (+ last : WBool) → Vr :=
+  λ (+ s : Slice) → λ (+ st : U64) → λ (+ i : U64) → λ (+ n : U64) → λ (+ mul : U64) → λ (+ last : WBool) →
+    match (isNil st) motive (λ _ → Vr)
+      | wtrue =>
+          (match (lei (sliceLen s) i) motive (λ _ → Vr)
+            | wtrue => vr (toU64 2) i n
+            | wfalse => vrByte i n mul last (oct s i))
+      | wfalse => vr st i n
+
+def vrTake : run Π (+ s : Slice) → Π (+ v : Vr) → Π (+ mul : U64) → Π (+ last : WBool) → Vr :=
+  λ (+ s : Slice) → λ (+ v : Vr) → λ (+ mul : U64) → λ (+ last : WBool) →
+    match v motive (λ _ → Vr)
+      | vr st i n => vrStep s st i n mul last
+
+def varAt : run Π (+ s : Slice) → Π (+ i : U64) → Vr :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    vrTake s (vrTake s (vrTake s (vrTake s (vrTake s (vrTake s (vrTake s (vrTake s (vrTake s (vrTake s (vr (toU64 0) i (toU64 0)) (toU64 1) wfalse) (toU64 128) wfalse) (toU64 16384) wfalse) (toU64 2097152) wfalse) (toU64 268435456) wfalse) (toU64 34359738368) wfalse) (toU64 4398046511104) wfalse) (toU64 562949953421312) wfalse) (toU64 72057594037927936) wfalse) (toU64 9223372036854775808) wtrue
+
+-- Protobuf fields. Field 1 and field 2 must be varints. Any other
+-- field is skipped (wire types 0, 1, 2, and 5). Wire types 3, 4, 6,
+-- and 7, and field number 0, fail the body. Eight fields is the cap.
+
+def doneAt : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ a : U64) → Π (+ b : U64) → Step :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (lei (sliceLen s) i) motive (λ _ → Step)
+      | wtrue => step (toU64 2) i a b
+      | wfalse => step (toU64 1) i a b
+
+def failAt : run Π (+ i : U64) → Step :=
+  λ (+ i : U64) → step (toU64 0) i (toU64 0) (toU64 0)
+
+def skipBy : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ n : U64) → Π (+ a : U64) → Π (+ b : U64) → Step :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ n : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (lei i (sliceLen s)) motive (λ _ → Step)
+      | wtrue =>
+          (match (lei n (subw (sliceLen s) i)) motive (λ _ → Step)
+            | wtrue => doneAt s (addw i n) a b
+            | wfalse => failAt i)
+      | wfalse => failAt i
+
+def putAt : run Π (+ s : Slice) → Π (+ st : U64) → Π (+ j : U64) → Π (+ n : U64) → Π (+ a : U64) → Π (+ b : U64) → Π (+ field : U64) → Step :=
+  λ (+ s : Slice) → λ (+ st : U64) → λ (+ j : U64) → λ (+ n : U64) → λ (+ a : U64) → λ (+ b : U64) → λ (+ field : U64) →
+    match (same st (toU64 1)) motive (λ _ → Step)
+      | wtrue =>
+          (match (same field (toU64 1)) motive (λ _ → Step)
+            | wtrue => doneAt s j (low32 n) b
+            | wfalse =>
+                (match (same field (toU64 2)) motive (λ _ → Step)
+                  | wtrue => doneAt s j a (low32 n)
+                  | wfalse => doneAt s j a b))
+      | wfalse => failAt j
+
+def readPut : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ a : U64) → Π (+ b : U64) → Π (+ field : U64) → Step :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ a : U64) → λ (+ b : U64) → λ (+ field : U64) →
+    match (varAt s i) motive (λ _ → Step)
+      | vr st j n => putAt s st j n a b field
+
+def ignoreAt : run Π (+ s : Slice) → Π (+ st : U64) → Π (+ j : U64) → Π (+ a : U64) → Π (+ b : U64) → Step :=
+  λ (+ s : Slice) → λ (+ st : U64) → λ (+ j : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (same st (toU64 1)) motive (λ _ → Step)
+      | wtrue => doneAt s j a b
+      | wfalse => failAt j
+
+def readIgnore : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ a : U64) → Π (+ b : U64) → Step :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (varAt s i) motive (λ _ → Step)
+      | vr st j n => ignoreAt s st j a b
+
+def lenAt : run Π (+ s : Slice) → Π (+ st : U64) → Π (+ j : U64) → Π (+ n : U64) → Π (+ a : U64) → Π (+ b : U64) → Step :=
+  λ (+ s : Slice) → λ (+ st : U64) → λ (+ j : U64) → λ (+ n : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (same st (toU64 1)) motive (λ _ → Step)
+      | wtrue => skipBy s j n a b
+      | wfalse => failAt j
+
+def readLen : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ a : U64) → Π (+ b : U64) → Step :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (varAt s i) motive (λ _ → Step)
+      | vr st j n => lenAt s st j n a b
+
+def knownWire : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ a : U64) → Π (+ b : U64) → Π (+ field : U64) → Π (+ wire : U64) → Step :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ a : U64) → λ (+ b : U64) → λ (+ field : U64) → λ (+ wire : U64) →
+    match (isNil wire) motive (λ _ → Step)
+      | wtrue => readPut s i a b field
+      | wfalse => failAt i
+
+def skipWire : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ a : U64) → Π (+ b : U64) → Π (+ wire : U64) → Step :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ a : U64) → λ (+ b : U64) → λ (+ wire : U64) →
+    match (isNil wire) motive (λ _ → Step)
+      | wtrue => readIgnore s i a b
+      | wfalse =>
+          (match (same wire (toU64 1)) motive (λ _ → Step)
+            | wtrue => skipBy s i (toU64 8) a b
+            | wfalse =>
+                (match (same wire (toU64 2)) motive (λ _ → Step)
+                  | wtrue => readLen s i a b
+                  | wfalse =>
+                      (match (same wire (toU64 5)) motive (λ _ → Step)
+                        | wtrue => skipBy s i (toU64 4) a b
+                        | wfalse => failAt i)))
+
+def onTag : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ a : U64) → Π (+ b : U64) → Π (+ tag : U64) → Step :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ a : U64) → λ (+ b : U64) → λ (+ tag : U64) →
+    match (isNil (quot tag (toU64 8))) motive (λ _ → Step)
+      | wtrue => failAt i
+      | wfalse =>
+          (match (wor (same (quot tag (toU64 8)) (toU64 1)) (same (quot tag (toU64 8)) (toU64 2))) motive (λ _ → Step)
+            | wtrue => knownWire s i a b (quot tag (toU64 8)) (andw tag (toU64 7))
+            | wfalse => skipWire s i a b (andw tag (toU64 7)))
+
+def tagAt : run Π (+ s : Slice) → Π (+ st : U64) → Π (+ j : U64) → Π (+ n : U64) → Π (+ a : U64) → Π (+ b : U64) → Step :=
+  λ (+ s : Slice) → λ (+ st : U64) → λ (+ j : U64) → λ (+ n : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (same st (toU64 1)) motive (λ _ → Step)
+      | wtrue => onTag s j a b n
+      | wfalse => failAt j
+
+def readTag : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ a : U64) → Π (+ b : U64) → Step :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (varAt s i) motive (λ _ → Step)
+      | vr st j n => tagAt s st j n a b
+
+def stepGo : run Π (+ s : Slice) → Π (+ ok : U64) → Π (+ i : U64) → Π (+ a : U64) → Π (+ b : U64) → Step :=
+  λ (+ s : Slice) → λ (+ ok : U64) → λ (+ i : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (same ok (toU64 1)) motive (λ _ → Step)
+      | wtrue =>
+          (match (lei (sliceLen s) i) motive (λ _ → Step)
+            | wtrue => step (toU64 2) i a b
+            | wfalse => readTag s i a b)
+      | wfalse => step ok i a b
+
+def oneField : run Π (+ s : Slice) → Π (+ st : Step) → Step :=
+  λ (+ s : Slice) → λ (+ st : Step) →
+    match st motive (λ _ → Step)
+      | step ok i a b => stepGo s ok i a b
+
+def walk4 : run Π (+ s : Slice) → Π (+ st : Step) → Step :=
+  λ (+ s : Slice) → λ (+ st : Step) → oneField s (oneField s (oneField s (oneField s st)))
+
+def fieldsOf : run Π (+ s : Slice) → Step :=
+  λ (+ s : Slice) → walk4 s (walk4 s (step (toU64 1) (toU64 0) (toU64 0) (toU64 0)))
+
+def sumAt : run Π (+ ok : U64) → Π (+ a : U64) → Π (+ b : U64) → Sum :=
+  λ (+ ok : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (same ok (toU64 2)) motive (λ _ → Sum)
+      | wtrue => sum (toU64 1) a b
+      | wfalse => sum (toU64 0) (toU64 0) (toU64 0)
+
+def decodeSum : run Π (+ s : Slice) → Sum :=
+  λ (+ s : Slice) →
+    match (fieldsOf s) motive (λ _ → Sum)
+      | step ok i a b => sumAt ok a b
+
+def sumOk : run Π (+ z : Sum) → U64 :=
+  λ (+ z : Sum) →
+    match z motive (λ _ → U64)
+      | sum ok a b => ok
+
+def sumA : run Π (+ z : Sum) → U64 :=
+  λ (+ z : Sum) →
+    match z motive (λ _ → U64)
+      | sum ok a b => a
+
+def sumB : run Π (+ z : Sum) → U64 :=
+  λ (+ z : Sum) →
+    match z motive (λ _ → U64)
+      | sum ok a b => b
+
+-- Request headers. content-type is case-insensitive. The value is
+-- application/grpc, or application/grpc+ with a non-empty token
+-- subtype, and either may carry ;parameters. application/grpcx is
+-- not a grpc type. te is exactly trailers, case-insensitive. POST
+-- and the method path are case-sensitive.
+
+def byteLower : run Π (+ c : U64) → U64 :=
+  λ (+ c : U64) →
+    match (wand (lei (toU64 65) c) (lei c (toU64 90))) motive (λ _ → U64)
+      | wtrue => addw c (toU64 32)
+      | wfalse => c
+
+def eqAt : run Π (+ s : Slice) → Π (+ lit : Slice) → Π (+ i : U64) → WBool :=
+  λ (+ s : Slice) → λ (+ lit : Slice) → λ (+ i : U64) →
+    same (byteLower (oct s i)) (oct lit i)
+
+def eqLo : run Π (+ s : Slice) → Π (+ lit : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ lit : Slice) →
+    wand (eqAt s lit (toU64 0))
+      (wand (eqAt s lit (toU64 1))
+        (wand (eqAt s lit (toU64 2))
+          (wand (eqAt s lit (toU64 3))
+            (wand (eqAt s lit (toU64 4))
+              (wand (eqAt s lit (toU64 5))
+                (wand (eqAt s lit (toU64 6)) (eqAt s lit (toU64 7))))))))
+
+def eqHi : run Π (+ s : Slice) → Π (+ lit : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ lit : Slice) →
+    wand (eqAt s lit (toU64 8))
+      (wand (eqAt s lit (toU64 9))
+        (wand (eqAt s lit (toU64 10))
+          (wand (eqAt s lit (toU64 11))
+            (wand (eqAt s lit (toU64 12))
+              (wand (eqAt s lit (toU64 13))
+                (wand (eqAt s lit (toU64 14)) (eqAt s lit (toU64 15))))))))
+
+def grpcLit : run Slice := b"application/grpc"
+
+def isDigit : run Π (+ c : U64) → WBool :=
+  λ (+ c : U64) → wand (lei (toU64 48) c) (lei c (toU64 57))
+
+def isAlpha : run Π (+ c : U64) → WBool :=
+  λ (+ c : U64) → wand (lei (toU64 97) c) (lei c (toU64 122))
+
+def isMark : run Π (+ c : U64) → WBool :=
+  λ (+ c : U64) →
+    wor (same c (toU64 33))
+      (wor (same c (toU64 35))
+        (wor (same c (toU64 36))
+          (wor (same c (toU64 37))
+            (wor (same c (toU64 38))
+              (wor (same c (toU64 39))
+                (wor (same c (toU64 42))
+                  (wor (same c (toU64 43))
+                    (wor (same c (toU64 45))
+                      (wor (same c (toU64 46))
+                        (wor (same c (toU64 94))
+                          (wor (same c (toU64 95))
+                            (wor (same c (toU64 96))
+                              (wor (same c (toU64 124)) (same c (toU64 126)))))))))))))))
+
+def isToken : run Π (+ c : U64) → WBool :=
+  λ (+ c : U64) → wor (isDigit c) (wor (isAlpha c) (isMark c))
+
+def scanOn : run Π (+ st : Scan) → Π (+ c : U64) → Scan :=
+  λ (+ st : Scan) → λ (+ c : U64) →
+    match st motive (λ _ → Scan)
+      | scMore =>
+          (match (same c (toU64 59)) motive (λ _ → Scan)
+            | wtrue => scBad
+            | wfalse =>
+                (match (isToken c) motive (λ _ → Scan)
+                  | wtrue => scSaw
+                  | wfalse => scBad))
+      | scSaw =>
+          (match (same c (toU64 59)) motive (λ _ → Scan)
+            | wtrue => scStop
+            | wfalse =>
+                (match (isToken c) motive (λ _ → Scan)
+                  | wtrue => scSaw
+                  | wfalse => scBad))
+      | scStop => scStop
+      | scBad => scBad
+
+def scanStep : run Π (+ st : Scan) → Π (+ b : U8) → Scan :=
+  λ (+ st : Scan) → λ (+ b : U8) → scanOn st (byteLower (asU64 b))
+
+def subLen : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (lei (sliceLen s) (toU64 17)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse => subw (sliceLen s) (toU64 17)
+
+def takeCap : run Π (+ n : U64) → U64 :=
+  λ (+ n : U64) →
+    match (lti n (toU64 64)) motive (λ _ → U64)
+      | wtrue => n
+      | wfalse => toU64 64
+
+def scanFold : run Π (+ s : Slice) → Scan :=
+  λ (+ s : Slice) →
+    sliceFold Scan scMore
+      (λ (b : U8) → λ (_r : Slice) → λ (acc : Scan) → scanStep acc b)
+      (slice s (toU64 17) (takeCap (subLen s)))
+
+def subtypeEnd : run Π (+ s : Slice) → Π (+ st : Scan) → WBool :=
+  λ (+ s : Slice) → λ (+ st : Scan) →
+    match st motive (λ _ → WBool)
+      | scMore => wfalse
+      | scSaw =>
+          (match (same (subLen s) (takeCap (subLen s))) motive (λ _ → WBool)
+            | wtrue => wtrue
+            | wfalse => same (byteLower (oct s (addw (toU64 17) (takeCap (subLen s))))) (toU64 59))
+      | scStop => wtrue
+      | scBad => wfalse
+
+def subtypeOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) → subtypeEnd s (scanFold s)
+
+def tailType : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    match (same (oct s (toU64 16)) (toU64 43)) motive (λ _ → WBool)
+      | wtrue => subtypeOk s
+      | wfalse => same (oct s (toU64 16)) (toU64 59)
+
+def isGrpcType : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    match (lti (sliceLen s) (toU64 16)) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse =>
+          (match (wand (eqLo s grpcLit) (eqHi s grpcLit)) motive (λ _ → WBool)
+            | wtrue =>
+                (match (same (sliceLen s) (toU64 16)) motive (λ _ → WBool)
+                  | wtrue => wtrue
+                  | wfalse => tailType s)
+            | wfalse => wfalse)
+
+def teOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) → wand (same (sliceLen s) (toU64 8)) (eqLo s b"trailers")
+
+def methodOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) → sliceEq s b"POST"
+
+def isGetSum : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) → sliceEq s b"/benchmark.BenchmarkService/GetSum"
+
+-- Fault words, HTTP status, grpc-status, and the reply form.
+
+def faultWord : run Π (+ f : CallFault) → U64 :=
+  λ (+ f : CallFault) →
+    match f motive (λ _ → U64)
+      | callOk => toU64 0
+      | callType => toU64 1
+      | callMethod => toU64 2
+      | callTe => toU64 3
+      | callPath => toU64 4
+      | callCompressed => toU64 5
+      | callBadFlag => toU64 6
+      | callTrunc => toU64 7
+      | callOversize => toU64 8
+      | callProto => toU64 9
+
+def faultOfWord : run Π (+ w : U64) → CallFault :=
+  λ (+ w : U64) →
+    match (same w (toU64 0)) motive (λ _ → CallFault)
+      | wtrue => callOk
+      | wfalse =>
+          (match (same w (toU64 1)) motive (λ _ → CallFault)
+            | wtrue => callType
+            | wfalse =>
+                (match (same w (toU64 2)) motive (λ _ → CallFault)
+                  | wtrue => callMethod
+                  | wfalse =>
+                      (match (same w (toU64 3)) motive (λ _ → CallFault)
+                        | wtrue => callTe
+                        | wfalse =>
+                            (match (same w (toU64 4)) motive (λ _ → CallFault)
+                              | wtrue => callPath
+                              | wfalse =>
+                                  (match (same w (toU64 5)) motive (λ _ → CallFault)
+                                    | wtrue => callCompressed
+                                    | wfalse =>
+                                        (match (same w (toU64 6)) motive (λ _ → CallFault)
+                                          | wtrue => callBadFlag
+                                          | wfalse =>
+                                              (match (same w (toU64 7)) motive (λ _ → CallFault)
+                                                | wtrue => callTrunc
+                                                | wfalse =>
+                                                    (match (same w (toU64 8)) motive (λ _ → CallFault)
+                                                      | wtrue => callOversize
+                                                      | wfalse => callProto))))))))
+
+def httpOf : run Π (+ f : CallFault) → U64 :=
+  λ (+ f : CallFault) →
+    match f motive (λ _ → U64)
+      | callOk => toU64 200
+      | callType => toU64 415
+      | callMethod => toU64 405
+      | callTe => toU64 400
+      | callPath => toU64 200
+      | callCompressed => toU64 200
+      | callBadFlag => toU64 200
+      | callTrunc => toU64 200
+      | callOversize => toU64 200
+      | callProto => toU64 200
+
+def grpcOf : run Π (+ f : CallFault) → U64 :=
+  λ (+ f : CallFault) →
+    match f motive (λ _ → U64)
+      | callOk => toU64 0
+      | callType => toU64 0
+      | callMethod => toU64 0
+      | callTe => toU64 0
+      | callPath => toU64 12
+      | callCompressed => toU64 12
+      | callBadFlag => toU64 13
+      | callTrunc => toU64 13
+      | callOversize => toU64 8
+      | callProto => toU64 3
+
+def formOf : run Π (+ f : CallFault) → ReplyForm :=
+  λ (+ f : CallFault) →
+    match f motive (λ _ → ReplyForm)
+      | callOk => formMessage
+      | callType => formHttp
+      | callMethod => formHttp
+      | callTe => formHttp
+      | callPath => formTrailers
+      | callCompressed => formTrailers
+      | callBadFlag => formTrailers
+      | callTrunc => formTrailers
+      | callOversize => formTrailers
+      | callProto => formTrailers
+
+def noteOf : run Π (+ f : CallFault) → Note :=
+  λ (+ f : CallFault) →
+    match f motive (λ _ → Note)
+      | callOk => noteNone
+      | callType => noteNone
+      | callMethod => noteNone
+      | callTe => noteNone
+      | callPath => noteUnimplemented
+      | callCompressed => noteCompressed
+      | callBadFlag => noteBadFlag
+      | callTrunc => noteTruncated
+      | callOversize => noteOversize
+      | callProto => noteBadBody
+
+def verdictFault : run Π (+ v : Verdict) → U64 :=
+  λ (+ v : Verdict) →
+    match v motive (λ _ → U64)
+      | vd fault http grpc a b => fault
+
+def verdictHttp : run Π (+ v : Verdict) → U64 :=
+  λ (+ v : Verdict) →
+    match v motive (λ _ → U64)
+      | vd fault http grpc a b => http
+
+def verdictGrpc : run Π (+ v : Verdict) → U64 :=
+  λ (+ v : Verdict) →
+    match v motive (λ _ → U64)
+      | vd fault http grpc a b => grpc
+
+def verdictA : run Π (+ v : Verdict) → U64 :=
+  λ (+ v : Verdict) →
+    match v motive (λ _ → U64)
+      | vd fault http grpc a b => a
+
+def verdictB : run Π (+ v : Verdict) → U64 :=
+  λ (+ v : Verdict) →
+    match v motive (λ _ → U64)
+      | vd fault http grpc a b => b
+
+def verdictOf : run Π (+ f : CallFault) → Π (+ a : U64) → Π (+ b : U64) → Verdict :=
+  λ (+ f : CallFault) → λ (+ a : U64) → λ (+ b : U64) →
+    vd (faultWord f) (httpOf f) (grpcOf f) a b
+
+-- Content-type, then method, then te. A bare GET has no grpc type,
+-- so it is 415 before the method is considered.
+def headerFault : run Π (+ method : Slice) → Π (+ ctype : Slice) → Π (+ te : Slice) → CallFault :=
+  λ (+ method : Slice) → λ (+ ctype : Slice) → λ (+ te : Slice) →
+    match (wnot (isGrpcType ctype)) motive (λ _ → CallFault)
+      | wtrue => callType
+      | wfalse =>
+          (match (wnot (methodOk method)) motive (λ _ → CallFault)
+            | wtrue => callMethod
+            | wfalse =>
+                (match (wnot (teOk te)) motive (λ _ → CallFault)
+                  | wtrue => callTe
+                  | wfalse => callOk))
+
+def protoPack : run Π (+ ok : U64) → Π (+ a : U64) → Π (+ b : U64) → Verdict :=
+  λ (+ ok : U64) → λ (+ a : U64) → λ (+ b : U64) →
+    match (isNil ok) motive (λ _ → Verdict)
+      | wtrue => verdictOf callProto (toU64 0) (toU64 0)
+      | wfalse => verdictOf callOk a b
+
+def protoVerdict : run Π (+ p : Slice) → Verdict :=
+  λ (+ p : Slice) →
+    match (decodeSum p) motive (λ _ → Verdict)
+      | sum ok a b => protoPack ok a b
+
+def bodyPack : run Π (+ s : Slice) → Π (+ k : U64) → Π (+ n : U64) → Verdict :=
+  λ (+ s : Slice) → λ (+ k : U64) → λ (+ n : U64) →
+    match (same k (toU64 2)) motive (λ _ → Verdict)
+      | wtrue => verdictOf callCompressed (toU64 0) (toU64 0)
+      | wfalse =>
+          (match (same k (toU64 4)) motive (λ _ → Verdict)
+            | wtrue => verdictOf callBadFlag (toU64 0) (toU64 0)
+            | wfalse =>
+                (match (same k (toU64 3)) motive (λ _ → Verdict)
+                  | wtrue => verdictOf callOversize (toU64 0) (toU64 0)
+                  | wfalse =>
+                      (match (wnot (exactOf s k n)) motive (λ _ → Verdict)
+                        | wtrue => verdictOf callTrunc (toU64 0) (toU64 0)
+                        | wfalse => protoVerdict (slice s (toU64 5) n))))
+
+def bodyVerdict : run Π (+ s : Slice) → Π (+ max : U64) → Verdict :=
+  λ (+ s : Slice) → λ (+ max : U64) →
+    match (parseFrame s max) motive (λ _ → Verdict)
+      | fr kind flen => bodyPack s kind flen
+
+def pathOrBody : run Π (+ path : Slice) → Π (+ body : Slice) → Π (+ max : U64) → Verdict :=
+  λ (+ path : Slice) → λ (+ body : Slice) → λ (+ max : U64) →
+    match (isGetSum path) motive (λ _ → Verdict)
+      | wtrue => bodyVerdict body max
+      | wfalse => verdictOf callPath (toU64 0) (toU64 0)
+
+def packHeaders : run Π (+ w : U64) → Π (+ path : Slice) → Π (+ body : Slice) → Π (+ max : U64) → Verdict :=
+  λ (+ w : U64) → λ (+ path : Slice) → λ (+ body : Slice) → λ (+ max : U64) →
+    match (isNil w) motive (λ _ → Verdict)
+      | wtrue => pathOrBody path body max
+      | wfalse => verdictOf (faultOfWord w) (toU64 0) (toU64 0)
+
+def judgeAt : run Π (+ method : Slice) → Π (+ path : Slice) → Π (+ ctype : Slice) → Π (+ te : Slice) → Π (+ body : Slice) → Π (+ max : U64) → Verdict :=
+  λ (+ method : Slice) → λ (+ path : Slice) → λ (+ ctype : Slice) → λ (+ te : Slice) → λ (+ body : Slice) → λ (+ max : U64) →
+    packHeaders (faultWord (headerFault method ctype te)) path body max
+
+def judge : run Π (+ method : Slice) → Π (+ path : Slice) → Π (+ ctype : Slice) → Π (+ te : Slice) → Π (+ body : Slice) → Verdict :=
+  λ (+ method : Slice) → λ (+ path : Slice) → λ (+ ctype : Slice) → λ (+ te : Slice) → λ (+ body : Slice) →
+    judgeAt method path ctype te body defaultMaxMsg
+
+def judgeFaultAt : run Π (+ method : Slice) → Π (+ path : Slice) → Π (+ ctype : Slice) → Π (+ te : Slice) → Π (+ body : Slice) → Π (+ max : U64) → CallFault :=
+  λ (+ method : Slice) → λ (+ path : Slice) → λ (+ ctype : Slice) → λ (+ te : Slice) → λ (+ body : Slice) → λ (+ max : U64) →
+    faultOfWord (verdictFault (judgeAt method path ctype te body max))
+
+def judgeFault : run Π (+ method : Slice) → Π (+ path : Slice) → Π (+ ctype : Slice) → Π (+ te : Slice) → Π (+ body : Slice) → CallFault :=
+  λ (+ method : Slice) → λ (+ path : Slice) → λ (+ ctype : Slice) → λ (+ te : Slice) → λ (+ body : Slice) →
+    judgeFaultAt method path ctype te body defaultMaxMsg
+
+-- Evidence. Every grpc-status this book emits is in 0..16, and the
+-- reply form matches the fault. The closed equations are the Arena
+-- GetSum frame, negative int32, and the failure map.
+
+def codes-fit : evidence Π (f : CallFault) → {statusInRange (grpcOf f) ≡ wtrue : WBool} :=
+  λ (f : CallFault) →
+    match f motive (λ (k : CallFault) → {statusInRange (grpcOf k) ≡ wtrue : WBool})
+      | callOk => refl
+      | callType => refl
+      | callMethod => refl
+      | callTe => refl
+      | callPath => refl
+      | callCompressed => refl
+      | callBadFlag => refl
+      | callTrunc => refl
+      | callOversize => refl
+      | callProto => refl
+
+def form-ok : evidence {formOf callOk ≡ formMessage : ReplyForm} := refl
+def form-type : evidence {formOf callType ≡ formHttp : ReplyForm} := refl
+def form-method : evidence {formOf callMethod ≡ formHttp : ReplyForm} := refl
+def form-te : evidence {formOf callTe ≡ formHttp : ReplyForm} := refl
+def form-path : evidence {formOf callPath ≡ formTrailers : ReplyForm} := refl
+def form-compressed : evidence {formOf callCompressed ≡ formTrailers : ReplyForm} := refl
+def form-bad-flag : evidence {formOf callBadFlag ≡ formTrailers : ReplyForm} := refl
+def form-trunc : evidence {formOf callTrunc ≡ formTrailers : ReplyForm} := refl
+def form-oversize : evidence {formOf callOversize ≡ formTrailers : ReplyForm} := refl
+def form-proto : evidence {formOf callProto ≡ formTrailers : ReplyForm} := refl
+
+def http-type : evidence {httpOf callType ≡ toU64 415 : U64} := refl
+def http-method : evidence {httpOf callMethod ≡ toU64 405 : U64} := refl
+def http-te : evidence {httpOf callTe ≡ toU64 400 : U64} := refl
+def http-ok : evidence {httpOf callOk ≡ toU64 200 : U64} := refl
+def http-path : evidence {httpOf callPath ≡ toU64 200 : U64} := refl
+def http-proto : evidence {httpOf callProto ≡ toU64 200 : U64} := refl
+
+def code-ok : evidence {grpcOf callOk ≡ toU64 0 : U64} := refl
+def code-path : evidence {grpcOf callPath ≡ toU64 12 : U64} := refl
+def code-compressed : evidence {grpcOf callCompressed ≡ toU64 12 : U64} := refl
+def code-bad-flag : evidence {grpcOf callBadFlag ≡ toU64 13 : U64} := refl
+def code-trunc : evidence {grpcOf callTrunc ≡ toU64 13 : U64} := refl
+def code-oversize : evidence {grpcOf callOversize ≡ toU64 8 : U64} := refl
+def code-proto : evidence {grpcOf callProto ≡ toU64 3 : U64} := refl
+
+def note-path : evidence {noteOf callPath ≡ noteUnimplemented : Note} := refl
+def note-compressed : evidence {noteOf callCompressed ≡ noteCompressed : Note} := refl
+def note-proto : evidence {noteOf callProto ≡ noteBadBody : Note} := refl
+def note-ok : evidence {noteOf callOk ≡ noteNone : Note} := refl
+
+def range-0 : evidence {statusInRange (toU64 0) ≡ wtrue : WBool} := refl
+def range-16 : evidence {statusInRange (toU64 16) ≡ wtrue : WBool} := refl
+def range-17 : evidence {statusInRange (toU64 17) ≡ wfalse : WBool} := refl
+
+def add-one-two : evidence {add32 (toU64 1) (toU64 2) ≡ toU64 3 : U64} := refl
+def add-neg : evidence {add32 (toU64 4294967295) (toU64 4294967294) ≡ toU64 4294967293 : U64} := refl
+def add-min : evidence {add32 (toU64 2147483648) (toU64 4294967295) ≡ toU64 2147483647 : U64} := refl
+
+def len-127 : evidence {int32VarLen (toU64 127) ≡ toU64 1 : U64} := refl
+def len-128 : evidence {int32VarLen (toU64 128) ≡ toU64 2 : U64} := refl
+def len-max : evidence {int32VarLen (toU64 2147483647) ≡ toU64 5 : U64} := refl
+def len-neg : evidence {int32VarLen (toU64 4294967295) ≡ toU64 10 : U64} := refl
+def byte-127 : evidence {int32Byte (toU64 127) (toU64 0) ≡ toU64 127 : U64} := refl
+def byte-128-0 : evidence {int32Byte (toU64 128) (toU64 0) ≡ toU64 128 : U64} := refl
+def byte-128-1 : evidence {int32Byte (toU64 128) (toU64 1) ≡ toU64 1 : U64} := refl
+def byte-max-4 : evidence {int32Byte (toU64 2147483647) (toU64 4) ≡ toU64 7 : U64} := refl
+def byte-neg-0 : evidence {int32Byte (toU64 4294967295) (toU64 0) ≡ toU64 255 : U64} := refl
+def byte-neg-9 : evidence {int32Byte (toU64 4294967295) (toU64 9) ≡ toU64 1 : U64} := refl
+def byte-min-4 : evidence {int32Byte (toU64 2147483648) (toU64 4) ≡ toU64 248 : U64} := refl
+
+def reply-len-3 : evidence {replyFrameLen (toU64 3) ≡ toU64 7 : U64} := refl
+def reply-3-4 : evidence {replyByte (toU64 3) (toU64 4) ≡ toU64 2 : U64} := refl
+def reply-3-5 : evidence {replyByte (toU64 3) (toU64 5) ≡ toU64 8 : U64} := refl
+def reply-3-6 : evidence {replyByte (toU64 3) (toU64 6) ≡ toU64 3 : U64} := refl
+def reply-0-6 : evidence {replyByte (toU64 0) (toU64 6) ≡ toU64 0 : U64} := refl
+def reply-neg-6 : evidence {replyByte (toU64 4294967293) (toU64 6) ≡ toU64 253 : U64} := refl
+def reply-neg-len : evidence {replyFrameLen (toU64 4294967293) ≡ toU64 16 : U64} := refl
+
+def arena-ok : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02" ≡ callOk : CallFault} := refl
+def arena-a : evidence {verdictA (judge b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02") ≡ toU64 1 : U64} := refl
+def arena-b : evidence {verdictB (judge b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02") ≡ toU64 2 : U64} := refl
+
+def ctype-plus : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc+proto" b"trailers" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02" ≡ callOk : CallFault} := refl
+def ctype-case : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"Application/gRPC" b"Trailers" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02" ≡ callOk : CallFault} := refl
+def ctype-param : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc;foo=1" b"trailers" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02" ≡ callOk : CallFault} := refl
+def ctype-x : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpcx" b"trailers" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02" ≡ callType : CallFault} := refl
+def ctype-empty-plus : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc+" b"trailers" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02" ≡ callType : CallFault} := refl
+def get-bare : evidence {judgeFault b"GET" b"/" b"" b"" b"" ≡ callType : CallFault} := refl
+def get-grpc : evidence {judgeFault b"GET" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"" ≡ callMethod : CallFault} := refl
+def missing-te : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02" ≡ callTe : CallFault} := refl
+def bad-path : evidence {judgeFault b"POST" b"/nope" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02" ≡ callPath : CallFault} := refl
+
+def flag-compressed : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x01\x00\x00\x00\x00" ≡ callCompressed : CallFault} := refl
+def flag-bad : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x02\x00\x00\x00\x00" ≡ callBadFlag : CallFault} := refl
+def frame-trunc : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x04\x08\x01" ≡ callTrunc : CallFault} := refl
+def frame-extra : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x02\x08\x01\xff" ≡ callTrunc : CallFault} := refl
+def frame-oversize : evidence {judgeFaultAt b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x04\x08\x01\x10\x02" (toU64 3) ≡ callOversize : CallFault} := refl
+def frame-empty : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x00" ≡ callOk : CallFault} := refl
+def empty-a : evidence {verdictA (judge b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x00") ≡ toU64 0 : U64} := refl
+
+def bad-wire : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x03\x0a\x01\x00" ≡ callProto : CallFault} := refl
+def skip-unknown : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x06\x18\x01\x08\x01\x10\x02" ≡ callOk : CallFault} := refl
+def skip-a : evidence {verdictA (judge b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x06\x18\x01\x08\x01\x10\x02") ≡ toU64 1 : U64} := refl
+def dup-last : evidence {verdictA (judge b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x06\x08\x01\x08\x05\x10\x02") ≡ toU64 5 : U64} := refl
+
+-- a = -1, b = -2. The sum is -3 (0xFFFFFFFD).
+def neg-ok : evidence {judgeFault b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x16\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x10\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01" ≡ callOk : CallFault} := refl
+def neg-sum : evidence {add32 (verdictA (judge b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x16\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x10\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01")) (verdictB (judge b"POST" b"/benchmark.BenchmarkService/GetSum" b"application/grpc" b"trailers" b"\x00\x00\x00\x00\x16\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x10\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01")) ≡ toU64 4294967293 : U64} := refl

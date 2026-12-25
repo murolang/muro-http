@@ -1,6 +1,6 @@
 # Examples
 
-The hello, stream, JSON, challenge, static, and arena servers on `c/muro_http.h`.
+The hello, stream, JSON, challenge, static, arena, and gRPC servers on `c/muro_http.h`.
 These sections used to live in the root README.
 
 ## The challenge example
@@ -643,4 +643,26 @@ use `sendfile`. `c/test_static.c` checks percent-decoding, path
 checks, `Accept-Encoding`, ranges, HTTP-date, and ETag matching.
 `c/test_static_cache.c` checks the cache. `c/test_static.py`
 drives both binaries.
+
+## The gRPC example
+
+`examples/grpc/grpc.c` is the unary GetSum server (`c/muro-grpc`).
+`POST /benchmark.BenchmarkService/GetSum` with `content-type:
+application/grpc` (or `application/grpc+` and a subtype) and
+`te: trailers` answers HTTP 200, one length-prefixed `SumReply`,
+and trailers `grpc-status: 0`. The sum is the book's `add32` of
+the two int32 fields. An unknown path is gRPC status 12. A bad
+content type is HTTP 415, a non-POST on a gRPC type is 405, and a
+missing `te` is 400. The book and the wire tests are in
+[grpc.md](grpc.md).
+
+```sh
+make c/muro-grpc
+./c/muro-grpc --port 8080
+make c/muro-grpc-tls
+./c/muro-grpc-tls --port 8443 --tls-cert cert.pem --tls-key key.pem
+```
+
+The cleartext listener is prior-knowledge HTTP/2. The TLS build
+selects HTTP/2 when ALPN is `h2`.
 

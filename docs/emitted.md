@@ -22,6 +22,13 @@ emits `family.muro` as `MuroHttp.FamilyFsm`. That backend is the one
 that emits a keyed family. The C backend omits it, and `c/host.c`
 does not call the dispatcher.
 
+`grpc.muro` emits `c/generated/grpc.c` with prefix `grpc_`. It
+decides unary gRPC framing, the content-type and `te` checks, the
+status map, and the `SumRequest` and `SumReply` int32 codec. The
+host does not link that object. `examples/grpc/grpc.c` calls it
+and sets `MuroHttpResponse.trailers`. `c/host_h2.c` writes the
+trailer `HEADERS` block. See [grpc.md](grpc.md).
+
 `h2.muro` also emits `clearOpen`: what a cleartext listener does
 with a preface class, a peer close, an idle timeout, and the
 shared or HTTP/2-only policy. `c/h2c.c` calls that and does not
