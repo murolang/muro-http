@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Unary gRPC over HTTP/2. `priv/muro/grpc/grpc.muro` checks the
+  length-prefixed frame, `application/grpc` and `application/grpc+`
+  content types, `te: trailers`, the status map, and the int32
+  codec for `SumRequest` and `SumReply`. `MuroHttpResponse.trailers`
+  is a second HTTP/2 `HEADERS` block with `END_STREAM` after `DATA`.
+  `examples/grpc` serves `POST /benchmark.BenchmarkService/GetSum`
+  on cleartext prior-knowledge HTTP/2 and on TLS with ALPN `h2`
+  (#137).
+
 ## 0.3.6 - 2026-12-20
 
 No host API changes. The entry points that `c/host.c`

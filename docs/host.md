@@ -571,9 +571,16 @@ sent in reply to the peer's `RST_STREAM` alone. A bad preface, once the
 connection is already HTTP/2, is
 `GOAWAY` `PROTOCOL_ERROR` after the initial `SETTINGS`. More than
 `h2_max_streams` open streams gets `RST_STREAM` `REFUSED_STREAM`. A second field
-block is trailers and must carry `END_STREAM`; without it the
+block on the request is trailers and must carry `END_STREAM`; without it the
 stream is `RST_STREAM` `PROTOCOL_ERROR` and later `DATA` is not
-the request body. `HEADERS` on a non-zero even stream id is
+the request body. A handler can set `MuroHttpResponse.trailers`
+to CRLF header lines. The host then omits `END_STREAM` on the
+response `HEADERS` and on `DATA`, and sends a following `HEADERS`
+block with `END_STREAM`. An empty body sends no `DATA` between
+those blocks. `content-length` counts `DATA` octets only. That
+block is not gzip-compressed. HTTP/1.1 leaves the field unsent.
+A trailer block `h2sem` rejects is `RST_STREAM` `INTERNAL_ERROR`.
+`HEADERS` on a non-zero even stream id is
 `GOAWAY` `PROTOCOL_ERROR`. `PRIORITY` on an idle even stream is
 ignored. A finished stream in state closed leaves its slot. The
 id stays closed, so `HEADERS` on it is `GOAWAY` `STREAM_CLOSED`.

@@ -512,9 +512,11 @@ octet that breaks the preface prefix makes the connection
 HTTP/1.1. Only prior knowledge is supported.
 RFC 9113 deprecated the HTTP/1.1 Upgrade to `h2c` because that
 mechanism was not widely deployed, and an `Upgrade: h2c` request
-is ordinary HTTP/1.1. There is no push, and no response trailers
-(request trailers must carry `END_STREAM`, and are checked and
-then discarded). The request
+is ordinary HTTP/1.1. There is no push. Request trailers must
+carry `END_STREAM`, and are checked and then discarded. Response
+trailers are optional: `MuroHttpResponse.trailers` is sent as
+`HEADERS` with `END_STREAM` after `DATA`, or as the second `HEADERS`
+block when the body is empty. HTTP/1.1 does not send them. The request
 body is buffered up to `max_body` before the handler runs. A
 handler `close_after` does not close the HTTP/2 connection. The
 server allows 100 concurrent streams by default (`--h2-max-streams`,
