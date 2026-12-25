@@ -193,6 +193,12 @@ typedef struct Server {
   Slot **slot_chunks;
   int nchunks;  /* ceil(max_conn / SLOT_CHUNK) */
   int slot_cap; /* allocated slots, in 0..max_conn */
+  /* fd_slot[fd] is the live slot. fd_linear means the map could not
+     grow, and find_slot scans. Chunks never move, so these pointers
+     stay valid until the slot is closed. */
+  Slot **fd_slot;
+  int fd_slot_cap;
+  int fd_linear;
   int max_conn;
   int nconn;
   int listen_fd;
@@ -560,6 +566,41 @@ static void release_h1_step(Slot *s) {
   s->step.out_off = 0;
 }
 
+static int fd_slot_grow(Server *sv, int fd) {
+  int cap;
+  Slot **n;
+  int i;
+  if (sv->fd_linear || fd < 0) return -1;
+  if (fd < sv->fd_slot_cap) return 0;
+  cap = sv->fd_slot_cap > 0 ? sv->fd_slot_cap : 64;
+  while (cap <= fd) {
+    if (cap > (1 << 22)) {
+      sv->fd_linear = 1;
+      return -1;
+    }
+    cap *= 2;
+  }
+  n = realloc(sv->fd_slot, (size_t)cap * sizeof *n);
+  if (!n) {
+    sv->fd_linear = 1;
+    return -1;
+  }
+  for (i = sv->fd_slot_cap; i < cap; i++) n[i] = NULL;
+  sv->fd_slot = n;
+  sv->fd_slot_cap = cap;
+  return 0;
+}
+
+static void fd_slot_set(Server *sv, int fd, Slot *s) {
+  if (fd < 0 || fd_slot_grow(sv, fd) < 0) return;
+  sv->fd_slot[fd] = s;
+}
+
+static void fd_slot_clear(Server *sv, int fd) {
+  if (sv->fd_linear || !sv->fd_slot || fd < 0 || fd >= sv->fd_slot_cap) return;
+  sv->fd_slot[fd] = NULL;
+}
+
 static void close_slot(Server *sv, Slot *s) {
   if (!s->used) return;
   /* The forced failure has done its job once this slot closes.
@@ -581,6 +622,8 @@ static void close_slot(Server *sv, Slot *s) {
   s->wr_blocked = 0;
   free(s->tail);
   s->tail = NULL;
+  /* Unmap before close. A reused fd must not alias this slot. */
+  fd_slot_clear(sv, s->fd);
   close(s->fd);
   host_h2_free(s->h2);
   s->h2 = NULL;
@@ -2193,6 +2236,7 @@ static int adopt_fd(Server *sv, int fd) {
   s->app = (sv->xt && sv->xt->handshake) ? 0 : APP_PROBE;
   s->used = 1;
   sv->nconn += 1;
+  fd_slot_set(sv, fd, s);
   memset(&in, 0, sizeof in);
   in.kind = MURO_STEP_ACCEPTED;
   drive(sv, s, &in);
@@ -2334,6 +2378,11 @@ static void accept_some(Server *sv) {
 static Slot *find_slot(Server *sv, int fd) {
   int i;
   if (fd < 0) return NULL;
+  if (!sv->fd_linear && sv->fd_slot && fd < sv->fd_slot_cap) {
+    Slot *s = sv->fd_slot[fd];
+    if (!s) return NULL;
+    if (s->used && s->fd == fd) return s;
+  }
   for (i = 0; i < sv->slot_cap; i++) {
     Slot *s = slot_at(sv, i);
     if (s->used && s->fd == fd) return s;
@@ -3281,6 +3330,7 @@ out:
   }
   host_poll_close(sv.pq);
   host_timers_close(sv.holds);
+  free(sv.fd_slot);
   if (sv.slot_chunks) {
     int c;
     for (c = 0; c < sv.nchunks; c++) free(sv.slot_chunks[c]);
