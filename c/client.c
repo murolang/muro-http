@@ -1324,6 +1324,22 @@ static int io_readable(Io *io) {
   return 0;
 }
 
+/* 1 when the peer has queued an unread byte. A connection reset reports
+   the next write error first, while that byte (often RST_STREAM) is still
+   readable. Peek does not consume it. */
+static int io_pending(Io *io) {
+  unsigned char b;
+  ssize_t n;
+  if (io->push && io->push_off < io->push_n) return 1;
+  if (io->ssl) {
+    if (SSL_pending(io->ssl) > 0) return 1;
+    return SSL_peek(io->ssl, &b, 1) > 0;
+  }
+  do n = recv(io->fd, &b, 1, MSG_PEEK);
+  while (n < 0 && errno == EINTR);
+  return n > 0;
+}
+
 static int take_content_length(const MuroHpackField *f, int n, uint64_t *has, uint64_t *len) {
   int i;
   *has = 0;
@@ -1356,7 +1372,7 @@ static int h2_exchange(Io *io, MuroClientResponse *out, const char *method, cons
   uint64_t raise = h2sem_recvConnRaise((uint64_t)CL_BODY);
   int sent = 0, got_settings = 0, acked = 0;
   int has_go = 0, rst_on = 0, terminal = 0;
-  int headers_sent = 0, stream_raised = 0, peer_reset = 0;
+  int headers_sent = 0, stream_raised = 0, stream_wu_sent = 0, peer_reset = 0;
   int no_body = rk == (int)resp_muro__tag_ReqKind_rkHead;
   uint64_t last_id = 0, rst_code = 0;
   uint64_t has_len = 0, content_len = 0, got = 0;
@@ -1404,6 +1420,7 @@ static int h2_exchange(Io *io, MuroClientResponse *out, const char *method, cons
                                 (int)nh) < 0) {
     return h2_fail(out, MURO_CLIENT_ERR_REQUEST, "hpack encode", 0, 0, sid, 0, 0, 0, 0, NULL, NULL, &table);
   }
+  if (!raise) stream_wu_sent = 1;
   while (!body_complete && !peer_reset) {
     uint8_t *frame = NULL;
     size_t flen = 0;
@@ -1433,13 +1450,9 @@ static int h2_exchange(Io *io, MuroClientResponse *out, const char *method, cons
         if (apply_window(&recv_stream, sid, raise, &wu_code, &wu_conn) < 0)
           return h2_flow_fail(io, &sent, wu_conn, sid, wu_code, out, last_id, has_go, rst_code, rst_on,
                               terminal, NULL, block, &table);
-        if (emit_wu(io, &sent, sid, raise) < 0)
-          return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "window", sent, last_id, sid, has_go,
-                         rst_code, rst_on, terminal, NULL, block, &table);
         stream_raised = 1;
       }
-      continue;
-    } else if (body_off < blen) {
+    } else if (body_off < blen && stream_wu_sent) {
       uint64_t room = h2sem_sendable(send_conn, send_stream, max_frame);
       if (room > 0) {
         size_t remain = blen - body_off;
@@ -1469,8 +1482,25 @@ static int h2_exchange(Io *io, MuroClientResponse *out, const char *method, cons
       }
       /* Window is exhausted. Block in read_frame for a peer WINDOW_UPDATE. */
       do_read = 1;
-    } else {
+    } else if (stream_wu_sent) {
       do_read = 1;
+    }
+    /* The stream WINDOW_UPDATE is not a request byte. If the peer has already
+       queued RST_STREAM and then closed, the write fails with EPIPE while that
+       frame is still readable. Read it and report rst_stream. */
+    if (headers_sent && !stream_wu_sent && !do_read) {
+      if (io_readable(io)) {
+        do_read = 1;
+      } else if (emit_wu(io, &sent, sid, raise) < 0) {
+        if (!io_pending(io))
+          return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "window", sent, last_id, sid, has_go,
+                         rst_code, rst_on, terminal, NULL, block, &table);
+        io->err = 0;
+        do_read = 1;
+      } else {
+        stream_wu_sent = 1;
+        continue;
+      }
     }
     if (!do_read) continue;
     if (read_frame(io, &frame, &flen, max_frame) < 0) {
@@ -1656,8 +1686,11 @@ static int h2_exchange(Io *io, MuroClientResponse *out, const char *method, cons
         recv_stream = h2sem_ractStream(ra);
         recv_held = h2sem_ractHeld(ra);
         if (emit_recv_wu(io, &sent, sid, ra) < 0) {
-          return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "window", sent, last_id, sid, has_go,
-                         rst_code, rst_on, terminal, frame, block, &table);
+          if (!io_pending(io))
+            return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "window", sent, last_id, sid, has_go,
+                           rst_code, rst_on, terminal, frame, block, &table);
+          /* The DATA frame is in hand. A queued RST_STREAM decides the result. */
+          io->err = 0;
         }
         if (!no_body) {
           h2sem_Body b = h2sem_dataStep(has_len, content_len, got, (uint64_t)pn);

@@ -1036,6 +1036,33 @@ static void h2_serve(int fd, int mode, int arg) {
   free(req);
 }
 
+/* Half-close, then drop bytes the client still sends. close() with unread
+   data aborts the TCP connection and can discard the RST_STREAM just written. */
+static void h2_close(int fd) {
+  uint8_t buf[2048];
+  struct pollfd p;
+  int i;
+  shutdown(fd, SHUT_WR);
+  p.fd = fd;
+  p.events = POLLIN;
+  for (i = 0; i < 8; i++) {
+    ssize_t n;
+    int pr = poll(&p, 1, i == 0 ? 20 : 0);
+    if (pr < 0 && errno == EINTR) {
+      i--;
+      continue;
+    }
+    if (pr <= 0) break;
+    n = recv(fd, buf, sizeof buf, 0);
+    if (n < 0 && errno == EINTR) {
+      i--;
+      continue;
+    }
+    if (n <= 0) break;
+  }
+  close(fd);
+}
+
 static pid_t start_h2(int mode, int arg, int *port) {
   int sp[2], lfd, self = 0;
   pid_t pid;
@@ -1072,7 +1099,7 @@ static pid_t start_h2(int mode, int arg, int *port) {
       }
       setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
       h2_serve(c, mode, arg);
-      close(c);
+      h2_close(c);
       break;
     }
     _exit(0);
