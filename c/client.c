@@ -15,6 +15,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -981,6 +982,53 @@ static int ip_text(const uint8_t *p, size_t n, char *dst, size_t cap) {
   return (k < 0 || (size_t)k >= cap) ? -1 : 0;
 }
 
+/* int length of an ASN.1 string. OpenSSL 4.1 deprecates
+   ASN1_STRING_length (int) and adds ASN1_STRING_get_length (size_t),
+   which returns 0 when the length is negative. 4.1.0 is 0x40100000L
+   in the 0xMNN00PP0L version layout. A value above INT_MAX becomes -1
+   so callers keep the existing int comparison. */
+static int asn1_string_len(const ASN1_STRING *s) {
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+  size_t n = ASN1_STRING_get_length(s);
+  if (n > (size_t)INT_MAX) return -1;
+  return (int)n;
+#else
+  return ASN1_STRING_length(s);
+#endif
+}
+
+/* First commonName, same contract as X509_NAME_get_text_by_NID on every
+   OpenSSL this file builds against. lastpos -1 searches from the start,
+   so the first CN is used when several are present. Copies at most
+   buf_len - 1 bytes, writes a trailing NUL, and returns the byte count,
+   0 for an empty value, or -1 when the CN is absent. An embedded NUL is
+   payload, and a non-string value is still bounded by that copy limit. */
+static int subject_cn(const X509_NAME *name, char *buf, size_t buf_len) {
+  int idx, sl, ncopy;
+  const X509_NAME_ENTRY *ent;
+  const ASN1_STRING *data;
+  const unsigned char *bytes;
+
+  if (!name || !buf || buf_len < 2 || buf_len > (size_t)INT_MAX) return -1;
+  idx = X509_NAME_get_index_by_NID(name, NID_commonName, -1);
+  if (idx < 0) return -1;
+  ent = X509_NAME_get_entry(name, idx);
+  if (!ent) return -1;
+  data = X509_NAME_ENTRY_get_data(ent);
+  if (!data) return -1;
+  sl = asn1_string_len(data);
+  if (sl < 0) return -1;
+  ncopy = sl;
+  if ((size_t)ncopy >= buf_len) ncopy = (int)(buf_len - 1);
+  if (ncopy > 0) {
+    bytes = ASN1_STRING_get0_data(data);
+    if (!bytes) return -1;
+    memcpy(buf, bytes, (size_t)ncopy);
+  }
+  buf[ncopy] = 0;
+  return ncopy;
+}
+
 static int tls_names_ok(SSL *ssl, const char *host, int v6, uint64_t sch) {
   X509 *cert;
   GENERAL_NAMES *names;
@@ -1011,12 +1059,12 @@ static int tls_names_ok(SSL *ssl, const char *host, int v6, uint64_t sch) {
         if (!gn) continue;
         if (gn->type == GEN_DNS && gn->d.dNSName) {
           const uint8_t *s = ASN1_STRING_get0_data(gn->d.dNSName);
-          int sl = ASN1_STRING_length(gn->d.dNSName);
+          int sl = asn1_string_len(gn->d.dNSName);
           saw_dns = 1;
           if (sl > 0 && s && tlsn_dnsMatch(S(s, (size_t)sl), S(host, strlen(host)))) dns_ok = 1;
         } else if (gn->type == GEN_IPADD && gn->d.iPAddress) {
           const uint8_t *s = ASN1_STRING_get0_data(gn->d.iPAddress);
-          int sl = ASN1_STRING_length(gn->d.iPAddress);
+          int sl = asn1_string_len(gn->d.iPAddress);
           char text[80];
           npx_Addr san;
           if (sl > 0 && s && ip_text(s, (size_t)sl, text, sizeof text) == 0) {
@@ -1029,7 +1077,7 @@ static int tls_names_ok(SSL *ssl, const char *host, int v6, uint64_t sch) {
       GENERAL_NAMES_free(names);
     }
     if (!saw_dns) {
-      cn_n = X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, cn, (int)sizeof cn);
+      cn_n = subject_cn(X509_get_subject_name(cert), cn, sizeof cn);
       if (cn_n > 0 && tlsn_dnsMatch(S(cn, (size_t)cn_n), S(host, strlen(host)))) cn_ok = 1;
     }
   }
