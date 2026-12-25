@@ -59,6 +59,7 @@ c/step_slice.patched.c
 fuzz/step_fuzz
 fuzz/step_fuzz_ref
 fuzz/response_fuzz
+fuzz/hpack_client_fuzz
 fuzz/obj/
 fuzz/work/
 
@@ -79,3 +80,4 @@ c/test_pull_end_ref
 c/test_delay_host
 c/test_delay_host_ref
 c/test_router
+c/test_client

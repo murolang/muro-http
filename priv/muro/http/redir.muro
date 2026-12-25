@@ -1,0 +1,280 @@
+-- Redirect policy for the HTTP client (RFC 9110 sections 15.4.2,
+-- 15.4.3, 15.4.4, 15.4.8, 15.4.9).
+--
+-- The host parses URLs and compares origins with originSame. This book
+-- decides whether to follow, how to rewrite the method, and which
+-- credentials to drop. 301, 302, and 303 rewrite to GET (HEAD stays
+-- HEAD). 307 and 308 keep the method and the body. https to http is
+-- refused. Userinfo is dropped on every follow. Authorization, Cookie,
+-- and Proxy-Authorization are dropped when the origin changes.
+
+data Hop : Type where
+  hopStop : Hop
+  hopFollow : Hop
+
+data Why : Type where
+  whyNone : Why
+  whyNotRedirect : Why
+  whyLimit : Why
+  whyDowngrade : Why
+  whyBadScheme : Why
+
+unboxed data HopRes : Type where
+  hopRes : Π (+ act : U64) → Π (+ why : U64) → Π (+ meth : U64) → Π (+ dropAuth : U64) → Π (+ dropBody : U64) → Π (+ dropUser : U64) → HopRes
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wfalse
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def isNil : run Π (+ a : U64) → WBool :=
+  λ (+ a : U64) → eqi a (toU64 0)
+
+def flag : run Π (+ b : WBool) → U64 :=
+  λ (+ b : WBool) →
+    match b motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse => toU64 0
+
+def byteAt : run Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U8)
+      | wsome b => b
+      | wnone => toU8 0
+
+def u8In : run Π (+ b : U8) → Π (+ lo : U8) → Π (+ hi : U8) → WBool :=
+  λ (+ b : U8) → λ (+ lo : U8) → λ (+ hi : U8) → wand (lei lo b) (lei b hi)
+
+def lower : run Π (+ b : U8) → U8 :=
+  λ (+ b : U8) →
+    match (u8In b (toU8 65) (toU8 90)) motive (λ _ → U8)
+      | wtrue => addi b (toU8 32)
+      | wfalse => b
+
+def nameEqStep : run Π (s : Slice) → Π (w : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (s : Slice) → λ (w : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ acc : U64) →
+    match (isNil acc) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi (lower b) (lower (byteAt w (subi (sliceLen s) (addi (sliceLen r) (toU64 1)))))) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+      | wfalse => acc
+
+def nameEq : run Π (+ s : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ w : Slice) →
+    match (same (sliceLen s) (sliceLen w)) motive (λ _ → WBool)
+      | wtrue =>
+          isNil
+            (sliceFold U64 (toU64 0)
+              (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → nameEqStep s w b r acc)
+              s)
+      | wfalse => wfalse
+
+-- Method words shared with the host: 0 GET, 1 HEAD, 2 POST, 3 PUT,
+-- 4 PATCH, 5 DELETE, 6 OPTIONS, 7 CONNECT, 8 other.
+def methGet : run U64 := toU64 0
+def methHead : run U64 := toU64 1
+def methPost : run U64 := toU64 2
+def methPut : run U64 := toU64 3
+
+def schemeHttp : run U64 := toU64 1
+def schemeHttps : run U64 := toU64 2
+
+def defaultMaxHops : run U64 := toU64 10
+
+def hopAct : run Π (+ h : HopRes) → Hop :=
+  λ (+ h : HopRes) →
+    match h motive (λ _ → Hop)
+      | hopRes a _ _ _ _ _ =>
+          (match (isNil a) motive (λ _ → Hop)
+            | wtrue => hopStop
+            | wfalse => hopFollow)
+
+def hopWhy : run Π (+ h : HopRes) → Why :=
+  λ (+ h : HopRes) →
+    match h motive (λ _ → Why)
+      | hopRes _ w _ _ _ _ =>
+          (match (same w (toU64 1)) motive (λ _ → Why)
+            | wtrue => whyNotRedirect
+            | wfalse =>
+                (match (same w (toU64 2)) motive (λ _ → Why)
+                  | wtrue => whyLimit
+                  | wfalse =>
+                      (match (same w (toU64 3)) motive (λ _ → Why)
+                        | wtrue => whyDowngrade
+                        | wfalse =>
+                            (match (same w (toU64 4)) motive (λ _ → Why)
+                              | wtrue => whyBadScheme
+                              | wfalse => whyNone))))
+
+def hopMeth : run Π (+ h : HopRes) → U64 :=
+  λ (+ h : HopRes) →
+    match h motive (λ _ → U64)
+      | hopRes _ _ m _ _ _ => m
+
+def hopDropAuth : run Π (+ h : HopRes) → WBool :=
+  λ (+ h : HopRes) →
+    match h motive (λ _ → WBool)
+      | hopRes _ _ _ d _ _ => wnot (isNil d)
+
+def hopDropBody : run Π (+ h : HopRes) → WBool :=
+  λ (+ h : HopRes) →
+    match h motive (λ _ → WBool)
+      | hopRes _ _ _ _ d _ => wnot (isNil d)
+
+def hopDropUser : run Π (+ h : HopRes) → WBool :=
+  λ (+ h : HopRes) →
+    match h motive (λ _ → WBool)
+      | hopRes _ _ _ _ _ d => wnot (isNil d)
+
+def isRedirect : run Π (+ code : U64) → WBool :=
+  λ (+ code : U64) →
+    wor (same code (toU64 301))
+      (wor (same code (toU64 302))
+        (wor (same code (toU64 303))
+          (wor (same code (toU64 307))
+            (same code (toU64 308)))))
+
+def keepsMethod : run Π (+ code : U64) → WBool :=
+  λ (+ code : U64) → wor (same code (toU64 307)) (same code (toU64 308))
+
+def schemeOk : run Π (+ s : U64) → WBool :=
+  λ (+ s : U64) → wor (same s schemeHttp) (same s schemeHttps)
+
+def nextMeth : run Π (+ code : U64) → Π (+ meth : U64) → U64 :=
+  λ (+ code : U64) → λ (+ meth : U64) →
+    match (keepsMethod code) motive (λ _ → U64)
+      | wtrue => meth
+      | wfalse =>
+          (match (same meth methHead) motive (λ _ → U64)
+            | wtrue => methHead
+            | wfalse => methGet)
+
+def stopRes : run Π (+ why : U64) → Π (+ meth : U64) → HopRes :=
+  λ (+ why : U64) → λ (+ meth : U64) →
+    hopRes (toU64 0) why meth (toU64 0) (toU64 0) (toU64 0)
+
+-- hops is how many redirects already followed. max is the cap
+-- (defaultMaxHops). The next follow is refused when hops >= max.
+-- originChanged is the host's originSame result, negated.
+def decide : run Π (+ hops : U64) → Π (+ max : U64) → Π (+ code : U64) → Π (+ fromSch : U64) → Π (+ toSch : U64) → Π (+ originChanged : WBool) → Π (+ meth : U64) → HopRes :=
+  λ (+ hops : U64) → λ (+ max : U64) → λ (+ code : U64) → λ (+ fromSch : U64) → λ (+ toSch : U64) → λ (+ originChanged : WBool) → λ (+ meth : U64) →
+    match (isRedirect code) motive (λ _ → HopRes)
+      | wtrue =>
+          (match (lei max hops) motive (λ _ → HopRes)
+            | wtrue => stopRes (toU64 2) meth
+            | wfalse =>
+                (match (schemeOk toSch) motive (λ _ → HopRes)
+                  | wtrue =>
+                      (match (wand (same fromSch schemeHttps) (same toSch schemeHttp)) motive (λ _ → HopRes)
+                        | wtrue => stopRes (toU64 3) meth
+                        | wfalse =>
+                            hopRes (toU64 1) (toU64 0) (nextMeth code meth) (flag originChanged)
+                              (flag (wand (same (nextMeth code meth) methGet) (wnot (wor (same meth methGet) (same meth methHead)))))
+                              (toU64 1))
+                  | wfalse => stopRes (toU64 4) meth))
+      | wfalse => stopRes (toU64 1) meth
+
+def sensitive : run Π (+ name : Slice) → WBool :=
+  λ (+ name : Slice) →
+    wor (nameEq name b"authorization")
+      (wor (nameEq name b"cookie")
+        (nameEq name b"proxy-authorization"))
+
+def hostEq : run Π (+ a : Slice) → Π (+ b : Slice) → WBool :=
+  λ (+ a : Slice) → λ (+ b : Slice) → nameEq a b
+
+def originSame : run Π (+ schA : U64) → Π (+ hostA : Slice) → Π (+ portA : U64) → Π (+ schB : U64) → Π (+ hostB : Slice) → Π (+ portB : U64) → WBool :=
+  λ (+ schA : U64) → λ (+ hostA : Slice) → λ (+ portA : U64) → λ (+ schB : U64) → λ (+ hostB : Slice) → λ (+ portB : U64) →
+    wand (same schA schB) (wand (same portA portB) (hostEq hostA hostB))
+
+def keepHeader : run Π (+ name : Slice) → Π (+ originChanged : WBool) → Π (+ toGet : WBool) → WBool :=
+  λ (+ name : Slice) → λ (+ originChanged : WBool) → λ (+ toGet : WBool) →
+    match (wor (nameEq name b"host")
+            (wor (nameEq name b"content-length")
+              (wor (nameEq name b"transfer-encoding")
+                (nameEq name b"connection")))) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse =>
+          (match (wand originChanged (sensitive name)) motive (λ _ → WBool)
+            | wtrue => wfalse
+            | wfalse =>
+                (match (wand toGet (nameEq name b"content-type")) motive (λ _ → WBool)
+                  | wtrue => wfalse
+                  | wfalse => wtrue))
+
+def redir-302-post-get : evidence {hopMeth (decide (toU64 0) (toU64 10) (toU64 302) schemeHttp schemeHttp wfalse methPost) ≡ methGet : U64} := refl
+
+def redir-302-post-body : evidence {hopDropBody (decide (toU64 0) (toU64 10) (toU64 302) schemeHttp schemeHttp wfalse methPost) ≡ wtrue : WBool} := refl
+
+def redir-301-post-get : evidence {hopMeth (decide (toU64 0) (toU64 10) (toU64 301) schemeHttps schemeHttps wfalse methPost) ≡ methGet : U64} := refl
+
+def redir-303-post-get : evidence {hopMeth (decide (toU64 0) (toU64 10) (toU64 303) schemeHttp schemeHttp wfalse methPost) ≡ methGet : U64} := refl
+
+def redir-303-head : evidence {hopMeth (decide (toU64 0) (toU64 10) (toU64 303) schemeHttp schemeHttp wfalse methHead) ≡ methHead : U64} := refl
+
+def redir-307-post : evidence {hopMeth (decide (toU64 0) (toU64 10) (toU64 307) schemeHttp schemeHttps wtrue methPost) ≡ methPost : U64} := refl
+
+def redir-307-body : evidence {hopDropBody (decide (toU64 0) (toU64 10) (toU64 307) schemeHttp schemeHttps wtrue methPost) ≡ wfalse : WBool} := refl
+
+def redir-308-put : evidence {hopMeth (decide (toU64 0) (toU64 10) (toU64 308) schemeHttps schemeHttps wfalse methPut) ≡ methPut : U64} := refl
+
+def redir-downgrade : evidence {hopWhy (decide (toU64 0) (toU64 10) (toU64 302) schemeHttps schemeHttp wtrue methGet) ≡ whyDowngrade : Why} := refl
+
+def redir-downgrade-stop : evidence {hopAct (decide (toU64 0) (toU64 10) (toU64 301) schemeHttps schemeHttp wtrue methPost) ≡ hopStop : Hop} := refl
+
+def redir-upgrade : evidence {hopAct (decide (toU64 0) (toU64 10) (toU64 302) schemeHttp schemeHttps wtrue methGet) ≡ hopFollow : Hop} := refl
+
+def redir-limit : evidence {hopWhy (decide (toU64 10) (toU64 10) (toU64 302) schemeHttp schemeHttp wfalse methGet) ≡ whyLimit : Why} := refl
+
+def redir-under-limit : evidence {hopAct (decide (toU64 9) (toU64 10) (toU64 302) schemeHttp schemeHttp wfalse methGet) ≡ hopFollow : Hop} := refl
+
+def redir-not : evidence {hopWhy (decide (toU64 0) (toU64 10) (toU64 200) schemeHttp schemeHttp wfalse methGet) ≡ whyNotRedirect : Why} := refl
+
+def redir-bad-scheme : evidence {hopWhy (decide (toU64 0) (toU64 10) (toU64 302) schemeHttp (toU64 9) wtrue methGet) ≡ whyBadScheme : Why} := refl
+
+def redir-cross-auth : evidence {hopDropAuth (decide (toU64 0) (toU64 10) (toU64 302) schemeHttp schemeHttp wtrue methGet) ≡ wtrue : WBool} := refl
+
+def redir-same-auth : evidence {hopDropAuth (decide (toU64 0) (toU64 10) (toU64 302) schemeHttp schemeHttp wfalse methGet) ≡ wfalse : WBool} := refl
+
+def redir-userinfo : evidence {hopDropUser (decide (toU64 0) (toU64 10) (toU64 302) schemeHttp schemeHttp wfalse methGet) ≡ wtrue : WBool} := refl
+
+def redir-userinfo-stop : evidence {hopDropUser (decide (toU64 0) (toU64 10) (toU64 200) schemeHttp schemeHttp wfalse methGet) ≡ wfalse : WBool} := refl
+
+def sens-auth : evidence {sensitive b"Authorization" ≡ wtrue : WBool} := refl
+
+def sens-cookie : evidence {sensitive b"Cookie" ≡ wtrue : WBool} := refl
+
+def sens-proxy : evidence {sensitive b"Proxy-Authorization" ≡ wtrue : WBool} := refl
+
+def sens-other : evidence {sensitive b"X-Trace" ≡ wfalse : WBool} := refl
+
+def keep-auth-cross : evidence {keepHeader b"Authorization" wtrue wfalse ≡ wfalse : WBool} := refl
+
+def keep-auth-same : evidence {keepHeader b"Authorization" wfalse wfalse ≡ wtrue : WBool} := refl
+
+def keep-cookie-cross : evidence {keepHeader b"Cookie" wtrue wfalse ≡ wfalse : WBool} := refl
+
+def keep-type-get : evidence {keepHeader b"Content-Type" wfalse wtrue ≡ wfalse : WBool} := refl
+
+def origin-case : evidence {originSame schemeHttp b"Example.COM" (toU64 80) schemeHttp b"example.com" (toU64 80) ≡ wtrue : WBool} := refl
+
+def origin-port : evidence {originSame schemeHttp b"example.com" (toU64 80) schemeHttp b"example.com" (toU64 8080) ≡ wfalse : WBool} := refl
+
+def origin-scheme : evidence {originSame schemeHttp b"example.com" (toU64 80) schemeHttps b"example.com" (toU64 80) ≡ wfalse : WBool} := refl

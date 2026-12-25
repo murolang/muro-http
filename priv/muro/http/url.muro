@@ -1,0 +1,482 @@
+-- Absolute http and https URL views, and redirect resolution.
+--
+-- The host owns the bytes. This book returns offsets into the caller's
+-- slice. It does not allocate. A fragment is dropped. An empty path, or
+-- a path that starts with '?', sets slash so the host writes a leading
+-- '/'. Userinfo is reported so a redirect can drop it. It is not part
+-- of the request target the host writes.
+--
+-- resolve classifies a Location against a base absolute URL:
+--   how 1: one complete URL. which 0 means the offsets are in loc,
+--     which 1 means they are in base.
+--   how 2: origin from base, path is loc[a0, a1).
+--   how 3: origin from base, path is base[a0, a1) then loc[b0, b1).
+--   how 4: origin from base, directory is base[a0, a1), relative path
+--     is loc[b0, b1). The host splits that relative path on '/' and
+--     applies segKind (0 empty, 1 dot, 2 dot-dot, 3 emit). qsrc 0 means
+--     no query, 1 means base[c0, c1), 2 means loc[c0, c1).
+-- Offsets for the origin (host, user, port, scheme) are always in base
+-- except how 1, where every offset is in the string selected by which.
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wfalse
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def isNil : run Π (+ a : U64) → WBool :=
+  λ (+ a : U64) → eqi a (toU64 0)
+
+def byteAt : run Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U8)
+      | wsome b => b
+      | wnone => toU8 0
+
+def u8In : run Π (+ b : U8) → Π (+ lo : U8) → Π (+ hi : U8) → WBool :=
+  λ (+ b : U8) → λ (+ lo : U8) → λ (+ hi : U8) → wand (lei lo b) (lei b hi)
+
+def lower : run Π (+ b : U8) → U8 :=
+  λ (+ b : U8) →
+    match (u8In b (toU8 65) (toU8 90)) motive (λ _ → U8)
+      | wtrue => addi b (toU8 32)
+      | wfalse => b
+
+def minw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) →
+    match (lti a b) motive (λ _ → U64)
+      | wtrue => a
+      | wfalse => b
+
+def maxUrl : run U64 := toU64 8192
+
+-- ok how sch port v6 slash host0 host1 user0 user1 a0 a1 b0 b1 c0 c1 qsrc which
+unboxed data Url : Type where
+  url : Π (+ ok : U64) → Π (+ how : U64) → Π (+ sch : U64) → Π (+ port : U64) → Π (+ v6 : U64) → Π (+ slash : U64) → Π (+ host0 : U64) → Π (+ host1 : U64) → Π (+ user0 : U64) → Π (+ user1 : U64) → Π (+ a0 : U64) → Π (+ a1 : U64) → Π (+ b0 : U64) → Π (+ b1 : U64) → Π (+ c0 : U64) → Π (+ c1 : U64) → Π (+ qsrc : U64) → Π (+ which : U64) → Url
+
+def badUrl : run Url :=
+  url (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def urlOk : run Π (+ u : Url) → WBool :=
+  λ (+ u : Url) →
+    match u motive (λ _ → WBool)
+      | url ok _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => wnot (isNil ok)
+
+def urlHow : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ how _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => how
+
+def urlSch : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ sch _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => sch
+
+def urlPort : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ port _ _ _ _ _ _ _ _ _ _ _ _ _ _ => port
+
+def urlV6 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ v6 _ _ _ _ _ _ _ _ _ _ _ _ _ => v6
+
+def urlSlash : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ slash _ _ _ _ _ _ _ _ _ _ _ _ => slash
+
+def urlHost0 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ h _ _ _ _ _ _ _ _ _ _ _ => h
+
+def urlHost1 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ h _ _ _ _ _ _ _ _ _ _ => h
+
+def urlUser0 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ _ u _ _ _ _ _ _ _ _ _ => u
+
+def urlUser1 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ _ _ u _ _ _ _ _ _ _ _ => u
+
+def urlA0 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ _ _ _ a _ _ _ _ _ _ _ => a
+
+def urlA1 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ _ _ _ _ a _ _ _ _ _ _ => a
+
+def urlB0 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ _ _ _ _ _ b _ _ _ _ _ => b
+
+def urlB1 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ _ _ _ _ _ _ b _ _ _ _ => b
+
+def urlC0 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ _ _ _ _ _ _ _ c _ _ _ => c
+
+def urlC1 : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ c _ _ => c
+
+def urlQsrc : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ q _ => q
+
+def urlWhich : run Π (+ u : Url) → U64 :=
+  λ (+ u : Url) → match u motive (λ _ → U64) | url _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ w => w
+
+def findFrom : run Π (+ s : Slice) → Π (+ from : U64) → Π (+ want : U8) → U64 :=
+  λ (+ s : Slice) → λ (+ from : U64) → λ (+ want : U8) →
+    match (lti from (sliceLen s)) motive (λ _ → U64)
+      | wtrue => addi from (sliceLen (sliceUntil (slice s from (subi (sliceLen s) from)) want))
+      | wfalse => sliceLen s
+
+def byteIdx : run Π (+ s : Slice) → Π (+ rest : Slice) → U64 :=
+  λ (+ s : Slice) → λ (+ rest : Slice) →
+    subi (sliceLen s) (addi (sliceLen rest) (toU64 1))
+
+def lastStep : run Π (+ s : Slice) → Π (+ lo : U64) → Π (+ hi : U64) → Π (+ want : U8) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ lo : U64) → λ (+ hi : U64) → λ (+ want : U8) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ acc : U64) →
+    match (wand (lei lo (byteIdx s r)) (lti (byteIdx s r) hi)) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi b want) motive (λ _ → U64)
+            | wtrue => addi (byteIdx s r) (toU64 1)
+            | wfalse => acc)
+      | wfalse => acc
+
+def lastBefore : run Π (+ s : Slice) → Π (+ lo : U64) → Π (+ hi : U64) → Π (+ want : U8) → U64 :=
+  λ (+ s : Slice) → λ (+ lo : U64) → λ (+ hi : U64) → λ (+ want : U8) →
+    sliceFold U64 (toU64 0)
+      (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → lastStep s lo hi want b r acc)
+      s
+
+def lowEq : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ c : U8) → WBool :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ c : U8) →
+    match (lti i (sliceLen s)) motive (λ _ → WBool)
+      | wtrue => eqi (lower (byteAt s i)) c
+      | wfalse => wfalse
+
+def httpsPre : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand (lowEq s (toU64 0) (toU8 104))
+      (wand (lowEq s (toU64 1) (toU8 116))
+        (wand (lowEq s (toU64 2) (toU8 116))
+          (wand (lowEq s (toU64 3) (toU8 112))
+            (wand (lowEq s (toU64 4) (toU8 115))
+              (wand (lowEq s (toU64 5) (toU8 58))
+                (wand (lowEq s (toU64 6) (toU8 47))
+                  (lowEq s (toU64 7) (toU8 47))))))))
+
+def httpPre : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand (lowEq s (toU64 0) (toU8 104))
+      (wand (lowEq s (toU64 1) (toU8 116))
+        (wand (lowEq s (toU64 2) (toU8 116))
+          (wand (lowEq s (toU64 3) (toU8 112))
+            (wand (lowEq s (toU64 4) (toU8 58))
+              (wand (lowEq s (toU64 5) (toU8 47))
+                (lowEq s (toU64 6) (toU8 47)))))))
+
+def schemeLen : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (httpsPre s) motive (λ _ → U64)
+      | wtrue => toU64 8
+      | wfalse =>
+          (match (httpPre s) motive (λ _ → U64)
+            | wtrue => toU64 7
+            | wfalse => toU64 0)
+
+def schemeWord : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (httpsPre s) motive (λ _ → U64)
+      | wtrue => toU64 2
+      | wfalse => toU64 1
+
+def badOct : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) →
+    wor (lei b (toU8 32))
+      (wor (eqi b (toU8 127)) (eqi b (toU8 92)))
+
+def badStep : run Π (+ b : U8) → Π (+ _r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ _r : Slice) → λ (+ acc : U64) →
+    match (isNil acc) motive (λ _ → U64)
+      | wtrue =>
+          (match (badOct b) motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse => toU64 0)
+      | wfalse => acc
+
+def hasBad : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wnot (isNil (sliceFold U64 (toU64 0) (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → badStep b r acc) s))
+
+def portStep : run Π (+ b : U8) → Π (+ _r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ _r : Slice) → λ (+ acc : U64) →
+    match (lei (toU64 65536) acc) motive (λ _ → U64)
+      | wtrue => acc
+      | wfalse =>
+          (match (u8In b (toU8 48) (toU8 57)) motive (λ _ → U64)
+            | wtrue =>
+                (match (lti (toU64 65535) (addi (muli acc (toU64 10)) (subi (asU64 b) (toU64 48)))) motive (λ _ → U64)
+                  | wtrue => toU64 65536
+                  | wfalse => addi (muli acc (toU64 10)) (subi (asU64 b) (toU64 48)))
+            | wfalse => toU64 65536)
+
+def readPort : run Π (+ s : Slice) → Π (+ from : U64) → Π (+ until : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ from : U64) → λ (+ until : U64) →
+    match (same from until) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (lti (toU64 5) (subi until from)) motive (λ _ → U64)
+            | wtrue => toU64 65536
+            | wfalse =>
+                sliceFold U64 (toU64 0)
+                  (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → portStep b r acc)
+                  (slice s from (subi until from)))
+
+def portOk : run Π (+ p : U64) → WBool :=
+  λ (+ p : U64) → wand (wnot (isNil p)) (lei p (toU64 65535))
+
+def defPort : run Π (+ sch : U64) → U64 :=
+  λ (+ sch : U64) →
+    match (same sch (toU64 2)) motive (λ _ → U64)
+      | wtrue => toU64 443
+      | wfalse => toU64 80
+
+def pathSlash : run Π (+ s : Slice) → Π (+ a0 : U64) → Π (+ a1 : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ a0 : U64) → λ (+ a1 : U64) →
+    match (same a0 a1) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (eqi (byteAt s a0) (toU8 63)) motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse => toU64 0)
+
+def pack : run Π (+ sch : U64) → Π (+ port : U64) → Π (+ v6 : U64) → Π (+ slash : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ u0 : U64) → Π (+ u1 : U64) → Π (+ a0 : U64) → Π (+ a1 : U64) → Π (+ which : U64) → Url :=
+  λ (+ sch : U64) → λ (+ port : U64) → λ (+ v6 : U64) → λ (+ slash : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ u0 : U64) → λ (+ u1 : U64) → λ (+ a0 : U64) → λ (+ a1 : U64) → λ (+ which : U64) →
+    url (toU64 1) (toU64 1) sch port v6 slash h0 h1 u0 u1 a0 a1 (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) which
+
+def finish : run Π (+ s : Slice) → Π (+ sch : U64) → Π (+ port : U64) → Π (+ v6 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ u0 : U64) → Π (+ u1 : U64) → Π (+ authEnd : U64) → Π (+ which : U64) → Url :=
+  λ (+ s : Slice) → λ (+ sch : U64) → λ (+ port : U64) → λ (+ v6 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ u0 : U64) → λ (+ u1 : U64) → λ (+ authEnd : U64) → λ (+ which : U64) →
+    match (lti h0 h1) motive (λ _ → Url)
+      | wtrue =>
+          (match (portOk port) motive (λ _ → Url)
+            | wtrue =>
+                pack sch port v6 (pathSlash s authEnd (findFrom s authEnd (toU8 35))) h0 h1 u0 u1 authEnd (findFrom s authEnd (toU8 35)) which
+            | wfalse => badUrl)
+      | wfalse => badUrl
+
+def takeV6 : run Π (+ s : Slice) → Π (+ hp0 : U64) → Π (+ hp1 : U64) → Π (+ u0 : U64) → Π (+ u1 : U64) → Π (+ sch : U64) → Π (+ which : U64) → Π (+ br : U64) → Url :=
+  λ (+ s : Slice) → λ (+ hp0 : U64) → λ (+ hp1 : U64) → λ (+ u0 : U64) → λ (+ u1 : U64) → λ (+ sch : U64) → λ (+ which : U64) → λ (+ br : U64) →
+    match (lei hp1 br) motive (λ _ → Url)
+      | wtrue => badUrl
+      | wfalse =>
+          (match (same (addi hp0 (toU64 1)) br) motive (λ _ → Url)
+            | wtrue => badUrl
+            | wfalse =>
+                (match (same (addi br (toU64 1)) hp1) motive (λ _ → Url)
+                  | wtrue => finish s sch (defPort sch) (toU64 1) (addi hp0 (toU64 1)) br u0 u1 hp1 which
+                  | wfalse =>
+                      (match (eqi (byteAt s (addi br (toU64 1))) (toU8 58)) motive (λ _ → Url)
+                        | wtrue => finish s sch (readPort s (addi br (toU64 2)) hp1) (toU64 1) (addi hp0 (toU64 1)) br u0 u1 hp1 which
+                        | wfalse => badUrl)))
+
+def takeColon : run Π (+ s : Slice) → Π (+ hp0 : U64) → Π (+ hp1 : U64) → Π (+ u0 : U64) → Π (+ u1 : U64) → Π (+ sch : U64) → Π (+ which : U64) → Π (+ c1 : U64) → Url :=
+  λ (+ s : Slice) → λ (+ hp0 : U64) → λ (+ hp1 : U64) → λ (+ u0 : U64) → λ (+ u1 : U64) → λ (+ sch : U64) → λ (+ which : U64) → λ (+ c1 : U64) →
+    match (lei hp1 c1) motive (λ _ → Url)
+      | wtrue => finish s sch (defPort sch) (toU64 0) hp0 hp1 u0 u1 hp1 which
+      | wfalse =>
+          (match (lti (findFrom s (addi c1 (toU64 1)) (toU8 58)) hp1) motive (λ _ → Url)
+            | wtrue => badUrl
+            | wfalse => finish s sch (readPort s (addi c1 (toU64 1)) hp1) (toU64 0) hp0 c1 u0 u1 hp1 which)
+
+def takeHost : run Π (+ s : Slice) → Π (+ hp0 : U64) → Π (+ hp1 : U64) → Π (+ u0 : U64) → Π (+ u1 : U64) → Π (+ sch : U64) → Π (+ which : U64) → Url :=
+  λ (+ s : Slice) → λ (+ hp0 : U64) → λ (+ hp1 : U64) → λ (+ u0 : U64) → λ (+ u1 : U64) → λ (+ sch : U64) → λ (+ which : U64) →
+    match (eqi (byteAt s hp0) (toU8 91)) motive (λ _ → Url)
+      | wtrue => takeV6 s hp0 hp1 u0 u1 sch which (findFrom s (addi hp0 (toU64 1)) (toU8 93))
+      | wfalse => takeColon s hp0 hp1 u0 u1 sch which (findFrom s hp0 (toU8 58))
+
+def takeUser : run Π (+ s : Slice) → Π (+ off : U64) → Π (+ end : U64) → Π (+ sch : U64) → Π (+ which : U64) → Π (+ at1 : U64) → Url :=
+  λ (+ s : Slice) → λ (+ off : U64) → λ (+ end : U64) → λ (+ sch : U64) → λ (+ which : U64) → λ (+ at1 : U64) →
+    match (isNil at1) motive (λ _ → Url)
+      | wtrue => takeHost s off end (toU64 0) (toU64 0) sch which
+      | wfalse =>
+          (match (same off (subi at1 (toU64 1))) motive (λ _ → Url)
+            | wtrue => badUrl
+            | wfalse =>
+                (match (same at1 end) motive (λ _ → Url)
+                  | wtrue => badUrl
+                  | wfalse => takeHost s at1 end off (subi at1 (toU64 1)) sch which))
+
+def takeEnd : run Π (+ s : Slice) → Π (+ off : U64) → Π (+ sch : U64) → Π (+ which : U64) → Π (+ end : U64) → Url :=
+  λ (+ s : Slice) → λ (+ off : U64) → λ (+ sch : U64) → λ (+ which : U64) → λ (+ end : U64) →
+    match (same off end) motive (λ _ → Url)
+      | wtrue => badUrl
+      | wfalse => takeUser s off end sch which (lastBefore s off end (toU8 64))
+
+def takeAuth : run Π (+ s : Slice) → Π (+ off : U64) → Π (+ sch : U64) → Π (+ which : U64) → Url :=
+  λ (+ s : Slice) → λ (+ off : U64) → λ (+ sch : U64) → λ (+ which : U64) →
+    takeEnd s off sch which (minw (findFrom s off (toU8 47)) (minw (findFrom s off (toU8 63)) (findFrom s off (toU8 35))))
+
+def bounded : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand (wnot (isNil (sliceLen s)))
+      (wand (lei (sliceLen s) maxUrl) (wnot (hasBad s)))
+
+def parse : run Π (+ s : Slice) → Url :=
+  λ (+ s : Slice) →
+    match (bounded s) motive (λ _ → Url)
+      | wtrue =>
+          (match (isNil (schemeLen s)) motive (λ _ → Url)
+            | wtrue => badUrl
+            | wfalse => takeAuth s (schemeLen s) (schemeWord s) (toU64 0))
+      | wfalse => badUrl
+
+def setWhich : run Π (+ u : Url) → Π (+ w : U64) → Url :=
+  λ (+ u : Url) → λ (+ w : U64) →
+    match u motive (λ _ → Url)
+      | url ok how sch port v6 slash h0 h1 u0 u1 a0 a1 b0 b1 c0 c1 q w0 =>
+          url ok how sch port v6 slash h0 h1 u0 u1 a0 a1 b0 b1 c0 c1 q w
+
+def origin : run Π (+ how : U64) → Π (+ b : Url) → Π (+ slash : U64) → Π (+ a0 : U64) → Π (+ a1 : U64) → Π (+ b0 : U64) → Π (+ b1 : U64) → Π (+ c0 : U64) → Π (+ c1 : U64) → Π (+ qsrc : U64) → Url :=
+  λ (+ how : U64) → λ (+ b : Url) → λ (+ slash : U64) → λ (+ a0 : U64) → λ (+ a1 : U64) → λ (+ b0 : U64) → λ (+ b1 : U64) → λ (+ c0 : U64) → λ (+ c1 : U64) → λ (+ qsrc : U64) →
+    match b motive (λ _ → Url)
+      | url ok _ sch port v6 _ h0 h1 u0 u1 _ _ _ _ _ _ _ _ =>
+          (match (isNil ok) motive (λ _ → Url)
+            | wtrue => badUrl
+            | wfalse => url (toU64 1) how sch port v6 slash h0 h1 u0 u1 a0 a1 b0 b1 c0 c1 qsrc (toU64 1))
+
+def absPath : run Π (+ base : Slice) → Π (+ loc : Slice) → Url :=
+  λ (+ base : Slice) → λ (+ loc : Slice) →
+    origin (toU64 2) (parse base) (toU64 0) (toU64 0) (findFrom loc (toU64 0) (toU8 35)) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def cutAt : run Π (+ has : WBool) → Π (+ cut : U64) → Π (+ whole : U64) → U64 :=
+  λ (+ has : WBool) → λ (+ cut : U64) → λ (+ whole : U64) →
+    match has motive (λ _ → U64)
+      | wtrue => cut
+      | wfalse => whole
+
+def queryOn : run Π (+ base : Slice) → Π (+ loc : Slice) → Π (+ b : Url) → Π (+ cut : U64) → Url :=
+  λ (+ base : Slice) → λ (+ loc : Slice) → λ (+ b : Url) → λ (+ cut : U64) →
+    origin (toU64 3) b
+      (pathSlash base (urlA0 b) (cutAt (lti cut (urlA1 b)) cut (urlA1 b)))
+      (urlA0 b)
+      (cutAt (lti cut (urlA1 b)) cut (urlA1 b))
+      (toU64 0) (findFrom loc (toU64 0) (toU8 35))
+      (toU64 0) (toU64 0) (toU64 0)
+
+def queryRep : run Π (+ base : Slice) → Π (+ loc : Slice) → Url :=
+  λ (+ base : Slice) → λ (+ loc : Slice) →
+    queryOn base loc (parse base) (findFrom base (urlA0 (parse base)) (toU8 63))
+
+def qPick : run Π (+ locQ : WBool) → Π (+ hasQ : WBool) → Π (+ locV : U64) → Π (+ baseV : U64) → Π (+ none : U64) → U64 :=
+  λ (+ locQ : WBool) → λ (+ hasQ : WBool) → λ (+ locV : U64) → λ (+ baseV : U64) → λ (+ none : U64) →
+    match locQ motive (λ _ → U64)
+      | wtrue => locV
+      | wfalse =>
+          (match hasQ motive (λ _ → U64)
+            | wtrue => baseV
+            | wfalse => none)
+
+def qSrc : run Π (+ locQ : WBool) → Π (+ hasQ : WBool) → U64 :=
+  λ (+ locQ : WBool) → λ (+ hasQ : WBool) →
+    match locQ motive (λ _ → U64)
+      | wtrue => toU64 2
+      | wfalse =>
+          (match hasQ motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse => toU64 0)
+
+def joinOn : run Π (+ base : Slice) → Π (+ loc : Slice) → Π (+ b : Url) → Π (+ qcut : U64) → Π (+ sl : U64) → Π (+ relEnd : U64) → Url :=
+  λ (+ base : Slice) → λ (+ loc : Slice) → λ (+ b : Url) → λ (+ qcut : U64) → λ (+ sl : U64) → λ (+ relEnd : U64) →
+    origin (toU64 4) b
+      (match (isNil sl) motive (λ _ → U64) | wtrue => toU64 1 | wfalse => toU64 0)
+      (urlA0 b)
+      (match (isNil sl) motive (λ _ → U64) | wtrue => urlA0 b | wfalse => sl)
+      (toU64 0) relEnd
+      (qPick (lti (findFrom loc (toU64 0) (toU8 63)) (findFrom loc (toU64 0) (toU8 35))) (lti qcut (urlA1 b))
+        (findFrom loc (toU64 0) (toU8 63)) qcut (toU64 0))
+      (qPick (lti (findFrom loc (toU64 0) (toU8 63)) (findFrom loc (toU64 0) (toU8 35))) (lti qcut (urlA1 b))
+        (findFrom loc (toU64 0) (toU8 35)) (urlA1 b) (toU64 0))
+      (qSrc (lti (findFrom loc (toU64 0) (toU8 63)) (findFrom loc (toU64 0) (toU8 35))) (lti qcut (urlA1 b)))
+
+def joinRel : run Π (+ base : Slice) → Π (+ loc : Slice) → Url :=
+  λ (+ base : Slice) → λ (+ loc : Slice) →
+    joinOn base loc (parse base)
+      (findFrom base (urlA0 (parse base)) (toU8 63))
+      (lastBefore base (urlA0 (parse base))
+        (cutAt (lti (findFrom base (urlA0 (parse base)) (toU8 63)) (urlA1 (parse base)))
+          (findFrom base (urlA0 (parse base)) (toU8 63)) (urlA1 (parse base)))
+        (toU8 47))
+      (minw (findFrom loc (toU64 0) (toU8 63)) (findFrom loc (toU64 0) (toU8 35)))
+
+def resolve : run Π (+ base : Slice) → Π (+ loc : Slice) → Url :=
+  λ (+ base : Slice) → λ (+ loc : Slice) →
+    match (bounded loc) motive (λ _ → Url)
+      | wtrue =>
+          (match (isNil (schemeLen loc)) motive (λ _ → Url)
+            | wtrue =>
+                (match (urlOk (parse base)) motive (λ _ → Url)
+                  | wtrue =>
+                      (match (eqi (byteAt loc (toU64 0)) (toU8 47)) motive (λ _ → Url)
+                        | wtrue =>
+                            (match (wand (lei (toU64 2) (sliceLen loc)) (eqi (byteAt loc (toU64 1)) (toU8 47))) motive (λ _ → Url)
+                              | wtrue => takeAuth loc (toU64 2) (schemeWord base) (toU64 0)
+                              | wfalse => absPath base loc)
+                        | wfalse =>
+                            (match (eqi (byteAt loc (toU64 0)) (toU8 63)) motive (λ _ → Url)
+                              | wtrue => queryRep base loc
+                              | wfalse =>
+                                  (match (eqi (byteAt loc (toU64 0)) (toU8 35)) motive (λ _ → Url)
+                                    | wtrue => setWhich (parse base) (toU64 1)
+                                    | wfalse => joinRel base loc)))
+                  | wfalse => badUrl)
+            | wfalse => parse loc)
+      | wfalse => badUrl
+
+def segKind : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (isNil (sliceLen s)) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (sliceEq s b".") motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse =>
+                (match (sliceEq s b"..") motive (λ _ → U64)
+                  | wtrue => toU64 2
+                  | wfalse => toU64 3))
+
+def p-ok : evidence {urlOk (parse b"http://example.com/a") ≡ wtrue : WBool} := refl
+def p-sch : evidence {urlSch (parse b"http://example.com/a") ≡ toU64 1 : U64} := refl
+def p-port : evidence {urlPort (parse b"http://example.com/a") ≡ toU64 80 : U64} := refl
+def p-host : evidence {sliceEq (slice b"http://example.com/a" (urlHost0 (parse b"http://example.com/a")) (subi (urlHost1 (parse b"http://example.com/a")) (urlHost0 (parse b"http://example.com/a")))) b"example.com" ≡ wtrue : WBool} := refl
+def p-path : evidence {sliceEq (slice b"http://example.com/a" (urlA0 (parse b"http://example.com/a")) (subi (urlA1 (parse b"http://example.com/a")) (urlA0 (parse b"http://example.com/a")))) b"/a" ≡ wtrue : WBool} := refl
+def p-https : evidence {urlPort (parse b"https://Example.COM") ≡ toU64 443 : U64} := refl
+def p-noslash : evidence {urlSlash (parse b"https://example.com") ≡ toU64 1 : U64} := refl
+def p-user : evidence {sliceEq (slice b"http://user:pass@example.com:8080/a" (urlUser0 (parse b"http://user:pass@example.com:8080/a")) (subi (urlUser1 (parse b"http://user:pass@example.com:8080/a")) (urlUser0 (parse b"http://user:pass@example.com:8080/a")))) b"user:pass" ≡ wtrue : WBool} := refl
+def p-8080 : evidence {urlPort (parse b"http://user:pass@example.com:8080/a") ≡ toU64 8080 : U64} := refl
+def p-v6 : evidence {urlV6 (parse b"http://[::1]/x") ≡ toU64 1 : U64} := refl
+def p-v6h : evidence {sliceEq (slice b"http://[::1]/x" (urlHost0 (parse b"http://[::1]/x")) (subi (urlHost1 (parse b"http://[::1]/x")) (urlHost0 (parse b"http://[::1]/x")))) b"::1" ≡ wtrue : WBool} := refl
+def p-query : evidence {urlSlash (parse b"http://h?x=1") ≡ toU64 1 : U64} := refl
+def p-space : evidence {urlOk (parse b"http://h/a b") ≡ wfalse : WBool} := refl
+def p-bs : evidence {urlOk (parse b"http://h/a\\b") ≡ wfalse : WBool} := refl
+def p-empty : evidence {urlOk (parse b"http:///x") ≡ wfalse : WBool} := refl
+def p-zero : evidence {urlOk (parse b"http://h:0/") ≡ wfalse : WBool} := refl
+def p-ftp : evidence {urlOk (parse b"ftp://h/") ≡ wfalse : WBool} := refl
+def p-upper : evidence {urlSch (parse b"HTTP://example.com/a") ≡ toU64 1 : U64} := refl
+
+def r-abs : evidence {urlHow (resolve b"http://a/b" b"https://other/a") ≡ toU64 1 : U64} := refl
+def r-abs-sch : evidence {urlSch (resolve b"http://a/b" b"https://other/a") ≡ toU64 2 : U64} := refl
+def r-path : evidence {urlHow (resolve b"http://h/a" b"/b") ≡ toU64 2 : U64} := refl
+def r-query : evidence {urlHow (resolve b"http://h/a?y" b"?x") ≡ toU64 3 : U64} := refl
+def r-join : evidence {urlHow (resolve b"http://h/a/b" b"c") ≡ toU64 4 : U64} := refl
+def r-dir : evidence {sliceEq (slice b"http://h/a/b" (urlA0 (resolve b"http://h/a/b" b"c")) (subi (urlA1 (resolve b"http://h/a/b" b"c")) (urlA0 (resolve b"http://h/a/b" b"c")))) b"/a/" ≡ wtrue : WBool} := refl
+def r-proto : evidence {sliceEq (slice b"//c/d" (urlHost0 (resolve b"http://a/b" b"//c/d")) (subi (urlHost1 (resolve b"http://a/b" b"//c/d")) (urlHost0 (resolve b"http://a/b" b"//c/d")))) b"c" ≡ wtrue : WBool} := refl
+def r-hash : evidence {urlWhich (resolve b"http://a/b" b"#f") ≡ toU64 1 : U64} := refl
+def seg-dot : evidence {segKind b"." ≡ toU64 1 : U64} := refl
+def seg-up : evidence {segKind b".." ≡ toU64 2 : U64} := refl
+def seg-name : evidence {segKind b"c" ≡ toU64 3 : U64} := refl
+def seg-empty : evidence {segKind b"" ≡ toU64 0 : U64} := refl

@@ -1,0 +1,532 @@
+-- Bounded Alt-Svc parser (RFC 7838).
+--
+-- clear, or up to 8 alternatives. More than 8, or an input longer
+-- than 2048 bytes, is an error: the list is not truncated. ma defaults
+-- to 86400. A missing host (":port") is an empty host. Offsets are into
+-- the caller's slice.
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) → match a motive (λ _ → WBool) | wtrue => wfalse | wfalse => wtrue
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) → match a motive (λ _ → WBool) | wtrue => b | wfalse => wfalse
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) → match a motive (λ _ → WBool) | wtrue => wtrue | wfalse => b
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def isNil : run Π (+ a : U64) → WBool :=
+  λ (+ a : U64) → eqi a (toU64 0)
+
+def byteAt : run Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) → match (sliceGet s i) motive (λ _ → U8) | wsome b => b | wnone => toU8 0
+
+def byteIdx : run Π (+ s : Slice) → Π (+ rest : Slice) → U64 :=
+  λ (+ s : Slice) → λ (+ rest : Slice) → subi (sliceLen s) (addi (sliceLen rest) (toU64 1))
+
+def u8In : run Π (+ b : U8) → Π (+ lo : U8) → Π (+ hi : U8) → WBool :=
+  λ (+ b : U8) → λ (+ lo : U8) → λ (+ hi : U8) → wand (lei lo b) (lei b hi)
+
+def isDigit : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → u8In b (toU8 48) (toU8 57)
+
+def isAlpha : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (u8In b (toU8 65) (toU8 90)) (u8In b (toU8 97) (toU8 122))
+
+def lower : run Π (+ b : U8) → U8 :=
+  λ (+ b : U8) → match (u8In b (toU8 65) (toU8 90)) motive (λ _ → U8) | wtrue => addi b (toU8 32) | wfalse => b
+
+def isMark : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) →
+    wor (eqi b (toU8 33))
+      (wor (eqi b (toU8 35))
+        (wor (eqi b (toU8 36))
+          (wor (eqi b (toU8 37))
+            (wor (eqi b (toU8 38))
+              (wor (eqi b (toU8 39))
+                (wor (eqi b (toU8 42))
+                  (wor (eqi b (toU8 43))
+                    (wor (eqi b (toU8 45))
+                      (wor (eqi b (toU8 46))
+                        (wor (eqi b (toU8 94))
+                          (wor (eqi b (toU8 95))
+                            (wor (eqi b (toU8 96))
+                              (wor (eqi b (toU8 124)) (eqi b (toU8 126)))))))))))))))
+
+def isTchar : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (wor (isAlpha b) (isDigit b)) (isMark b)
+
+def nameEqStep : run Π (s : Slice) → Π (w : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (s : Slice) → λ (w : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ acc : U64) →
+    match (isNil acc) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi (lower b) (lower (byteAt w (subi (sliceLen s) (addi (sliceLen r) (toU64 1)))))) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+      | wfalse => acc
+
+def nameEq : run Π (+ s : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ w : Slice) →
+    match (same (sliceLen s) (sliceLen w)) motive (λ _ → WBool)
+      | wtrue => isNil (sliceFold U64 (toU64 0) (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → nameEqStep s w b r acc) s)
+      | wfalse => wfalse
+
+def maxIn : run U64 := toU64 2048
+def maxAlt : run U64 := toU64 8
+def maxProto : run U64 := toU64 32
+def maxHost : run U64 := toU64 255
+def defaultMa : run U64 := toU64 86400
+def maBad : run U64 := toU64 2147483648
+def stopBit : run U64 := toU64 9223372036854775808
+
+def onb : run Π (+ f : U64) → Π (+ bit : U64) → WBool :=
+  λ (+ f : U64) → λ (+ bit : U64) → wnot (isNil (andi f bit))
+
+def clr : run Π (+ f : U64) → Π (+ bit : U64) → U64 :=
+  λ (+ f : U64) → λ (+ bit : U64) → andi f (noti bit)
+
+-- ph fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+unboxed data ASt : Type where
+  ast : Π (+ ph : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt
+
+def mk : run Π (+ ph : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ ph : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ mark : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ acc : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    ast ph fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+
+def st0 : run ASt :=
+  mk (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) defaultMa (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def badSt : run Π (+ st : ASt) → ASt :=
+  λ (+ st : ASt) →
+    match st motive (λ _ → ASt)
+      | ast _ fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper =>
+          mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+
+def portOk : run Π (+ p : U64) → WBool :=
+  λ (+ p : U64) → wand (wnot (isNil p)) (lei p (toU64 65535))
+
+def packAt : run Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → U64 :=
+  λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) →
+    ori (ori p0 (muli p1 (toU64 65536)))
+      (ori (muli h0 (toU64 4294967296)) (muli h1 (toU64 281474976710656)))
+
+def dig : run Π (+ v : U64) → Π (+ b : U8) → U64 :=
+  λ (+ v : U64) → λ (+ b : U8) →
+    match (lei (toU64 65536) v) motive (λ _ → U64)
+      | wtrue => v
+      | wfalse =>
+          (match (isDigit b) motive (λ _ → U64)
+            | wtrue =>
+                (match (lti (toU64 65535) (addi (muli v (toU64 10)) (subi (asU64 b) (toU64 48)))) motive (λ _ → U64)
+                  | wtrue => toU64 65536
+                  | wfalse => addi (muli v (toU64 10)) (subi (asU64 b) (toU64 48)))
+            | wfalse => toU64 65536)
+
+def maDig : run Π (+ v : U64) → Π (+ b : U8) → U64 :=
+  λ (+ v : U64) → λ (+ b : U8) →
+    match (lei maBad v) motive (λ _ → U64)
+      | wtrue => v
+      | wfalse =>
+          (match (isDigit b) motive (λ _ → U64)
+            | wtrue =>
+                (match (lti (toU64 2147483647) (addi (muli v (toU64 10)) (subi (asU64 b) (toU64 48)))) motive (λ _ → U64)
+                  | wtrue => maBad
+                  | wfalse => addi (muli v (toU64 10)) (subi (asU64 b) (toU64 48)))
+            | wfalse => maBad)
+
+def complete : run Π (+ want : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ want : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    match (wor (onb fl (toU64 1))
+            (wor (lei maxAlt n)
+              (wor (wnot (wand (lti p0 p1) (lei (subi p1 p0) maxProto)))
+                (wor (wnot (wand (lei h0 h1) (lei (subi h1 h0) maxHost)))
+                  (wor (wnot (portOk port)) (lei maBad ma)))))) motive (λ _ → ASt)
+      | wtrue => mk (toU64 0) (ori fl (toU64 1)) n (toU64 0) (toU64 0) defaultMa (toU64 0) p0 p1 h0 h1 per hit pack sport sma sper
+      | wfalse =>
+          (match (same n want) motive (λ _ → ASt)
+            | wtrue =>
+                mk (toU64 0) (clr fl (toU64 30)) (addi n (toU64 1)) (toU64 0) (toU64 0) defaultMa (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 1) (packAt p0 p1 h0 h1) port ma per
+            | wfalse =>
+                mk (toU64 0) (clr fl (toU64 30)) (addi n (toU64 1)) (toU64 0) (toU64 0) defaultMa (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) hit pack sport sma sper)
+
+def host1of : run Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ idx : U64) → U64 :=
+  λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ idx : U64) →
+    match (lti h0 h1) motive (λ _ → U64) | wtrue => h1 | wfalse => idx
+
+def go3 : run Π (+ b : U8) → Π (+ idx : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ b : U8) → λ (+ idx : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ mark : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ acc : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    match (eqi b (toU8 34)) motive (λ _ → ASt)
+      | wtrue =>
+          (match (wor (onb fl (toU64 2)) (wnot (onb fl (toU64 4)))) motive (λ _ → ASt)
+            | wtrue => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+            | wfalse =>
+                (match (portOk acc) motive (λ _ → ASt)
+                  | wtrue => mk (toU64 4) (clr fl (toU64 6)) n mark acc ma (toU64 0) p0 p1 h0 h1 per hit pack sport sma sper
+                  | wfalse => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper))
+      | wfalse =>
+          (match (onb fl (toU64 2)) motive (λ _ → ASt)
+            | wtrue =>
+                (match (eqi b (toU8 93)) motive (λ _ → ASt)
+                  | wtrue => mk (toU64 3) (clr fl (toU64 2)) n mark port ma acc p0 p1 h0 idx per hit pack sport sma sper
+                  | wfalse =>
+                      (match (lei b (toU8 32)) motive (λ _ → ASt)
+                        | wtrue => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                        | wfalse => mk (toU64 3) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper))
+            | wfalse =>
+                (match (eqi b (toU8 91)) motive (λ _ → ASt)
+                  | wtrue =>
+                      (match (same idx h0) motive (λ _ → ASt)
+                        | wtrue => mk (toU64 3) (ori fl (toU64 2)) n mark port ma acc p0 p1 (addi idx (toU64 1)) (addi idx (toU64 1)) per hit pack sport sma sper
+                        | wfalse => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper)
+                  | wfalse =>
+                      (match (eqi b (toU8 58)) motive (λ _ → ASt)
+                        | wtrue =>
+                            (match (onb fl (toU64 4)) motive (λ _ → ASt)
+                              | wtrue => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                              | wfalse => mk (toU64 3) (ori fl (toU64 4)) n mark port ma (toU64 0) p0 p1 h0 (host1of h0 h1 idx) per hit pack sport sma sper)
+                        | wfalse =>
+                            (match (onb fl (toU64 4)) motive (λ _ → ASt)
+                              | wtrue => mk (toU64 3) fl n mark port ma (dig acc b) p0 p1 h0 h1 per hit pack sport sma sper
+                              | wfalse =>
+                                  (match (lei b (toU8 32)) motive (λ _ → ASt)
+                                    | wtrue => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                                    | wfalse => mk (toU64 3) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper)))))
+
+def paramBit : run Π (+ s : Slice) → Π (+ mark : U64) → Π (+ idx : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ mark : U64) → λ (+ idx : U64) →
+    match (lei idx mark) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (nameEq (slice s mark (subi idx mark)) b"ma") motive (λ _ → U64)
+            | wtrue => toU64 8
+            | wfalse =>
+                (match (nameEq (slice s mark (subi idx mark)) b"persist") motive (λ _ → U64)
+                  | wtrue => toU64 16
+                  | wfalse => toU64 0))
+
+def flagPer : run Π (+ s : Slice) → Π (+ mark : U64) → Π (+ idx : U64) → Π (+ per : U64) → Π (+ fl : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ mark : U64) → λ (+ idx : U64) → λ (+ per : U64) → λ (+ fl : U64) →
+    match (lei idx mark) motive (λ _ → U64)
+      | wtrue => ori fl (toU64 1)
+      | wfalse =>
+          (match (nameEq (slice s mark (subi idx mark)) b"persist") motive (λ _ → U64)
+            | wtrue => per
+            | wfalse =>
+                (match (nameEq (slice s mark (subi idx mark)) b"ma") motive (λ _ → U64)
+                  | wtrue => ori fl (toU64 1)
+                  | wfalse => per))
+
+-- flagPer returns per, or fl's bad mixed in by the caller. Split it.
+def flagApply : run Π (+ s : Slice) → Π (+ mark : U64) → Π (+ idx : U64) → Π (+ per : U64) → Π (+ fl : U64) → ASt :=
+  λ (+ s : Slice) → λ (+ mark : U64) → λ (+ idx : U64) → λ (+ per : U64) → λ (+ fl : U64) →
+    match (lei idx mark) motive (λ _ → ASt)
+      | wtrue => mk (toU64 0) (ori fl (toU64 1)) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) per (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+      | wfalse =>
+          (match (nameEq (slice s mark (subi idx mark)) b"ma") motive (λ _ → ASt)
+            | wtrue => mk (toU64 0) (ori fl (toU64 1)) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) per (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+            | wfalse =>
+                (match (nameEq (slice s mark (subi idx mark)) b"persist") motive (λ _ → ASt)
+                  | wtrue => mk (toU64 4) fl (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 1) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                  | wfalse => mk (toU64 4) fl (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) per (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)))
+
+-- The two helpers above are the wrong shape: they drop the rest of the
+-- state. The real apply is applyFlag, which keeps every field.
+def applyFlag : run Π (+ s : Slice) → Π (+ idx : U64) → Π (+ ph : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ s : Slice) → λ (+ idx : U64) → λ (+ ph : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ mark : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ acc : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    match (lei idx mark) motive (λ _ → ASt)
+      | wtrue => mk ph (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+      | wfalse =>
+          (match (nameEq (slice s mark (subi idx mark)) b"ma") motive (λ _ → ASt)
+            | wtrue => mk ph (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+            | wfalse =>
+                (match (nameEq (slice s mark (subi idx mark)) b"persist") motive (λ _ → ASt)
+                  | wtrue => mk ph (clr fl (toU64 24)) n mark port ma acc p0 p1 h0 h1 (toU64 1) hit pack sport sma sper
+                  | wfalse => mk ph (clr fl (toU64 24)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper))
+
+def applyVal : run Π (+ ph : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ ph : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ mark : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ acc : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    match (onb fl (toU64 8)) motive (λ _ → ASt)
+      | wtrue =>
+          (match (lei maBad acc) motive (λ _ → ASt)
+            | wtrue => mk ph (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+            | wfalse => mk ph (clr fl (toU64 24)) n mark port acc (toU64 0) p0 p1 h0 h1 per hit pack sport sma sper)
+      | wfalse =>
+          (match (onb fl (toU64 16)) motive (λ _ → ASt)
+            | wtrue =>
+                (match (wor (same acc (toU64 0)) (same acc (toU64 1))) motive (λ _ → ASt)
+                  | wtrue => mk ph (clr fl (toU64 24)) n mark port ma (toU64 0) p0 p1 h0 h1 acc hit pack sport sma sper
+                  | wfalse => mk ph (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper)
+            | wfalse => mk ph (clr fl (toU64 24)) n mark port ma (toU64 0) p0 p1 h0 h1 per hit pack sport sma sper)
+
+def afterVal : run Π (+ s : Slice) → Π (+ want : U64) → Π (+ b : U8) → Π (+ idx : U64) → Π (+ st : ASt) → ASt :=
+  λ (+ s : Slice) → λ (+ want : U64) → λ (+ b : U8) → λ (+ idx : U64) → λ (+ st : ASt) →
+    match st motive (λ _ → ASt)
+      | ast ph fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper =>
+          (match (eqi b (toU8 44)) motive (λ _ → ASt)
+            | wtrue => complete want fl n port ma p0 p1 h0 h1 per hit pack sport sma sper
+            | wfalse =>
+                (match (eqi b (toU8 59)) motive (λ _ → ASt)
+                  | wtrue => mk (toU64 5) fl n (addi idx (toU64 1)) port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                  | wfalse => mk (toU64 4) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper))
+
+def go6 : run Π (+ s : Slice) → Π (+ want : U64) → Π (+ b : U8) → Π (+ idx : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ s : Slice) → λ (+ want : U64) → λ (+ b : U8) → λ (+ idx : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ mark : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ acc : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    match (wor (eqi b (toU8 32)) (wor (eqi b (toU8 59)) (eqi b (toU8 44)))) motive (λ _ → ASt)
+      | wtrue => afterVal s want b idx (applyVal (toU64 4) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper)
+      | wfalse =>
+          (match (wor (onb fl (toU64 8)) (onb fl (toU64 16))) motive (λ _ → ASt)
+            | wtrue =>
+                (match (onb fl (toU64 8)) motive (λ _ → ASt)
+                  | wtrue => mk (toU64 6) fl n mark port ma (maDig acc b) p0 p1 h0 h1 per hit pack sport sma sper
+                  | wfalse => mk (toU64 6) fl n mark port ma (dig acc b) p0 p1 h0 h1 per hit pack sport sma sper)
+            | wfalse =>
+                (match (isTchar b) motive (λ _ → ASt)
+                  | wtrue => mk (toU64 6) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                  | wfalse => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper))
+
+def go5 : run Π (+ s : Slice) → Π (+ want : U64) → Π (+ b : U8) → Π (+ idx : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ s : Slice) → λ (+ want : U64) → λ (+ b : U8) → λ (+ idx : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ mark : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ acc : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    match (isTchar b) motive (λ _ → ASt)
+      | wtrue => mk (toU64 5) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+      | wfalse =>
+          (match (wand (eqi b (toU8 32)) (same idx mark)) motive (λ _ → ASt)
+            | wtrue => mk (toU64 5) fl n (addi idx (toU64 1)) port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+            | wfalse =>
+                (match (eqi b (toU8 61)) motive (λ _ → ASt)
+                  | wtrue => mk (toU64 6) (ori (clr fl (toU64 24)) (paramBit s mark idx)) n (addi idx (toU64 1)) port ma (toU64 0) p0 p1 h0 h1 per hit pack sport sma sper
+                  | wfalse =>
+                      (match (wor (eqi b (toU8 32)) (wor (eqi b (toU8 59)) (eqi b (toU8 44)))) motive (λ _ → ASt)
+                        | wtrue =>
+                            afterVal s want b idx
+                              (applyFlag s idx (toU64 4) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper)
+                        | wfalse => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper)))
+
+def go4 : run Π (+ s : Slice) → Π (+ want : U64) → Π (+ b : U8) → Π (+ idx : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ s : Slice) → λ (+ want : U64) → λ (+ b : U8) → λ (+ idx : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ mark : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ acc : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    match (eqi b (toU8 32)) motive (λ _ → ASt)
+      | wtrue => mk (toU64 4) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+      | wfalse =>
+          (match (eqi b (toU8 59)) motive (λ _ → ASt)
+            | wtrue => mk (toU64 5) fl n (addi idx (toU64 1)) port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+            | wfalse =>
+                (match (eqi b (toU8 44)) motive (λ _ → ASt)
+                  | wtrue => complete want fl n port ma p0 p1 h0 h1 per hit pack sport sma sper
+                  | wfalse => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper))
+
+def go1 : run Π (+ b : U8) → Π (+ idx : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ b : U8) → λ (+ idx : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ mark : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ acc : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    match (isTchar b) motive (λ _ → ASt)
+      | wtrue => mk (toU64 1) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+      | wfalse =>
+          (match (eqi b (toU8 61)) motive (λ _ → ASt)
+            | wtrue => mk (toU64 2) fl n mark port ma acc p0 idx h0 h1 per hit pack sport sma sper
+            | wfalse => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper)
+
+def go2 : run Π (+ b : U8) → Π (+ idx : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ b : U8) → λ (+ idx : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ mark : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ acc : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    match (eqi b (toU8 32)) motive (λ _ → ASt)
+      | wtrue => mk (toU64 2) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+      | wfalse =>
+          (match (eqi b (toU8 34)) motive (λ _ → ASt)
+            | wtrue => mk (toU64 3) (clr (clr fl (toU64 2)) (toU64 4)) n mark (toU64 0) defaultMa (toU64 0) p0 p1 (addi idx (toU64 1)) (addi idx (toU64 1)) (toU64 0) hit pack sport sma sper
+            | wfalse => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper)
+
+def go0 : run Π (+ b : U8) → Π (+ idx : U64) → Π (+ fl : U64) → Π (+ n : U64) → Π (+ mark : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ acc : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ per : U64) → Π (+ hit : U64) → Π (+ pack : U64) → Π (+ sport : U64) → Π (+ sma : U64) → Π (+ sper : U64) → ASt :=
+  λ (+ b : U8) → λ (+ idx : U64) → λ (+ fl : U64) → λ (+ n : U64) → λ (+ mark : U64) → λ (+ port : U64) → λ (+ ma : U64) → λ (+ acc : U64) → λ (+ p0 : U64) → λ (+ p1 : U64) → λ (+ h0 : U64) → λ (+ h1 : U64) → λ (+ per : U64) → λ (+ hit : U64) → λ (+ pack : U64) → λ (+ sport : U64) → λ (+ sma : U64) → λ (+ sper : U64) →
+    match (eqi b (toU8 32)) motive (λ _ → ASt)
+      | wtrue => mk (toU64 0) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+      | wfalse =>
+          (match (isTchar b) motive (λ _ → ASt)
+            | wtrue => mk (toU64 1) fl n mark port ma acc idx idx h0 h1 per hit pack sport sma sper
+            | wfalse => mk (toU64 0) (ori fl (toU64 1)) n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper)
+
+def feed : run Π (+ s : Slice) → Π (+ want : U64) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ st : ASt) → ASt :=
+  λ (+ s : Slice) → λ (+ want : U64) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ st : ASt) →
+    match st motive (λ _ → ASt)
+      | ast ph fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper =>
+          (match (onb fl (toU64 1)) motive (λ _ → ASt)
+            | wtrue => st
+            | wfalse =>
+                (match (isNil ph) motive (λ _ → ASt)
+                  | wtrue => go0 b (byteIdx s r) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                  | wfalse =>
+                      (match (same ph (toU64 1)) motive (λ _ → ASt)
+                        | wtrue => go1 b (byteIdx s r) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                        | wfalse =>
+                            (match (same ph (toU64 2)) motive (λ _ → ASt)
+                              | wtrue => go2 b (byteIdx s r) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                              | wfalse =>
+                                  (match (same ph (toU64 3)) motive (λ _ → ASt)
+                                    | wtrue => go3 b (byteIdx s r) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                                    | wfalse =>
+                                        (match (same ph (toU64 4)) motive (λ _ → ASt)
+                                          | wtrue => go4 s want b (byteIdx s r) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                                          | wfalse =>
+                                              (match (same ph (toU64 5)) motive (λ _ → ASt)
+                                                | wtrue => go5 s want b (byteIdx s r) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper
+                                                | wfalse => go6 s want b (byteIdx s r) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper)))))))
+
+def walk : run Π (+ s : Slice) → Π (+ want : U64) → ASt :=
+  λ (+ s : Slice) → λ (+ want : U64) →
+    sliceFold ASt st0 (λ (b : U8) → λ (r : Slice) → λ (st : ASt) → feed s want b r st) s
+
+def finish : run Π (+ s : Slice) → Π (+ want : U64) → Π (+ st : ASt) → ASt :=
+  λ (+ s : Slice) → λ (+ want : U64) → λ (+ st : ASt) →
+    match st motive (λ _ → ASt)
+      | ast ph fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper =>
+          (match (onb fl (toU64 1)) motive (λ _ → ASt)
+            | wtrue => st
+            | wfalse =>
+                (match (isNil ph) motive (λ _ → ASt)
+                  | wtrue =>
+                      (match (isNil n) motive (λ _ → ASt)
+                        | wtrue => badSt st
+                        | wfalse => st)
+                  | wfalse =>
+                      (match (same ph (toU64 4)) motive (λ _ → ASt)
+                        | wtrue => complete want fl n port ma p0 p1 h0 h1 per hit pack sport sma sper
+                        | wfalse =>
+                            (match (same ph (toU64 5)) motive (λ _ → ASt)
+                              | wtrue =>
+                                  (match (applyFlag s (sliceLen s) (toU64 4) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper) motive (λ _ → ASt)
+                                    | ast ph2 fl2 n2 mark2 port2 ma2 acc2 p02 p12 h02 h12 per2 hit2 pack2 sport2 sma2 sper2 =>
+                                        complete want fl2 n2 port2 ma2 p02 p12 h02 h12 per2 hit2 pack2 sport2 sma2 sper2)
+                              | wfalse =>
+                                  (match (same ph (toU64 6)) motive (λ _ → ASt)
+                                    | wtrue =>
+                                        (match (applyVal (toU64 4) fl n mark port ma acc p0 p1 h0 h1 per hit pack sport sma sper) motive (λ _ → ASt)
+                                          | ast ph2 fl2 n2 mark2 port2 ma2 acc2 p02 p12 h02 h12 per2 hit2 pack2 sport2 sma2 sper2 =>
+                                              complete want fl2 n2 port2 ma2 p02 p12 h02 h12 per2 hit2 pack2 sport2 sma2 sper2)
+                                    | wfalse => badSt st)))))
+
+def done : run Π (+ s : Slice) → Π (+ want : U64) → ASt :=
+  λ (+ s : Slice) → λ (+ want : U64) → finish s want (walk s want)
+
+def leadStep : run Π (+ b : U8) → Π (+ _r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ _r : Slice) → λ (+ acc : U64) →
+    match (isNil (andi acc stopBit)) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi b (toU8 32)) motive (λ _ → U64)
+            | wtrue => addi acc (toU64 1)
+            | wfalse => ori acc stopBit)
+      | wfalse => acc
+
+def lead : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) → andi (sliceFold U64 (toU64 0) (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → leadStep b r acc) s) (noti stopBit)
+
+def trailStep : run Π (s : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (s : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ acc : U64) →
+    match (eqi b (toU8 32)) motive (λ _ → U64)
+      | wtrue => acc
+      | wfalse => addi (byteIdx s r) (toU64 1)
+
+def trail : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) → sliceFold U64 (toU64 0) (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → trailStep s b r acc) s
+
+def isClear : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    match (lei (trail s) (lead s)) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => sliceEq (slice s (lead s) (subi (trail s) (lead s))) b"clear"
+
+unboxed data ARes : Type where
+  ares : Π (+ st : U64) → Π (+ count : U64) → ARes
+
+def aresSt : run Π (+ r : ARes) → U64 :=
+  λ (+ r : ARes) → match r motive (λ _ → U64) | ares st _ => st
+
+def aresCount : run Π (+ r : ARes) → U64 :=
+  λ (+ r : ARes) → match r motive (λ _ → U64) | ares _ n => n
+
+def stN : run Π (+ st : ASt) → U64 :=
+  λ (+ st : ASt) → match st motive (λ _ → U64) | ast _ _ n _ _ _ _ _ _ _ _ _ _ _ _ _ _ => n
+
+def stBad : run Π (+ st : ASt) → WBool :=
+  λ (+ st : ASt) → match st motive (λ _ → WBool) | ast _ fl _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => onb fl (toU64 1)
+
+def fromDone : run Π (+ st : ASt) → ARes :=
+  λ (+ st : ASt) →
+    match (stBad st) motive (λ _ → ARes)
+      | wtrue => ares (toU64 2) (toU64 0)
+      | wfalse => ares (toU64 0) (stN st)
+
+def parse : run Π (+ s : Slice) → ARes :=
+  λ (+ s : Slice) →
+    match (lti maxIn (sliceLen s)) motive (λ _ → ARes)
+      | wtrue => ares (toU64 2) (toU64 0)
+      | wfalse =>
+          (match (isClear s) motive (λ _ → ARes)
+            | wtrue => ares (toU64 1) (toU64 0)
+            | wfalse => fromDone (done s (toU64 100)))
+
+unboxed data Alt : Type where
+  alt : Π (+ ok : U64) → Π (+ p0 : U64) → Π (+ p1 : U64) → Π (+ h0 : U64) → Π (+ h1 : U64) → Π (+ port : U64) → Π (+ ma : U64) → Π (+ per : U64) → Alt
+
+def alt0 : run Alt :=
+  alt (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def altOk : run Π (+ a : Alt) → U64 :=
+  λ (+ a : Alt) → match a motive (λ _ → U64) | alt ok _ _ _ _ _ _ _ => ok
+
+def altP0 : run Π (+ a : Alt) → U64 :=
+  λ (+ a : Alt) → match a motive (λ _ → U64) | alt _ a0 _ _ _ _ _ _ => a0
+
+def altP1 : run Π (+ a : Alt) → U64 :=
+  λ (+ a : Alt) → match a motive (λ _ → U64) | alt _ _ a1 _ _ _ _ _ => a1
+
+def altH0 : run Π (+ a : Alt) → U64 :=
+  λ (+ a : Alt) → match a motive (λ _ → U64) | alt _ _ _ a0 _ _ _ _ => a0
+
+def altH1 : run Π (+ a : Alt) → U64 :=
+  λ (+ a : Alt) → match a motive (λ _ → U64) | alt _ _ _ _ a1 _ _ _ => a1
+
+def altPort : run Π (+ a : Alt) → U64 :=
+  λ (+ a : Alt) → match a motive (λ _ → U64) | alt _ _ _ _ _ p _ _ => p
+
+def altMa : run Π (+ a : Alt) → U64 :=
+  λ (+ a : Alt) → match a motive (λ _ → U64) | alt _ _ _ _ _ _ m _ => m
+
+def altPer : run Π (+ a : Alt) → U64 :=
+  λ (+ a : Alt) → match a motive (λ _ → U64) | alt _ _ _ _ _ _ _ p => p
+
+def quot : run Π (+ x : U64) → Π (+ k : U64) → U64 :=
+  λ (+ x : U64) → λ (+ k : U64) →
+    match (divi x k) motive (λ _ → U64)
+      | wsome q => q
+      | wnone => toU64 0
+
+def take16 : run Π (+ w : U64) → Π (+ sh : U64) → U64 :=
+  λ (+ w : U64) → λ (+ sh : U64) → andi (quot w sh) (toU64 65535)
+
+def nthOf : run Π (+ st : ASt) → Alt :=
+  λ (+ st : ASt) →
+    match st motive (λ _ → Alt)
+      | ast _ fl _ _ _ _ _ _ _ _ _ _ hit pack sport sma sper =>
+          (match (wor (onb fl (toU64 1)) (isNil hit)) motive (λ _ → Alt)
+            | wtrue => alt0
+            | wfalse =>
+                alt (toU64 1) (take16 pack (toU64 1)) (take16 pack (toU64 65536)) (take16 pack (toU64 4294967296)) (take16 pack (toU64 281474976710656)) sport sma sper)
+
+def nth : run Π (+ s : Slice) → Π (+ i : U64) → Alt :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (same (aresSt (parse s)) (toU64 0)) motive (λ _ → Alt)
+      | wtrue => nthOf (done s i)
+      | wfalse => alt0
+
+def eight : run Slice := b"h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\""
+def nine : run Slice := b"h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\",h2=\":1\""
+
+def a-clear : evidence {aresSt (parse b"clear") ≡ toU64 1 : U64} := refl
+def a-clear-sp : evidence {aresSt (parse b"  clear  ") ≡ toU64 1 : U64} := refl
+def a-one : evidence {aresCount (parse b"h2=\":443\"") ≡ toU64 1 : U64} := refl
+def a-port : evidence {altPort (nth b"h2=\":443\"" (toU64 0)) ≡ toU64 443 : U64} := refl
+def a-ma : evidence {altMa (nth b"h2=\":443\"; ma=60" (toU64 0)) ≡ toU64 60 : U64} := refl
+def a-defma : evidence {altMa (nth b"h2=\":443\"" (toU64 0)) ≡ defaultMa : U64} := refl
+def a-per : evidence {altPer (nth b"h2=\"ex:443\"; persist=1" (toU64 0)) ≡ toU64 1 : U64} := refl
+def a-host : evidence {sliceEq (slice b"h3=\"[::1]:443\"" (altH0 (nth b"h3=\"[::1]:443\"" (toU64 0))) (subi (altH1 (nth b"h3=\"[::1]:443\"" (toU64 0))) (altH0 (nth b"h3=\"[::1]:443\"" (toU64 0))))) b"::1" ≡ wtrue : WBool} := refl
+def a-two : evidence {altPort (nth b"h2=\":443\", h2=\":8443\"" (toU64 1)) ≡ toU64 8443 : U64} := refl
+def a-eight : evidence {aresCount (parse eight) ≡ toU64 8 : U64} := refl
+def a-nine : evidence {aresSt (parse nine) ≡ toU64 2 : U64} := refl
+def a-empty : evidence {aresSt (parse b"") ≡ toU64 2 : U64} := refl

@@ -1,0 +1,210 @@
+-- TLS authority check for the HTTP client (RFC 9110 section 4.3.4,
+-- RFC 6125 section 6.4).
+--
+-- The host verifies the certificate chain with the platform library.
+-- This book decides which name matches, and whether a request may be
+-- written. An IP literal matches only an iPAddress SAN. A DNS name
+-- matches a dNSName SAN when any dNSName is present, and the common
+-- name only when no dNSName is present. A wildcard is one leftmost
+-- label ("*.example.com"), never a partial label and never the only
+-- label. https with verified false is not sent.
+
+data HostKind : Type where
+  hkBad : HostKind
+  hkDns : HostKind
+  hkV4 : HostKind
+  hkV6 : HostKind
+
+data Verdict : Type where
+  tvFail : Verdict
+  tvOk : Verdict
+
+data SchemeK : Type where
+  skHttp : SchemeK
+  skHttps : SchemeK
+  skOther : SchemeK
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wfalse
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def isNil : run Π (+ a : U64) → WBool :=
+  λ (+ a : U64) → eqi a (toU64 0)
+
+def byteAt : run Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U8)
+      | wsome b => b
+      | wnone => toU8 0
+
+def u8In : run Π (+ b : U8) → Π (+ lo : U8) → Π (+ hi : U8) → WBool :=
+  λ (+ b : U8) → λ (+ lo : U8) → λ (+ hi : U8) → wand (lei lo b) (lei b hi)
+
+def lower : run Π (+ b : U8) → U8 :=
+  λ (+ b : U8) →
+    match (u8In b (toU8 65) (toU8 90)) motive (λ _ → U8)
+      | wtrue => addi b (toU8 32)
+      | wfalse => b
+
+def nameEqStep : run Π (s : Slice) → Π (w : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (s : Slice) → λ (w : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ acc : U64) →
+    match (isNil acc) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi (lower b) (lower (byteAt w (subi (sliceLen s) (addi (sliceLen r) (toU64 1)))))) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+      | wfalse => acc
+
+def nameEq : run Π (+ s : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ w : Slice) →
+    match (same (sliceLen s) (sliceLen w)) motive (λ _ → WBool)
+      | wtrue =>
+          isNil
+            (sliceFold U64 (toU64 0)
+              (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → nameEqStep s w b r acc)
+              s)
+      | wfalse => wfalse
+
+def hasByte : run Π (+ s : Slice) → Π (+ want : U8) → WBool :=
+  λ (+ s : Slice) → λ (+ want : U8) →
+    lti (sliceLen (sliceUntil s want)) (sliceLen s)
+
+def trimDot : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) →
+    match (isNil (sliceLen s)) motive (λ _ → Slice)
+      | wtrue => s
+      | wfalse =>
+          (match (eqi (byteAt s (subi (sliceLen s) (toU64 1))) (toU8 46)) motive (λ _ → Slice)
+            | wtrue => slice s (toU64 0) (subi (sliceLen s) (toU64 1))
+            | wfalse => s)
+
+def ofBool : run Π (+ b : WBool) → Verdict :=
+  λ (+ b : WBool) →
+    match b motive (λ _ → Verdict)
+      | wtrue => tvOk
+      | wfalse => tvFail
+
+-- kind is the host class. sawDns is true when the certificate has at
+-- least one dNSName. dns, ip, and cn are match results the host
+-- computed with dnsMatch. An IP literal is compared by the host with
+-- the address parser in proxy.muro (npx_addrEq), then passed as ip.
+def verify : run Π (+ kind : HostKind) → Π (+ sawDns : WBool) → Π (+ dns : WBool) → Π (+ ip : WBool) → Π (+ cn : WBool) → Verdict :=
+  λ (+ kind : HostKind) → λ (+ sawDns : WBool) → λ (+ dns : WBool) → λ (+ ip : WBool) → λ (+ cn : WBool) →
+    match kind motive (λ _ → Verdict)
+      | hkBad => tvFail
+      | hkDns =>
+          (match sawDns motive (λ _ → Verdict)
+            | wtrue => ofBool dns
+            | wfalse => ofBool cn)
+      | hkV4 => ofBool ip
+      | hkV6 => ofBool ip
+
+def maySend : run Π (+ scheme : SchemeK) → Π (+ verified : WBool) → WBool :=
+  λ (+ scheme : SchemeK) → λ (+ verified : WBool) →
+    match scheme motive (λ _ → WBool)
+      | skHttp => wtrue
+      | skHttps => verified
+      | skOther => wfalse
+
+-- Presented pattern against the requested DNS name. Exact, or a
+-- single leftmost-label wildcard. Both sides lose one trailing dot.
+def wildOk : run Π (+ p : Slice) → WBool :=
+  λ (+ p : Slice) →
+    wand (lei (toU64 3) (sliceLen p))
+      (wand (eqi (byteAt p (toU64 0)) (toU8 42))
+        (wand (eqi (byteAt p (toU64 1)) (toU8 46))
+          (wnot (hasByte (slice p (toU64 2) (subi (sliceLen p) (toU64 2))) (toU8 42)))))
+
+def wildTail : run Π (+ p : Slice) → Π (+ h : Slice) → WBool :=
+  λ (+ p : Slice) → λ (+ h : Slice) →
+    match (hasByte h (toU8 46)) motive (λ _ → WBool)
+      | wtrue =>
+          (match (isNil (sliceLen (sliceUntil h (toU8 46)))) motive (λ _ → WBool)
+            | wtrue => wfalse
+            | wfalse =>
+                nameEq
+                  (slice h (addi (sliceLen (sliceUntil h (toU8 46))) (toU64 1))
+                    (subi (subi (sliceLen h) (sliceLen (sliceUntil h (toU8 46)))) (toU64 1)))
+                  (slice p (toU64 2) (subi (sliceLen p) (toU64 2))))
+      | wfalse => wfalse
+
+def dnsBody : run Π (+ p : Slice) → Π (+ h : Slice) → WBool :=
+  λ (+ p : Slice) → λ (+ h : Slice) →
+    match (wor (isNil (sliceLen p)) (wor (isNil (sliceLen h)) (hasByte h (toU8 42)))) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse =>
+          (match (hasByte p (toU8 42)) motive (λ _ → WBool)
+            | wtrue =>
+                (match (wildOk p) motive (λ _ → WBool)
+                  | wtrue => wildTail p h
+                  | wfalse => wfalse)
+            | wfalse => nameEq p h)
+
+def dnsMatch : run Π (+ pat : Slice) → Π (+ host : Slice) → WBool :=
+  λ (+ pat : Slice) → λ (+ host : Slice) →
+    dnsBody (trimDot pat) (trimDot host)
+
+def https-needs-verify : evidence Π (v : WBool) → {maySend skHttps v ≡ v : WBool} :=
+  λ (v : WBool) → refl
+
+def http-sends-clear : evidence Π (v : WBool) → {maySend skHttp v ≡ wtrue : WBool} :=
+  λ (v : WBool) → refl
+
+def other-refuses : evidence Π (v : WBool) → {maySend skOther v ≡ wfalse : WBool} :=
+  λ (v : WBool) → refl
+
+def verify-v4 : evidence Π (saw : WBool) → Π (dns : WBool) → Π (ip : WBool) → Π (cn : WBool) → {verify hkV4 saw dns ip cn ≡ ofBool ip : Verdict} :=
+  λ (saw : WBool) → λ (dns : WBool) → λ (ip : WBool) → λ (cn : WBool) → refl
+
+def verify-v6 : evidence Π (saw : WBool) → Π (dns : WBool) → Π (ip : WBool) → Π (cn : WBool) → {verify hkV6 saw dns ip cn ≡ ofBool ip : Verdict} :=
+  λ (saw : WBool) → λ (dns : WBool) → λ (ip : WBool) → λ (cn : WBool) → refl
+
+def verify-bad : evidence Π (saw : WBool) → Π (dns : WBool) → Π (ip : WBool) → Π (cn : WBool) → {verify hkBad saw dns ip cn ≡ tvFail : Verdict} :=
+  λ (saw : WBool) → λ (dns : WBool) → λ (ip : WBool) → λ (cn : WBool) → refl
+
+def verify-dns-san : evidence Π (dns : WBool) → Π (ip : WBool) → Π (cn : WBool) → {verify hkDns wtrue dns ip cn ≡ ofBool dns : Verdict} :=
+  λ (dns : WBool) → λ (ip : WBool) → λ (cn : WBool) → refl
+
+def verify-dns-cn : evidence Π (dns : WBool) → Π (ip : WBool) → Π (cn : WBool) → {verify hkDns wfalse dns ip cn ≡ ofBool cn : Verdict} :=
+  λ (dns : WBool) → λ (ip : WBool) → λ (cn : WBool) → refl
+
+def dns-exact : evidence {dnsMatch b"Example.COM" b"example.com" ≡ wtrue : WBool} := refl
+
+def dns-exact-miss : evidence {dnsMatch b"example.com" b"example.org" ≡ wfalse : WBool} := refl
+
+def dns-wild : evidence {dnsMatch b"*.example.com" b"www.example.com" ≡ wtrue : WBool} := refl
+
+def dns-wild-apex : evidence {dnsMatch b"*.example.com" b"example.com" ≡ wfalse : WBool} := refl
+
+def dns-wild-deep : evidence {dnsMatch b"*.example.com" b"a.b.example.com" ≡ wfalse : WBool} := refl
+
+def dns-wild-dot : evidence {dnsMatch b"*.example.com." b"www.example.com" ≡ wtrue : WBool} := refl
+
+def dns-star-only : evidence {dnsMatch b"*" b"example.com" ≡ wfalse : WBool} := refl
+
+def dns-star-mid : evidence {dnsMatch b"a*.example.com" b"ab.example.com" ≡ wfalse : WBool} := refl
+
+def v4-ignores-cn : evidence {verify hkV4 wfalse wfalse wfalse wtrue ≡ tvFail : Verdict} := refl
+
+def v4-ip-hit : evidence {verify hkV4 wtrue wtrue wtrue wfalse ≡ tvOk : Verdict} := refl
+
+def dns-san-ignores-cn : evidence {verify hkDns wtrue wfalse wfalse wtrue ≡ tvFail : Verdict} := refl
+
+def dns-cn-only : evidence {verify hkDns wfalse wfalse wfalse wtrue ≡ tvOk : Verdict} := refl

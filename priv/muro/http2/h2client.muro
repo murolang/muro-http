@@ -1,0 +1,411 @@
+-- HTTP/2 client preface, stream ids, and retry disposition.
+--
+-- The framing and stream-state table stay in h2.muro. The host calls
+-- that book with roleClient (word 1) and skOdd (word 1) for a
+-- client-initiated stream. This book is what h2.muro does not decide:
+-- the bytes the client writes first (connection preface and the
+-- initial SETTINGS frame, ENABLE_PUSH 0), which stream ids the client
+-- may open, and the RFC 9113 section 8.7 retry disposition.
+--
+-- HPACK decoding and the header-block caps stay in hpack.muro and
+-- h2.muro. The host calls parseField, checkHeaderBlockDefault, and
+-- checkHeaderListDefault. maxHeaderList here is the same 65536 cap
+-- the client advertises as SETTINGS_MAX_HEADER_LIST_SIZE.
+--
+-- Retry disposition (RFC 9113 section 8.7). Three results:
+--   dispUnprocessed: the server guarantees it did not process the
+--     request. Safe to retry for any method, including a write.
+--     Reached only when no request byte of this stream hit the wire,
+--     or the peer sent REFUSED_STREAM, or the peer sent GOAWAY whose
+--     last_stream_id is strictly below this stream id, and (when any
+--     request byte was sent) no terminal response was received.
+--   dispIndeterminate: request bytes were sent and the stream was
+--     reset or the connection dropped without that guarantee. Retry
+--     only when the caller marks the request idempotent.
+--   dispProcessed: a terminal response arrived after request bytes
+--     were sent. Do not retry automatically.
+--
+-- zeroProcessing is that section 8.7 guarantee. disposition returns
+-- dispUnprocessed exactly when zeroProcessing is true
+-- (unprocessed-only-when-safe). A terminal response after a send is
+-- not zero processing, even if a GOAWAY or REFUSED_STREAM is also
+-- present: the server produced a response.
+
+data Wire : Type where
+  wpNone : Wire
+  wpSent : Wire
+
+data Goaway : Type where
+  gpNone : Goaway
+  gpBelow : Goaway
+  gpAtOrAbove : Goaway
+
+data Rst : Type where
+  rstNone : Rst
+  rstRefused : Rst
+  rstOther : Rst
+
+data Term : Type where
+  termNone : Term
+  termResponse : Term
+
+data Disposition : Type where
+  dispUnprocessed : Disposition
+  dispIndeterminate : Disposition
+  dispProcessed : Disposition
+
+data Retry : Type where
+  retryAny : Retry
+  retryIdempotent : Retry
+  retryNever : Retry
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wfalse
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def isNil : run Π (+ a : U64) → WBool :=
+  λ (+ a : U64) → eqi a (toU64 0)
+
+def eqb : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wnot b
+
+def byteAt : run Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U8)
+      | wsome b => b
+      | wnone => toU8 0
+
+-- Role and stream-id class words. These match h2.muro's constructor
+-- order: roleServer 0, roleClient 1, skNil 0, skOdd 1, skEven 2.
+-- The host passes them to h2_faultKind and h2_nextKind.
+
+def roleClientWord : run U64 := toU64 1
+def sidNilWord : run U64 := toU64 0
+def sidOddWord : run U64 := toU64 1
+def sidEvenWord : run U64 := toU64 2
+
+-- RFC 9113 section 7 wire codes used by the retry decision.
+def codeRefused : run U64 := toU64 7
+def codeInternal : run U64 := toU64 2
+def codeCancel : run U64 := toU64 8
+
+def maxHeaderList : run U64 := toU64 65536
+def maxHeaderBlock : run U64 := toU64 65536
+def maxConcurrent : run U64 := toU64 100
+def headerTableSize : run U64 := toU64 4096
+def initialWindow : run U64 := toU64 65535
+def maxFrameSize : run U64 := toU64 16384
+
+-- Connection preface the client writes (RFC 9113 section 3.4).
+def prefaceLen : run U64 := toU64 24
+
+def clientPreface : run Slice := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+-- Initial SETTINGS frame: HEADER_TABLE_SIZE 4096, ENABLE_PUSH 0,
+-- MAX_CONCURRENT_STREAMS 100, INITIAL_WINDOW_SIZE 65535,
+-- MAX_FRAME_SIZE 16384, MAX_HEADER_LIST_SIZE 65536.
+-- 9 octet header plus 6 parameters of 6 octets.
+def settingsLen : run U64 := toU64 45
+
+def settingsFrame : run Slice :=
+  b"\x00\x00\x24\x04\x00\x00\x00\x00\x00\x00\x01\x00\x00\x10\x00\x00\x02\x00\x00\x00\x00\x00\x03\x00\x00\x00\x64\x00\x04\x00\x00\xff\xff\x00\x05\x00\x00\x40\x00\x00\x06\x00\x01\x00\x00"
+
+def settingsOctet : run Π (+ i : U64) → U8 :=
+  λ (+ i : U64) → byteAt settingsFrame i
+
+-- Client-initiated stream ids are odd and in 1 .. 2^31-1.
+def sidLimit : run U64 := toU64 2147483647
+
+def clientSidOk : run Π (+ sid : U64) → WBool :=
+  λ (+ sid : U64) →
+    wand (wnot (isNil sid))
+      (wand (lei sid sidLimit) (wnot (isNil (andi sid (toU64 1)))))
+
+-- Next id after cur. 0 starts at 1. An id that is not a client id
+-- yields 0 (do not send). The successor of 2^31-1 is 0: the space is
+-- exhausted. addi does not wrap: 2147483647 + 2 = 2147483649.
+def nextClientSid : run Π (+ cur : U64) → U64 :=
+  λ (+ cur : U64) →
+    match (isNil cur) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (clientSidOk cur) motive (λ _ → U64)
+            | wtrue =>
+                (match (lei (addi cur (toU64 2)) sidLimit) motive (λ _ → U64)
+                  | wtrue => addi cur (toU64 2)
+                  | wfalse => toU64 0)
+            | wfalse => toU64 0)
+
+def isNoBytes : run Π (+ w : Wire) → WBool :=
+  λ (+ w : Wire) →
+    match w motive (λ _ → WBool)
+      | wpNone => wtrue
+      | wpSent => wfalse
+
+def isBelow : run Π (+ g : Goaway) → WBool :=
+  λ (+ g : Goaway) →
+    match g motive (λ _ → WBool)
+      | gpNone => wfalse
+      | gpBelow => wtrue
+      | gpAtOrAbove => wfalse
+
+def isRefused : run Π (+ r : Rst) → WBool :=
+  λ (+ r : Rst) →
+    match r motive (λ _ → WBool)
+      | rstNone => wfalse
+      | rstRefused => wtrue
+      | rstOther => wfalse
+
+def isTerminal : run Π (+ t : Term) → WBool :=
+  λ (+ t : Term) →
+    match t motive (λ _ → WBool)
+      | termNone => wfalse
+      | termResponse => wtrue
+
+-- RFC 9113 section 8.7: zero server-side processing of this request.
+-- No request byte was written, or (no terminal response, and the peer
+-- refused the stream or acknowledged a lower last_stream_id).
+def zeroProcessing : run Π (+ w : Wire) → Π (+ g : Goaway) → Π (+ r : Rst) → Π (+ t : Term) → WBool :=
+  λ (+ w : Wire) → λ (+ g : Goaway) → λ (+ r : Rst) → λ (+ t : Term) →
+    match w motive (λ _ → WBool)
+      | wpNone => wtrue
+      | wpSent => wand (wnot (isTerminal t)) (wor (isRefused r) (isBelow g))
+
+def dispFrom : run Π (+ z : WBool) → Π (+ t : Term) → Disposition :=
+  λ (+ z : WBool) → λ (+ t : Term) →
+    match z motive (λ _ → Disposition)
+      | wtrue => dispUnprocessed
+      | wfalse =>
+          (match (isTerminal t) motive (λ _ → Disposition)
+            | wtrue => dispProcessed
+            | wfalse => dispIndeterminate)
+
+def disposition : run Π (+ w : Wire) → Π (+ g : Goaway) → Π (+ r : Rst) → Π (+ t : Term) → Disposition :=
+  λ (+ w : Wire) → λ (+ g : Goaway) → λ (+ r : Rst) → λ (+ t : Term) →
+    dispFrom (zeroProcessing w g r t) t
+
+def isUnprocessed : run Π (+ d : Disposition) → WBool :=
+  λ (+ d : Disposition) →
+    match d motive (λ _ → WBool)
+      | dispUnprocessed => wtrue
+      | dispIndeterminate => wfalse
+      | dispProcessed => wfalse
+
+def isIndeterminate : run Π (+ d : Disposition) → WBool :=
+  λ (+ d : Disposition) →
+    match d motive (λ _ → WBool)
+      | dispUnprocessed => wfalse
+      | dispIndeterminate => wtrue
+      | dispProcessed => wfalse
+
+def isProcessed : run Π (+ d : Disposition) → WBool :=
+  λ (+ d : Disposition) →
+    match d motive (λ _ → WBool)
+      | dispUnprocessed => wfalse
+      | dispIndeterminate => wfalse
+      | dispProcessed => wtrue
+
+def retryOf : run Π (+ d : Disposition) → Retry :=
+  λ (+ d : Disposition) →
+    match d motive (λ _ → Retry)
+      | dispUnprocessed => retryAny
+      | dispIndeterminate => retryIdempotent
+      | dispProcessed => retryNever
+
+-- idem is the caller's mark. retryAny ignores it. retryNever ignores it.
+def retryAllows : run Π (+ k : Retry) → Π (+ idem : WBool) → WBool :=
+  λ (+ k : Retry) → λ (+ idem : WBool) →
+    match k motive (λ _ → WBool)
+      | retryAny => wtrue
+      | retryIdempotent => idem
+      | retryNever => wfalse
+
+def rstKindOf : run Π (+ present : WBool) → Π (+ code : U64) → Rst :=
+  λ (+ present : WBool) → λ (+ code : U64) →
+    match present motive (λ _ → Rst)
+      | wtrue =>
+          (match (same code codeRefused) motive (λ _ → Rst)
+            | wtrue => rstRefused
+            | wfalse => rstOther)
+      | wfalse => rstNone
+
+-- has is 1 when a GOAWAY was received. Below means last_stream_id
+-- < stream id (this stream was not processed). Equal or greater does
+-- not prove that.
+def goawayOf : run Π (+ has : WBool) → Π (+ lastId : U64) → Π (+ sid : U64) → Goaway :=
+  λ (+ has : WBool) → λ (+ lastId : U64) → λ (+ sid : U64) →
+    match has motive (λ _ → Goaway)
+      | wtrue =>
+          (match (lti lastId sid) motive (λ _ → Goaway)
+            | wtrue => gpBelow
+            | wfalse => gpAtOrAbove)
+      | wfalse => gpNone
+
+-- Wire-level entry the host calls. present/code describe RST_STREAM
+-- (present false means no RST). has/lastId describe GOAWAY.
+def dispositionOf : run Π (+ w : Wire) → Π (+ lastId : U64) → Π (+ sid : U64) → Π (+ hasGoaway : WBool) → Π (+ rstCode : U64) → Π (+ rstPresent : WBool) → Π (+ t : Term) → Disposition :=
+  λ (+ w : Wire) → λ (+ lastId : U64) → λ (+ sid : U64) → λ (+ hasGoaway : WBool) → λ (+ rstCode : U64) → λ (+ rstPresent : WBool) → λ (+ t : Term) →
+    disposition w (goawayOf hasGoaway lastId sid) (rstKindOf rstPresent rstCode) t
+
+def retryOfWire : run Π (+ w : Wire) → Π (+ lastId : U64) → Π (+ sid : U64) → Π (+ hasGoaway : WBool) → Π (+ rstCode : U64) → Π (+ rstPresent : WBool) → Π (+ t : Term) → Retry :=
+  λ (+ w : Wire) → λ (+ lastId : U64) → λ (+ sid : U64) → λ (+ hasGoaway : WBool) → λ (+ rstCode : U64) → λ (+ rstPresent : WBool) → λ (+ t : Term) →
+    retryOf (dispositionOf w lastId sid hasGoaway rstCode rstPresent t)
+
+-- Evidence.
+
+def unprocessed-of-flag : evidence Π (z : WBool) → Π (t : Term) → {eqb (isUnprocessed (dispFrom z t)) z ≡ wtrue : WBool} :=
+  λ (z : WBool) → λ (t : Term) →
+    match z motive (λ (z1 : WBool) → {eqb (isUnprocessed (dispFrom z1 t)) z1 ≡ wtrue : WBool})
+      | wtrue =>
+          (match t motive (λ (t1 : Term) → {eqb (isUnprocessed (dispFrom wtrue t1)) wtrue ≡ wtrue : WBool})
+            | termNone => refl
+            | termResponse => refl)
+      | wfalse =>
+          (match t motive (λ (t1 : Term) → {eqb (isUnprocessed (dispFrom wfalse t1)) wfalse ≡ wtrue : WBool})
+            | termNone => refl
+            | termResponse => refl)
+
+-- Unprocessed is reached exactly when section 8.7 says the server did
+-- not process the request. The flag is zeroProcessing, not a comment.
+def unprocessed-only-when-safe : evidence Π (w : Wire) → Π (g : Goaway) → Π (r : Rst) → Π (t : Term) → {eqb (isUnprocessed (disposition w g r t)) (zeroProcessing w g r t) ≡ wtrue : WBool} :=
+  λ (w : Wire) → λ (g : Goaway) → λ (r : Rst) → λ (t : Term) →
+    unprocessed-of-flag (zeroProcessing w g r t) t
+
+def flag-true-unprocessed : evidence Π (t : Term) → {dispFrom wtrue t ≡ dispUnprocessed : Disposition} :=
+  λ (t : Term) →
+    match t motive (λ (t1 : Term) → {dispFrom wtrue t1 ≡ dispUnprocessed : Disposition})
+      | termNone => refl
+      | termResponse => refl
+
+def flag-false-terminal-processed : evidence {dispFrom wfalse termResponse ≡ dispProcessed : Disposition} := refl
+
+def flag-false-open-indeterminate : evidence {dispFrom wfalse termNone ≡ dispIndeterminate : Disposition} := refl
+
+def no-bytes-is-safe : evidence Π (g : Goaway) → Π (r : Rst) → Π (t : Term) → {zeroProcessing wpNone g r t ≡ wtrue : WBool} :=
+  λ (g : Goaway) → λ (r : Rst) → λ (t : Term) → refl
+
+def sent-terminal-not-safe : evidence Π (g : Goaway) → Π (r : Rst) → {zeroProcessing wpSent g r termResponse ≡ wfalse : WBool} :=
+  λ (g : Goaway) → λ (r : Rst) → refl
+
+def sent-refused-safe : evidence Π (g : Goaway) → {zeroProcessing wpSent g rstRefused termNone ≡ wtrue : WBool} :=
+  λ (g : Goaway) → refl
+
+def sent-below-safe : evidence Π (r : Rst) → {zeroProcessing wpSent gpBelow r termNone ≡ wtrue : WBool} :=
+  λ (r : Rst) →
+    match r motive (λ (r1 : Rst) → {zeroProcessing wpSent gpBelow r1 termNone ≡ wtrue : WBool})
+      | rstNone => refl
+      | rstRefused => refl
+      | rstOther => refl
+
+def sent-no-proof-not-safe : evidence {zeroProcessing wpSent gpNone rstOther termNone ≡ wfalse : WBool} := refl
+
+def sent-goaway-at-not-safe : evidence {zeroProcessing wpSent gpAtOrAbove rstNone termNone ≡ wfalse : WBool} := refl
+
+def retry-unprocessed : evidence {retryOf dispUnprocessed ≡ retryAny : Retry} := refl
+def retry-indeterminate : evidence {retryOf dispIndeterminate ≡ retryIdempotent : Retry} := refl
+def retry-processed : evidence {retryOf dispProcessed ≡ retryNever : Retry} := refl
+
+def allow-any : evidence Π (id : WBool) → {retryAllows retryAny id ≡ wtrue : WBool} :=
+  λ (id : WBool) → refl
+
+def allow-idem : evidence Π (id : WBool) → {retryAllows retryIdempotent id ≡ id : WBool} :=
+  λ (id : WBool) → refl
+
+def allow-never : evidence Π (id : WBool) → {retryAllows retryNever id ≡ wfalse : WBool} :=
+  λ (id : WBool) → refl
+
+def no-bytes-unprocessed : evidence Π (g : Goaway) → Π (r : Rst) → Π (t : Term) → {disposition wpNone g r t ≡ dispUnprocessed : Disposition} :=
+  λ (g : Goaway) → λ (r : Rst) → λ (t : Term) → refl
+
+def sent-terminal-processed : evidence Π (g : Goaway) → Π (r : Rst) → {disposition wpSent g r termResponse ≡ dispProcessed : Disposition} :=
+  λ (g : Goaway) → λ (r : Rst) → refl
+
+def preface-len : evidence {sliceLen clientPreface ≡ prefaceLen : U64} := refl
+
+def preface-match : evidence {sliceEq clientPreface b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ≡ wtrue : WBool} := refl
+
+def settings-len : evidence {sliceLen settingsFrame ≡ settingsLen : U64} := refl
+
+def settings-type : evidence {byteAt settingsFrame (toU64 3) ≡ toU8 4 : U8} := refl
+
+def settings-enable-push-id : evidence {byteAt settingsFrame (toU64 16) ≡ toU8 2 : U8} := refl
+
+def settings-enable-push-off : evidence {byteAt settingsFrame (toU64 20) ≡ toU8 0 : U8} := refl
+
+def sid-zero-next : evidence {nextClientSid (toU64 0) ≡ toU64 1 : U64} := refl
+
+def sid-one-ok : evidence {clientSidOk (toU64 1) ≡ wtrue : WBool} := refl
+
+def sid-two-bad : evidence {clientSidOk (toU64 2) ≡ wfalse : WBool} := refl
+
+def sid-zero-bad : evidence {clientSidOk (toU64 0) ≡ wfalse : WBool} := refl
+
+def sid-one-next : evidence {nextClientSid (toU64 1) ≡ toU64 3 : U64} := refl
+
+def sid-even-next : evidence {nextClientSid (toU64 2) ≡ toU64 0 : U64} := refl
+
+def sid-max-odd : evidence {clientSidOk (toU64 2147483647) ≡ wtrue : WBool} := refl
+
+def sid-max-next : evidence {nextClientSid (toU64 2147483647) ≡ toU64 0 : U64} := refl
+
+def sid-over-bad : evidence {clientSidOk (toU64 2147483649) ≡ wfalse : WBool} := refl
+
+-- REFUSED_STREAM after a send, no terminal response: unprocessed.
+def wire-refused : evidence {dispositionOf wpSent (toU64 0) (toU64 1) wfalse (toU64 7) wtrue termNone ≡ dispUnprocessed : Disposition} := refl
+
+def wire-refused-retry : evidence {retryOfWire wpSent (toU64 0) (toU64 1) wfalse (toU64 7) wtrue termNone ≡ retryAny : Retry} := refl
+
+-- GOAWAY last_stream_id < stream id.
+def wire-goaway-below : evidence {dispositionOf wpSent (toU64 1) (toU64 3) wtrue (toU64 0) wfalse termNone ≡ dispUnprocessed : Disposition} := refl
+
+def wire-goaway-below-retry : evidence {retryOfWire wpSent (toU64 1) (toU64 3) wtrue (toU64 0) wfalse termNone ≡ retryAny : Retry} := refl
+
+-- GOAWAY last_stream_id >= stream id, no terminal response.
+def wire-goaway-at : evidence {dispositionOf wpSent (toU64 3) (toU64 3) wtrue (toU64 0) wfalse termNone ≡ dispIndeterminate : Disposition} := refl
+
+def wire-goaway-above : evidence {dispositionOf wpSent (toU64 5) (toU64 3) wtrue (toU64 0) wfalse termNone ≡ dispIndeterminate : Disposition} := refl
+
+def wire-goaway-at-retry : evidence {retryOfWire wpSent (toU64 3) (toU64 3) wtrue (toU64 0) wfalse termNone ≡ retryIdempotent : Retry} := refl
+
+-- RST_STREAM INTERNAL_ERROR or CANCEL after a send.
+def wire-internal : evidence {dispositionOf wpSent (toU64 0) (toU64 1) wfalse (toU64 2) wtrue termNone ≡ dispIndeterminate : Disposition} := refl
+
+def wire-cancel : evidence {dispositionOf wpSent (toU64 0) (toU64 1) wfalse (toU64 8) wtrue termNone ≡ dispIndeterminate : Disposition} := refl
+
+def wire-internal-retry : evidence {retryOfWire wpSent (toU64 0) (toU64 1) wfalse (toU64 2) wtrue termNone ≡ retryIdempotent : Retry} := refl
+
+-- Nothing of this request was written. A later error is still unprocessed.
+def wire-unsent : evidence {dispositionOf wpNone (toU64 9) (toU64 1) wtrue (toU64 2) wtrue termResponse ≡ dispUnprocessed : Disposition} := refl
+
+def wire-unsent-retry : evidence {retryAllows (retryOfWire wpNone (toU64 0) (toU64 1) wfalse (toU64 0) wfalse termNone) wfalse ≡ wtrue : WBool} := refl
+
+-- A terminal response after a send is not retried, even with REFUSED_STREAM.
+def wire-terminal : evidence {dispositionOf wpSent (toU64 1) (toU64 3) wtrue (toU64 7) wtrue termResponse ≡ dispProcessed : Disposition} := refl
+
+def wire-terminal-retry : evidence {retryAllows (retryOfWire wpSent (toU64 0) (toU64 1) wfalse (toU64 0) wfalse termResponse) wtrue ≡ wfalse : WBool} := refl
+
+def wire-drop : evidence {dispositionOf wpSent (toU64 0) (toU64 1) wfalse (toU64 0) wfalse termNone ≡ dispIndeterminate : Disposition} := refl
+
+def idem-blocks-indeterminate : evidence {retryAllows retryIdempotent wfalse ≡ wfalse : WBool} := refl
+
+def idem-allows-indeterminate : evidence {retryAllows retryIdempotent wtrue ≡ wtrue : WBool} := refl

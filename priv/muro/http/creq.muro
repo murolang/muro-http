@@ -1,0 +1,453 @@
+-- HTTP/1.1 client request checks (RFC 9112 section 3, RFC 9110
+-- sections 5.5, 5.6, 9).
+--
+-- The host owns the socket buffer. This book accepts or rejects each
+-- piece before the host writes it, so a caller cannot put a space, a
+-- CR, or an LF into the request line or a header. Content-Length is
+-- the decimal of the body length the host already holds, never a
+-- caller string. Response framing is response.muro: respKindWord is
+-- the ReqKind tag that book expects (0 normal, 1 HEAD, 2 CONNECT).
+
+data TargetKind : Type where
+  tkOrigin : TargetKind
+  tkAbsolute : TargetKind
+  tkAuthority : TargetKind
+  tkAsterisk : TargetKind
+
+data BodyPlan : Type where
+  bpNone : BodyPlan
+  bpLength : BodyPlan
+  bpReject : BodyPlan
+
+data Meth : Type where
+  methGet : Meth
+  methHead : Meth
+  methPost : Meth
+  methPut : Meth
+  methPatch : Meth
+  methDelete : Meth
+  methOptions : Meth
+  methConnect : Meth
+  methOther : Meth
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wfalse
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def isNil : run Π (+ a : U64) → WBool :=
+  λ (+ a : U64) → eqi a (toU64 0)
+
+def u8In : run Π (+ b : U8) → Π (+ lo : U8) → Π (+ hi : U8) → WBool :=
+  λ (+ b : U8) → λ (+ lo : U8) → λ (+ hi : U8) → wand (lei lo b) (lei b hi)
+
+def byteAt : run Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U8)
+      | wsome b => b
+      | wnone => toU8 0
+
+def isDigit : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → u8In b (toU8 48) (toU8 57)
+
+def isAlpha : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (u8In b (toU8 65) (toU8 90)) (u8In b (toU8 97) (toU8 122))
+
+def lower : run Π (+ b : U8) → U8 :=
+  λ (+ b : U8) →
+    match (u8In b (toU8 65) (toU8 90)) motive (λ _ → U8)
+      | wtrue => addi b (toU8 32)
+      | wfalse => b
+
+def isCtl : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (eqi b (toU8 127)) (lti b (toU8 32))
+
+def isValOct : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (wnot (isCtl b)) (eqi b (toU8 9))
+
+def isMark : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) →
+    wor (eqi b (toU8 33))
+      (wor (eqi b (toU8 35))
+        (wor (eqi b (toU8 36))
+          (wor (eqi b (toU8 37))
+            (wor (eqi b (toU8 38))
+              (wor (eqi b (toU8 39))
+                (wor (eqi b (toU8 42))
+                  (wor (eqi b (toU8 43))
+                    (wor (eqi b (toU8 45))
+                      (wor (eqi b (toU8 46))
+                        (wor (eqi b (toU8 94))
+                          (wor (eqi b (toU8 95))
+                            (wor (eqi b (toU8 96))
+                              (wor (eqi b (toU8 124))
+                                (eqi b (toU8 126)))))))))))))))
+
+def isTchar : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (wor (isAlpha b) (isDigit b)) (isMark b)
+
+def stopBit : run U64 := toU64 9223372036854775808
+
+def clsStep : run Π (+ ok : WBool) → Π (+ acc : U64) → U64 :=
+  λ (+ ok : WBool) → λ (+ acc : U64) →
+    match (isNil (andi acc stopBit)) motive (λ _ → U64)
+      | wtrue =>
+          (match ok motive (λ _ → U64)
+            | wtrue => addi acc (toU64 1)
+            | wfalse => ori acc stopBit)
+      | wfalse => acc
+
+def octetOk : run Π (+ kind : U64) → Π (+ b : U8) → WBool :=
+  λ (+ kind : U64) → λ (+ b : U8) →
+    match (same kind (toU64 1)) motive (λ _ → WBool)
+      | wtrue => isTchar b
+      | wfalse =>
+          (match (same kind (toU64 2)) motive (λ _ → WBool)
+            | wtrue => isValOct b
+            | wfalse =>
+                (match (same kind (toU64 3)) motive (λ _ → WBool)
+                  | wtrue => wand (wnot (isCtl b)) (wnot (eqi b (toU8 32)))
+                  | wfalse => wfalse))
+
+def allWhere : run Π (+ s : Slice) → Π (+ kind : U64) → WBool :=
+  λ (+ s : Slice) → λ (+ kind : U64) →
+    same
+      (andi
+        (sliceFold U64 (toU64 0)
+          (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) →
+            clsStep (octetOk kind b) acc)
+          s)
+        (noti stopBit))
+      (sliceLen s)
+
+def nameEqStep : run Π (s : Slice) → Π (w : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (s : Slice) → λ (w : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ acc : U64) →
+    match (isNil acc) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi (lower b) (lower (byteAt w (subi (sliceLen s) (addi (sliceLen r) (toU64 1)))))) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+      | wfalse => acc
+
+def nameEq : run Π (+ s : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ w : Slice) →
+    match (same (sliceLen s) (sliceLen w)) motive (λ _ → WBool)
+      | wtrue =>
+          isNil
+            (sliceFold U64 (toU64 0)
+              (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → nameEqStep s w b r acc)
+              s)
+      | wfalse => wfalse
+
+def maxMethod : run U64 := toU64 64
+def maxTarget : run U64 := toU64 8192
+def maxName : run U64 := toU64 256
+def maxValue : run U64 := toU64 8192
+
+def methodOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand (wand (wnot (isNil (sliceLen s))) (lei (sliceLen s) maxMethod))
+      (allWhere s (toU64 1))
+
+def methOf : run Π (+ s : Slice) → Meth :=
+  λ (+ s : Slice) →
+    match (sliceEq s b"GET") motive (λ _ → Meth)
+      | wtrue => methGet
+      | wfalse =>
+          (match (sliceEq s b"HEAD") motive (λ _ → Meth)
+            | wtrue => methHead
+            | wfalse =>
+                (match (sliceEq s b"POST") motive (λ _ → Meth)
+                  | wtrue => methPost
+                  | wfalse =>
+                      (match (sliceEq s b"PUT") motive (λ _ → Meth)
+                        | wtrue => methPut
+                        | wfalse =>
+                            (match (sliceEq s b"PATCH") motive (λ _ → Meth)
+                              | wtrue => methPatch
+                              | wfalse =>
+                                  (match (sliceEq s b"DELETE") motive (λ _ → Meth)
+                                    | wtrue => methDelete
+                                    | wfalse =>
+                                        (match (sliceEq s b"OPTIONS") motive (λ _ → Meth)
+                                          | wtrue => methOptions
+                                          | wfalse =>
+                                              (match (sliceEq s b"CONNECT") motive (λ _ → Meth)
+                                                | wtrue => methConnect
+                                                | wfalse => methOther)))))))
+
+def methWord : run Π (+ m : Meth) → U64 :=
+  λ (+ m : Meth) →
+    match m motive (λ _ → U64)
+      | methGet => toU64 0
+      | methHead => toU64 1
+      | methPost => toU64 2
+      | methPut => toU64 3
+      | methPatch => toU64 4
+      | methDelete => toU64 5
+      | methOptions => toU64 6
+      | methConnect => toU64 7
+      | methOther => toU64 8
+
+-- ReqKind tag for response.muro: 0 normal, 1 HEAD, 2 CONNECT.
+def respKindWord : run Π (+ m : Meth) → U64 :=
+  λ (+ m : Meth) →
+    match m motive (λ _ → U64)
+      | methGet => toU64 0
+      | methHead => toU64 1
+      | methPost => toU64 0
+      | methPut => toU64 0
+      | methPatch => toU64 0
+      | methDelete => toU64 0
+      | methOptions => toU64 0
+      | methConnect => toU64 2
+      | methOther => toU64 0
+
+def hasByte : run Π (+ s : Slice) → Π (+ want : U8) → WBool :=
+  λ (+ s : Slice) → λ (+ want : U8) →
+    lti (sliceLen (sliceUntil s want)) (sliceLen s)
+
+def starts : run Π (+ s : Slice) → Π (+ p : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ p : Slice) →
+    match (lei (sliceLen p) (sliceLen s)) motive (λ _ → WBool)
+      | wtrue => sliceEq (slice s (toU64 0) (sliceLen p)) p
+      | wfalse => wfalse
+
+def originOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand
+      (wand (wnot (isNil (sliceLen s))) (lei (sliceLen s) maxTarget))
+      (wand (eqi (byteAt s (toU64 0)) (toU8 47))
+        (wand (allWhere s (toU64 3))
+          (wand (wnot (hasByte s (toU8 35)))
+            (wnot (hasByte s (toU8 92))))))
+
+def asteriskOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) → sliceEq s b"*"
+
+-- authority-form host:port. No userinfo, no slash, no space.
+def authorityOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand (lei (sliceLen s) maxTarget)
+      (wand (hasByte s (toU8 58))
+        (wand (wnot (hasByte s (toU8 47)))
+          (wand (wnot (hasByte s (toU8 64)))
+            (wand (wnot (hasByte s (toU8 92)))
+              (allWhere s (toU64 3))))))
+
+def absoluteOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand (lei (sliceLen s) maxTarget)
+      (wand (wor (starts s b"http://") (starts s b"https://"))
+        (wand (wnot (hasByte s (toU8 64)))
+          (wand (wnot (hasByte s (toU8 92)))
+            (wand (wnot (hasByte s (toU8 35)))
+              (allWhere s (toU64 3))))))
+
+def targetOk : run Π (+ k : TargetKind) → Π (+ s : Slice) → WBool :=
+  λ (+ k : TargetKind) → λ (+ s : Slice) →
+    match k motive (λ _ → WBool)
+      | tkOrigin => originOk s
+      | tkAbsolute => absoluteOk s
+      | tkAuthority => authorityOk s
+      | tkAsterisk => asteriskOk s
+
+def headerNameOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand (wand (wnot (isNil (sliceLen s))) (lei (sliceLen s) maxName))
+      (allWhere s (toU64 1))
+
+def headerValueOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand (lei (sliceLen s) maxValue) (allWhere s (toU64 2))
+
+def reservedHeader : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wor (nameEq s b"host")
+      (wor (nameEq s b"content-length")
+        (wor (nameEq s b"transfer-encoding")
+          (wor (nameEq s b"connection")
+            (wor (nameEq s b"keep-alive")
+              (wor (nameEq s b"upgrade")
+                (wor (nameEq s b"te")
+                  (wor (nameEq s b"trailer")
+                    (nameEq s b"proxy-connection"))))))))
+
+def callerHeaderOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) → wand (headerNameOk s) (wnot (reservedHeader s))
+
+def bodyPlan : run Π (+ hasBody : WBool) → Π (+ sawTe : WBool) → Π (+ sawCl : WBool) → Π (+ sawConn : WBool) → BodyPlan :=
+  λ (+ hasBody : WBool) → λ (+ sawTe : WBool) → λ (+ sawCl : WBool) → λ (+ sawConn : WBool) →
+    match (wor sawTe (wor sawCl sawConn)) motive (λ _ → BodyPlan)
+      | wtrue => bpReject
+      | wfalse =>
+          (match hasBody motive (λ _ → BodyPlan)
+            | wtrue => bpLength
+            | wfalse => bpNone)
+
+def pow10 : run Π (+ d : U64) → U64 :=
+  λ (+ d : U64) →
+    match (same d (toU64 0)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse => (match (same d (toU64 1)) motive (λ _ → U64)
+      | wtrue => toU64 10
+      | wfalse => (match (same d (toU64 2)) motive (λ _ → U64)
+      | wtrue => toU64 100
+      | wfalse => (match (same d (toU64 3)) motive (λ _ → U64)
+      | wtrue => toU64 1000
+      | wfalse => (match (same d (toU64 4)) motive (λ _ → U64)
+      | wtrue => toU64 10000
+      | wfalse => (match (same d (toU64 5)) motive (λ _ → U64)
+      | wtrue => toU64 100000
+      | wfalse => (match (same d (toU64 6)) motive (λ _ → U64)
+      | wtrue => toU64 1000000
+      | wfalse => (match (same d (toU64 7)) motive (λ _ → U64)
+      | wtrue => toU64 10000000
+      | wfalse => (match (same d (toU64 8)) motive (λ _ → U64)
+      | wtrue => toU64 100000000
+      | wfalse => (match (same d (toU64 9)) motive (λ _ → U64)
+      | wtrue => toU64 1000000000
+      | wfalse => (match (same d (toU64 10)) motive (λ _ → U64)
+      | wtrue => toU64 10000000000
+      | wfalse => (match (same d (toU64 11)) motive (λ _ → U64)
+      | wtrue => toU64 100000000000
+      | wfalse => (match (same d (toU64 12)) motive (λ _ → U64)
+      | wtrue => toU64 1000000000000
+      | wfalse => (match (same d (toU64 13)) motive (λ _ → U64)
+      | wtrue => toU64 10000000000000
+      | wfalse => (match (same d (toU64 14)) motive (λ _ → U64)
+      | wtrue => toU64 100000000000000
+      | wfalse => (match (same d (toU64 15)) motive (λ _ → U64)
+      | wtrue => toU64 1000000000000000
+      | wfalse => (match (same d (toU64 16)) motive (λ _ → U64)
+      | wtrue => toU64 10000000000000000
+      | wfalse => (match (same d (toU64 17)) motive (λ _ → U64)
+      | wtrue => toU64 100000000000000000
+      | wfalse => (match (same d (toU64 18)) motive (λ _ → U64)
+      | wtrue => toU64 1000000000000000000
+      | wfalse => toU64 10000000000000000000))))))))))))))))))
+
+def quot : run Π (+ x : U64) → Π (+ k : U64) → U64 :=
+  λ (+ x : U64) → λ (+ k : U64) →
+    match (divi x k) motive (λ _ → U64)
+      | wsome q => q
+      | wnone => toU64 0
+
+def remw : run Π (+ x : U64) → Π (+ k : U64) → U64 :=
+  λ (+ x : U64) → λ (+ k : U64) →
+    match (remi x k) motive (λ _ → U64)
+      | wsome r => r
+      | wnone => toU64 0
+
+def clWidth : run Π (+ n : U64) → U64 :=
+  λ (+ n : U64) →
+    match (lti n (toU64 10)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse => (match (lti n (toU64 100)) motive (λ _ → U64)
+      | wtrue => toU64 2
+      | wfalse => (match (lti n (toU64 1000)) motive (λ _ → U64)
+      | wtrue => toU64 3
+      | wfalse => (match (lti n (toU64 10000)) motive (λ _ → U64)
+      | wtrue => toU64 4
+      | wfalse => (match (lti n (toU64 100000)) motive (λ _ → U64)
+      | wtrue => toU64 5
+      | wfalse => (match (lti n (toU64 1000000)) motive (λ _ → U64)
+      | wtrue => toU64 6
+      | wfalse => (match (lti n (toU64 10000000)) motive (λ _ → U64)
+      | wtrue => toU64 7
+      | wfalse => (match (lti n (toU64 100000000)) motive (λ _ → U64)
+      | wtrue => toU64 8
+      | wfalse => (match (lti n (toU64 1000000000)) motive (λ _ → U64)
+      | wtrue => toU64 9
+      | wfalse => (match (lti n (toU64 10000000000)) motive (λ _ → U64)
+      | wtrue => toU64 10
+      | wfalse => (match (lti n (toU64 100000000000)) motive (λ _ → U64)
+      | wtrue => toU64 11
+      | wfalse => (match (lti n (toU64 1000000000000)) motive (λ _ → U64)
+      | wtrue => toU64 12
+      | wfalse => (match (lti n (toU64 10000000000000)) motive (λ _ → U64)
+      | wtrue => toU64 13
+      | wfalse => (match (lti n (toU64 100000000000000)) motive (λ _ → U64)
+      | wtrue => toU64 14
+      | wfalse => (match (lti n (toU64 1000000000000000)) motive (λ _ → U64)
+      | wtrue => toU64 15
+      | wfalse => (match (lti n (toU64 10000000000000000)) motive (λ _ → U64)
+      | wtrue => toU64 16
+      | wfalse => (match (lti n (toU64 100000000000000000)) motive (λ _ → U64)
+      | wtrue => toU64 17
+      | wfalse => (match (lti n (toU64 1000000000000000000)) motive (λ _ → U64)
+      | wtrue => toU64 18
+      | wfalse => (match (lti n (toU64 10000000000000000000)) motive (λ _ → U64)
+      | wtrue => toU64 19
+      | wfalse => toU64 20))))))))))))))))))
+
+-- Digit i from the left of the decimal form of n, as an ASCII byte.
+-- i past the width is '0'.
+def clDigit : run Π (+ n : U64) → Π (+ i : U64) → U8 :=
+  λ (+ n : U64) → λ (+ i : U64) →
+    match (lti i (clWidth n)) motive (λ _ → U8)
+      | wtrue =>
+          asU8 (addi (toU64 48) (remw (quot n (pow10 (subi (subi (clWidth n) i) (toU64 1)))) (toU64 10)))
+      | wfalse => toU8 48
+
+def method-get : evidence {methodOk b"GET" ≡ wtrue : WBool} := refl
+def method-empty : evidence {methodOk b"" ≡ wfalse : WBool} := refl
+def method-space : evidence {methodOk b"G ET" ≡ wfalse : WBool} := refl
+def method-cr : evidence {methodOk b"GET\r" ≡ wfalse : WBool} := refl
+def method-lf : evidence {methodOk b"GET\n" ≡ wfalse : WBool} := refl
+def method-lower : evidence {methOf b"get" ≡ methOther : Meth} := refl
+def method-post : evidence {methOf b"POST" ≡ methPost : Meth} := refl
+def method-head-kind : evidence {respKindWord methHead ≡ toU64 1 : U64} := refl
+def method-connect-kind : evidence {respKindWord methConnect ≡ toU64 2 : U64} := refl
+def method-get-kind : evidence {respKindWord methGet ≡ toU64 0 : U64} := refl
+
+def target-origin : evidence {targetOk tkOrigin b"/a/b?x=1" ≡ wtrue : WBool} := refl
+def target-star : evidence {targetOk tkAsterisk b"*" ≡ wtrue : WBool} := refl
+def target-star-path : evidence {targetOk tkOrigin b"*" ≡ wfalse : WBool} := refl
+def target-space : evidence {targetOk tkOrigin b"/a b" ≡ wfalse : WBool} := refl
+def target-cr : evidence {targetOk tkOrigin b"/\r" ≡ wfalse : WBool} := refl
+def target-lf : evidence {targetOk tkOrigin b"/\n" ≡ wfalse : WBool} := refl
+def target-hash : evidence {targetOk tkOrigin b"/a#b" ≡ wfalse : WBool} := refl
+def target-abs : evidence {targetOk tkAbsolute b"http://h/a" ≡ wtrue : WBool} := refl
+def target-abs-user : evidence {targetOk tkAbsolute b"http://u:p@h/" ≡ wfalse : WBool} := refl
+def target-auth : evidence {targetOk tkAuthority b"h:443" ≡ wtrue : WBool} := refl
+def target-auth-slash : evidence {targetOk tkAuthority b"h:443/x" ≡ wfalse : WBool} := refl
+
+def name-ok : evidence {headerNameOk b"X-Foo" ≡ wtrue : WBool} := refl
+def name-space : evidence {headerNameOk b"X Foo" ≡ wfalse : WBool} := refl
+def name-empty : evidence {headerNameOk b"" ≡ wfalse : WBool} := refl
+def value-ok : evidence {headerValueOk b"a b" ≡ wtrue : WBool} := refl
+def value-lf : evidence {headerValueOk b"a\nb" ≡ wfalse : WBool} := refl
+def value-cr : evidence {headerValueOk b"a\rb" ≡ wfalse : WBool} := refl
+def value-nul : evidence {headerValueOk b"a\x00b" ≡ wfalse : WBool} := refl
+def caller-host : evidence {callerHeaderOk b"Host" ≡ wfalse : WBool} := refl
+def caller-cl : evidence {callerHeaderOk b"Content-Length" ≡ wfalse : WBool} := refl
+def caller-te : evidence {callerHeaderOk b"Transfer-Encoding" ≡ wfalse : WBool} := refl
+def caller-x : evidence {callerHeaderOk b"X-Req" ≡ wtrue : WBool} := refl
+
+def plan-none : evidence {bodyPlan wfalse wfalse wfalse wfalse ≡ bpNone : BodyPlan} := refl
+def plan-len : evidence {bodyPlan wtrue wfalse wfalse wfalse ≡ bpLength : BodyPlan} := refl
+def plan-te : evidence {bodyPlan wtrue wtrue wfalse wfalse ≡ bpReject : BodyPlan} := refl
+def plan-cl : evidence {bodyPlan wfalse wfalse wtrue wfalse ≡ bpReject : BodyPlan} := refl
+
+def cl-zero : evidence {clDigit (toU64 0) (toU64 0) ≡ toU8 48 : U8} := refl
+def cl-width-42 : evidence {clWidth (toU64 42) ≡ toU64 2 : U64} := refl
+def cl-42-0 : evidence {clDigit (toU64 42) (toU64 0) ≡ toU8 52 : U8} := refl
+def cl-42-1 : evidence {clDigit (toU64 42) (toU64 1) ≡ toU8 50 : U8} := refl
+def cl-width-0 : evidence {clWidth (toU64 0) ≡ toU64 1 : U64} := refl

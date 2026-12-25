@@ -1,0 +1,744 @@
+-- Proxy route and NO_PROXY (exact host, domain suffix, port, "*",
+-- IPv4 and IPv6 CIDR). The host passes the target host, port, and
+-- scheme word (1 http, 2 https). choose returns direct when there is
+-- no proxy or NO_PROXY matches, CONNECT for https through a proxy,
+-- and forward (absolute-form) for http through a proxy.
+--
+-- kind words match tlsauth HostKind tags: 0 bad, 1 dns, 2 v4, 3 v6.
+-- An IP literal is compared as an address. A DNS name is not matched
+-- by a CIDR entry.
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) → match a motive (λ _ → WBool) | wtrue => wfalse | wfalse => wtrue
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) → match a motive (λ _ → WBool) | wtrue => b | wfalse => wfalse
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) → match a motive (λ _ → WBool) | wtrue => wtrue | wfalse => b
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def isNil : run Π (+ a : U64) → WBool :=
+  λ (+ a : U64) → eqi a (toU64 0)
+
+def byteAt : run Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) → match (sliceGet s i) motive (λ _ → U8) | wsome b => b | wnone => toU8 0
+
+def byteIdx : run Π (+ s : Slice) → Π (+ rest : Slice) → U64 :=
+  λ (+ s : Slice) → λ (+ rest : Slice) → subi (sliceLen s) (addi (sliceLen rest) (toU64 1))
+
+def u8In : run Π (+ b : U8) → Π (+ lo : U8) → Π (+ hi : U8) → WBool :=
+  λ (+ b : U8) → λ (+ lo : U8) → λ (+ hi : U8) → wand (lei lo b) (lei b hi)
+
+def isDigit : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → u8In b (toU8 48) (toU8 57)
+
+def isAlpha : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (u8In b (toU8 65) (toU8 90)) (u8In b (toU8 97) (toU8 122))
+
+def lower : run Π (+ b : U8) → U8 :=
+  λ (+ b : U8) → match (u8In b (toU8 65) (toU8 90)) motive (λ _ → U8) | wtrue => addi b (toU8 32) | wfalse => b
+
+def isLdh : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (isAlpha b) (wor (isDigit b) (eqi b (toU8 45)))
+
+def nameEqStep : run Π (s : Slice) → Π (w : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (s : Slice) → λ (w : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ acc : U64) →
+    match (isNil acc) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi (lower b) (lower (byteAt w (subi (sliceLen s) (addi (sliceLen r) (toU64 1)))))) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+      | wfalse => acc
+
+def nameEq : run Π (+ s : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ w : Slice) →
+    match (same (sliceLen s) (sliceLen w)) motive (λ _ → WBool)
+      | wtrue => isNil (sliceFold U64 (toU64 0) (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → nameEqStep s w b r acc) s)
+      | wfalse => wfalse
+
+def hasByte : run Π (+ s : Slice) → Π (+ want : U8) → WBool :=
+  λ (+ s : Slice) → λ (+ want : U8) → lti (sliceLen (sliceUntil s want)) (sliceLen s)
+
+def findFrom : run Π (+ s : Slice) → Π (+ from : U64) → Π (+ want : U8) → U64 :=
+  λ (+ s : Slice) → λ (+ from : U64) → λ (+ want : U8) →
+    match (lti from (sliceLen s)) motive (λ _ → U64)
+      | wtrue => addi from (sliceLen (sliceUntil (slice s from (subi (sliceLen s) from)) want))
+      | wfalse => sliceLen s
+
+def quot : run Π (+ x : U64) → Π (+ k : U64) → U64 :=
+  λ (+ x : U64) → λ (+ k : U64) → match (divi x k) motive (λ _ → U64) | wsome q => q | wnone => toU64 0
+
+def bits : run Slice := b"................................................................"
+
+def pow2 : run Π (+ k : U64) → U64 :=
+  λ (+ k : U64) →
+    match (lti (toU64 63) k) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          sliceFold U64 (toU64 1)
+            (λ (_b : U8) → λ (_r : Slice) → λ (acc : U64) → muli acc (toU64 2))
+            (slice bits (toU64 0) k)
+
+def allOnes : run U64 := ori (pow2 (toU64 63)) (subi (pow2 (toU64 63)) (toU64 1))
+
+def xorw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → andi (ori a b) (noti (andi a b))
+
+def maskTop : run Π (+ n : U64) → U64 :=
+  λ (+ n : U64) →
+    match (isNil n) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (lei (toU64 64) n) motive (λ _ → U64)
+            | wtrue => allOnes
+            | wfalse => andi allOnes (noti (subi (pow2 (subi (toU64 64) n)) (toU64 1))))
+
+def mask32 : run Π (+ p : U64) → U64 :=
+  λ (+ p : U64) →
+    match (isNil p) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse =>
+          (match (lei (toU64 32) p) motive (λ _ → U64)
+            | wtrue => toU64 4294967295
+            | wfalse => andi (noti (subi (pow2 (subi (toU64 32) p)) (toU64 1))) (toU64 4294967295))
+
+data Route : Type where
+  rtDirect : Route
+  rtForward : Route
+  rtConnect : Route
+  rtBad : Route
+
+unboxed data Addr : Type where
+  addr : Π (+ ok : U64) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → Addr
+
+def addrOk : run Π (+ a : Addr) → U64 :=
+  λ (+ a : Addr) → match a motive (λ _ → U64) | addr ok _ _ _ => ok
+
+def addrKind : run Π (+ a : Addr) → U64 :=
+  λ (+ a : Addr) → match a motive (λ _ → U64) | addr _ k _ _ => k
+
+def addrHi : run Π (+ a : Addr) → U64 :=
+  λ (+ a : Addr) → match a motive (λ _ → U64) | addr _ _ h _ => h
+
+def addrLo : run Π (+ a : Addr) → U64 :=
+  λ (+ a : Addr) → match a motive (λ _ → U64) | addr _ _ _ l => l
+
+def badAddr : run Addr := addr (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+def dnsAddr : run Addr := addr (toU64 1) (toU64 1) (toU64 0) (toU64 0)
+
+def addrEq : run Π (+ k : U64) → Π (+ hi : U64) → Π (+ lo : U64) → Π (+ a : Addr) → WBool :=
+  λ (+ k : U64) → λ (+ hi : U64) → λ (+ lo : U64) → λ (+ a : Addr) →
+    wand (same (addrKind a) k) (wand (same (addrHi a) hi) (same (addrLo a) lo))
+
+-- v4: ph n acc val fl. ph 0 needs a digit, ph 1 is inside an octet.
+unboxed data V4 : Type where
+  v4 : Π (+ ph : U64) → Π (+ n : U64) → Π (+ acc : U64) → Π (+ val : U64) → Π (+ fl : U64) → V4
+
+def v4zero : run V4 := v4 (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def v4feed : run Π (+ b : U8) → Π (+ st : V4) → V4 :=
+  λ (+ b : U8) → λ (+ st : V4) →
+    match st motive (λ _ → V4)
+      | v4 ph n acc val fl =>
+          (match (isNil fl) motive (λ _ → V4)
+            | wtrue =>
+                (match (isDigit b) motive (λ _ → V4)
+                  | wtrue =>
+                      (match (isNil ph) motive (λ _ → V4)
+                        | wtrue => v4 (toU64 1) n (subi (asU64 b) (toU64 48)) val fl
+                        | wfalse =>
+                            (match (lti (toU64 255) (addi (muli acc (toU64 10)) (subi (asU64 b) (toU64 48)))) motive (λ _ → V4)
+                              | wtrue => v4 ph n acc val (toU64 1)
+                              | wfalse => v4 ph n (addi (muli acc (toU64 10)) (subi (asU64 b) (toU64 48))) val fl))
+                  | wfalse =>
+                      (match (eqi b (toU8 46)) motive (λ _ → V4)
+                        | wtrue =>
+                            (match (wor (isNil ph) (lei (toU64 3) n)) motive (λ _ → V4)
+                              | wtrue => v4 ph n acc val (toU64 1)
+                              | wfalse => v4 (toU64 0) (addi n (toU64 1)) (toU64 0) (ori val (muli acc (pow2 (muli (subi (toU64 3) n) (toU64 8))))) fl)
+                        | wfalse => v4 ph n acc val (toU64 1)))
+            | wfalse => st)
+
+def v4end : run Π (+ st : V4) → Addr :=
+  λ (+ st : V4) →
+    match st motive (λ _ → Addr)
+      | v4 ph n acc val fl =>
+          (match (wor (wnot (isNil fl)) (wor (isNil ph) (wnot (same n (toU64 3))))) motive (λ _ → Addr)
+            | wtrue => badAddr
+            | wfalse => addr (toU64 1) (toU64 2) (toU64 0) (ori val (muli acc (pow2 (muli (subi (toU64 3) n) (toU64 8))))))
+
+def parseV4 : run Π (+ s : Slice) → Addr :=
+  λ (+ s : Slice) →
+    v4end (sliceFold V4 v4zero (λ (b : U8) → λ (_r : Slice) → λ (st : V4) → v4feed b st) s)
+
+unboxed data Dom : Type where
+  dom : Π (+ lab : U64) → Π (+ fl : U64) → Dom
+
+def domFeed : run Π (+ b : U8) → Π (+ st : Dom) → Dom :=
+  λ (+ b : U8) → λ (+ st : Dom) →
+    match st motive (λ _ → Dom)
+      | dom lab fl =>
+          (match (isNil (andi fl (toU64 1))) motive (λ _ → Dom)
+            | wtrue =>
+                (match (eqi b (toU8 46)) motive (λ _ → Dom)
+                  | wtrue =>
+                      (match (wor (isNil lab) (wnot (isNil (andi fl (toU64 2))))) motive (λ _ → Dom)
+                        | wtrue => dom (toU64 0) (toU64 1)
+                        | wfalse => dom (toU64 0) (toU64 0))
+                  | wfalse =>
+                      (match (isLdh b) motive (λ _ → Dom)
+                        | wtrue =>
+                            (match (lei (toU64 63) lab) motive (λ _ → Dom)
+                              | wtrue => dom lab (toU64 1)
+                              | wfalse =>
+                                  (match (wand (isNil lab) (eqi b (toU8 45))) motive (λ _ → Dom)
+                                    | wtrue => dom lab (toU64 1)
+                                    | wfalse =>
+                                        (match (eqi b (toU8 45)) motive (λ _ → Dom)
+                                          | wtrue => dom (addi lab (toU64 1)) (toU64 2)
+                                          | wfalse => dom (addi lab (toU64 1)) (toU64 0))))
+                        | wfalse => dom lab (toU64 1)))
+            | wfalse => st)
+
+def domainOk : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    match (wand (wnot (isNil (sliceLen s))) (lei (sliceLen s) (toU64 253))) motive (λ _ → WBool)
+      | wtrue =>
+          (match (sliceFold Dom (dom (toU64 0) (toU64 0)) (λ (b : U8) → λ (_r : Slice) → λ (st : Dom) → domFeed b st) s) motive (λ _ → WBool)
+            | dom lab fl => wand (isNil (andi fl (toU64 1))) (wand (wnot (isNil lab)) (isNil (andi fl (toU64 2)))))
+      | wfalse => wfalse
+
+-- v6: ph n acc dec comp fl g0 g1 v4
+-- ph 0 start, 1 in group, 2 after one colon, 3 after ::, 4 ipv4 tail.
+-- fl bit 1 bad, bit 2 compressed, bit 4 hex letter, bit 8 decimal invalid.
+-- comp 255 means no compression. v4 packs the four tail octets.
+unboxed data V6 : Type where
+  v6 : Π (+ ph : U64) → Π (+ n : U64) → Π (+ acc : U64) → Π (+ dec : U64) → Π (+ comp : U64) → Π (+ fl : U64) → Π (+ g0 : U64) → Π (+ g1 : U64) → Π (+ v4 : U64) → V6
+
+def v6zero : run V6 :=
+  v6 (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 255) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def hexVal : run Π (+ b : U8) → U64 :=
+  λ (+ b : U8) →
+    match (isDigit b) motive (λ _ → U64)
+      | wtrue => subi (asU64 b) (toU64 48)
+      | wfalse =>
+          (match (u8In b (toU8 97) (toU8 102)) motive (λ _ → U64)
+            | wtrue => subi (asU64 b) (toU64 87)
+            | wfalse =>
+                (match (u8In b (toU8 65) (toU8 70)) motive (λ _ → U64)
+                  | wtrue => subi (asU64 b) (toU64 55)
+                  | wfalse => toU64 255))
+
+def putWord : run Π (+ w : U64) → Π (+ i : U64) → Π (+ val : U64) → U64 :=
+  λ (+ w : U64) → λ (+ i : U64) → λ (+ val : U64) →
+    ori (andi w (noti (muli (toU64 65535) (pow2 (muli (andi i (toU64 3)) (toU64 16))))))
+      (muli val (pow2 (muli (andi i (toU64 3)) (toU64 16))))
+
+def storeVal : run Π (+ ph : U64) → Π (+ st : V6) → Π (+ val : U64) → V6 :=
+  λ (+ ph : U64) → λ (+ st : V6) → λ (+ val : U64) →
+    match st motive (λ _ → V6)
+      | v6 _ n _ _ comp fl g0 g1 v4w =>
+          (match (wor (lei (toU64 8) n) (lti (toU64 65535) val)) motive (λ _ → V6)
+            | wtrue => v6 ph n (toU64 0) (toU64 0) comp (ori fl (toU64 1)) g0 g1 v4w
+            | wfalse =>
+                (match (lti n (toU64 4)) motive (λ _ → V6)
+                  | wtrue => v6 ph (addi n (toU64 1)) (toU64 0) (toU64 0) comp (andi fl (noti (toU64 12))) (putWord g0 n val) g1 v4w
+                  | wfalse => v6 ph (addi n (toU64 1)) (toU64 0) (toU64 0) comp (andi fl (noti (toU64 12))) g0 (putWord g1 n val) v4w))
+
+def putOct : run Π (+ w : U64) → Π (+ i : U64) → Π (+ oct : U64) → U64 :=
+  λ (+ w : U64) → λ (+ i : U64) → λ (+ oct : U64) →
+    ori w (muli oct (pow2 (muli (subi (toU64 3) i) (toU64 8))))
+
+def v6bad : run Π (+ st : V6) → V6 :=
+  λ (+ st : V6) →
+    match st motive (λ _ → V6)
+      | v6 ph n acc dec comp fl g0 g1 v4w => v6 ph n acc dec comp (ori fl (toU64 1)) g0 g1 v4w
+
+def onb : run Π (+ f : U64) → Π (+ bit : U64) → WBool :=
+  λ (+ f : U64) → λ (+ bit : U64) → wnot (isNil (andi f bit))
+
+def onDec : run Π (+ fl : U64) → Π (+ dec : U64) → WBool :=
+  λ (+ fl : U64) → λ (+ dec : U64) → wnot (onb fl (toU64 8))
+
+def takeHex : run Π (+ st : V6) → Π (+ b : U8) → V6 :=
+  λ (+ st : V6) → λ (+ b : U8) →
+    match st motive (λ _ → V6)
+      | v6 ph n acc dec comp fl g0 g1 v4w =>
+          (match (same (hexVal b) (toU64 255)) motive (λ _ → V6)
+            | wtrue => v6bad st
+            | wfalse =>
+                (match (lti (toU64 4095) acc) motive (λ _ → V6)
+                  | wtrue => v6bad st
+                  | wfalse =>
+                      (match (isDigit b) motive (λ _ → V6)
+                        | wtrue =>
+                            (match (onDec fl dec) motive (λ _ → V6)
+                              | wtrue =>
+                                  (match (lti (toU64 255) (addi (muli dec (toU64 10)) (subi (asU64 b) (toU64 48)))) motive (λ _ → V6)
+                                    | wtrue => v6 ph n (addi (muli acc (toU64 16)) (hexVal b)) dec comp (ori fl (toU64 8)) g0 g1 v4w
+                                    | wfalse => v6 ph n (addi (muli acc (toU64 16)) (hexVal b)) (addi (muli dec (toU64 10)) (subi (asU64 b) (toU64 48))) comp fl g0 g1 v4w)
+                              | wfalse => v6 ph n (addi (muli acc (toU64 16)) (hexVal b)) dec comp fl g0 g1 v4w)
+                        | wfalse => v6 ph n (addi (muli acc (toU64 16)) (hexVal b)) dec comp (ori fl (toU64 12)) g0 g1 v4w)))
+
+def v6feed : run Π (+ b : U8) → Π (+ st : V6) → V6 :=
+  λ (+ b : U8) → λ (+ st : V6) →
+    match st motive (λ _ → V6)
+      | v6 ph n acc dec comp fl g0 g1 v4w =>
+          (match (onb fl (toU64 1)) motive (λ _ → V6)
+            | wtrue => st
+            | wfalse =>
+                (match (isNil ph) motive (λ _ → V6)
+                  | wtrue =>
+                      (match (eqi b (toU8 58)) motive (λ _ → V6)
+                        | wtrue => v6 (toU64 2) n acc dec comp fl g0 g1 v4w
+                        | wfalse =>
+                            (match (same (hexVal b) (toU64 255)) motive (λ _ → V6)
+                              | wtrue => v6bad st
+                              | wfalse => takeHex (v6 (toU64 1) n (toU64 0) (toU64 0) comp fl g0 g1 v4w) b))
+                  | wfalse =>
+                      (match (same ph (toU64 1)) motive (λ _ → V6)
+                        | wtrue =>
+                            (match (eqi b (toU8 58)) motive (λ _ → V6)
+                              | wtrue => storeVal (toU64 2) st acc
+                              | wfalse =>
+                                  (match (eqi b (toU8 46)) motive (λ _ → V6)
+                                    | wtrue =>
+                                        (match (wor (onb fl (toU64 4)) (wor (onb fl (toU64 8)) (lti (toU64 255) dec))) motive (λ _ → V6)
+                                          | wtrue => v6bad st
+                                          | wfalse => v6 (toU64 4) n (toU64 65536) (toU64 1) comp fl g0 g1 (putOct (toU64 0) (toU64 0) dec))
+                                    | wfalse => takeHex st b))
+                        | wfalse =>
+                            (match (same ph (toU64 2)) motive (λ _ → V6)
+                              | wtrue =>
+                                  (match (eqi b (toU8 58)) motive (λ _ → V6)
+                                    | wtrue =>
+                                        (match (onb fl (toU64 2)) motive (λ _ → V6)
+                                          | wtrue => v6bad st
+                                          | wfalse => v6 (toU64 3) n acc dec n (ori fl (toU64 2)) g0 g1 v4w)
+                                    | wfalse =>
+                                        (match (same (hexVal b) (toU64 255)) motive (λ _ → V6)
+                                          | wtrue => v6bad st
+                                          | wfalse => takeHex (v6 (toU64 1) n (toU64 0) (toU64 0) comp fl g0 g1 v4w) b))
+                              | wfalse =>
+                                  (match (same ph (toU64 3)) motive (λ _ → V6)
+                                    | wtrue =>
+                                        (match (same (hexVal b) (toU64 255)) motive (λ _ → V6)
+                                          | wtrue => v6bad st
+                                          | wfalse => takeHex (v6 (toU64 1) n (toU64 0) (toU64 0) comp fl g0 g1 v4w) b)
+                                    | wfalse =>
+                                        (match (isDigit b) motive (λ _ → V6)
+                                          | wtrue =>
+                                              (match (same acc (toU64 65536)) motive (λ _ → V6)
+                                                | wtrue => v6 ph n (subi (asU64 b) (toU64 48)) dec comp fl g0 g1 v4w
+                                                | wfalse =>
+                                                    (match (lti (toU64 255) (addi (muli acc (toU64 10)) (subi (asU64 b) (toU64 48)))) motive (λ _ → V6)
+                                                      | wtrue => v6bad st
+                                                      | wfalse => v6 ph n (addi (muli acc (toU64 10)) (subi (asU64 b) (toU64 48))) dec comp fl g0 g1 v4w))
+                                          | wfalse =>
+                                              (match (eqi b (toU8 46)) motive (λ _ → V6)
+                                                | wtrue =>
+                                                    (match (wor (same acc (toU64 65536)) (lei (toU64 4) dec)) motive (λ _ → V6)
+                                                      | wtrue => v6bad st
+                                                      | wfalse => v6 ph n (toU64 65536) (addi dec (toU64 1)) comp fl g0 g1 (putOct v4w dec acc))
+                                                | wfalse => v6bad st)))))))
+
+def getG : run Π (+ i : U64) → Π (+ g0 : U64) → Π (+ g1 : U64) → U64 :=
+  λ (+ i : U64) → λ (+ g0 : U64) → λ (+ g1 : U64) →
+    match (lti i (toU64 4)) motive (λ _ → U64)
+      | wtrue => andi (quot g0 (pow2 (muli i (toU64 16)))) (toU64 65535)
+      | wfalse => andi (quot g1 (pow2 (muli (subi i (toU64 4)) (toU64 16)))) (toU64 65535)
+
+def outG : run Π (+ j : U64) → Π (+ n : U64) → Π (+ comp : U64) → Π (+ g0 : U64) → Π (+ g1 : U64) → U64 :=
+  λ (+ j : U64) → λ (+ n : U64) → λ (+ comp : U64) → λ (+ g0 : U64) → λ (+ g1 : U64) →
+    match (same comp (toU64 255)) motive (λ _ → U64)
+      | wtrue => getG j g0 g1
+      | wfalse =>
+          (match (lti j comp) motive (λ _ → U64)
+            | wtrue => getG j g0 g1
+            | wfalse =>
+                (match (lti j (addi comp (subi (toU64 8) n))) motive (λ _ → U64)
+                  | wtrue => toU64 0
+                  | wfalse => getG (subi j (subi (toU64 8) n)) g0 g1))
+
+def buildAddr : run Π (+ n : U64) → Π (+ comp : U64) → Π (+ fl : U64) → Π (+ g0 : U64) → Π (+ g1 : U64) → Addr :=
+  λ (+ n : U64) → λ (+ comp : U64) → λ (+ fl : U64) → λ (+ g0 : U64) → λ (+ g1 : U64) →
+    match (onb fl (toU64 1)) motive (λ _ → Addr)
+      | wtrue => badAddr
+      | wfalse =>
+          (match (same comp (toU64 255)) motive (λ _ → Addr)
+            | wtrue =>
+                (match (same n (toU64 8)) motive (λ _ → Addr)
+                  | wtrue =>
+                      addr (toU64 1) (toU64 3)
+                        (ori (muli (outG (toU64 0) n comp g0 g1) (pow2 (toU64 48)))
+                          (ori (muli (outG (toU64 1) n comp g0 g1) (pow2 (toU64 32)))
+                            (ori (muli (outG (toU64 2) n comp g0 g1) (pow2 (toU64 16)))
+                              (outG (toU64 3) n comp g0 g1))))
+                        (ori (muli (outG (toU64 4) n comp g0 g1) (pow2 (toU64 48)))
+                          (ori (muli (outG (toU64 5) n comp g0 g1) (pow2 (toU64 32)))
+                            (ori (muli (outG (toU64 6) n comp g0 g1) (pow2 (toU64 16)))
+                              (outG (toU64 7) n comp g0 g1))))
+                  | wfalse => badAddr)
+            | wfalse =>
+                (match (wor (lei (toU64 8) n) (wor (isNil (subi (toU64 8) n)) (lti n comp))) motive (λ _ → Addr)
+                  | wtrue => badAddr
+                  | wfalse =>
+                      addr (toU64 1) (toU64 3)
+                        (ori (muli (outG (toU64 0) n comp g0 g1) (pow2 (toU64 48)))
+                          (ori (muli (outG (toU64 1) n comp g0 g1) (pow2 (toU64 32)))
+                            (ori (muli (outG (toU64 2) n comp g0 g1) (pow2 (toU64 16)))
+                              (outG (toU64 3) n comp g0 g1))))
+                        (ori (muli (outG (toU64 4) n comp g0 g1) (pow2 (toU64 48)))
+                          (ori (muli (outG (toU64 5) n comp g0 g1) (pow2 (toU64 32)))
+                            (ori (muli (outG (toU64 6) n comp g0 g1) (pow2 (toU64 16)))
+                              (outG (toU64 7) n comp g0 g1))))))
+
+def octOf : run Π (+ w : U64) → Π (+ i : U64) → U64 :=
+  λ (+ w : U64) → λ (+ i : U64) → andi (quot w (pow2 (muli (subi (toU64 3) i) (toU64 8)))) (toU64 255)
+
+def hiGroup : run Π (+ w : U64) → U64 :=
+  λ (+ w : U64) → ori (muli (octOf w (toU64 0)) (toU64 256)) (octOf w (toU64 1))
+
+def loGroup : run Π (+ w : U64) → U64 :=
+  λ (+ w : U64) → ori (muli (octOf w (toU64 2)) (toU64 256)) (octOf w (toU64 3))
+
+def tailPacked : run Π (+ st : V6) → Π (+ packed : U64) → V6 :=
+  λ (+ st : V6) → λ (+ packed : U64) →
+    match st motive (λ _ → V6)
+      | v6 ph n acc dec comp fl g0 g1 _ =>
+          storeVal ph (storeVal ph (v6 ph n acc dec comp fl g0 g1 packed) (hiGroup packed)) (loGroup packed)
+
+def finishTail : run Π (+ st : V6) → V6 :=
+  λ (+ st : V6) →
+    match st motive (λ _ → V6)
+      | v6 _ _ acc dec _ _ _ _ v4w =>
+          (match (wor (same acc (toU64 65536)) (wnot (same (addi dec (toU64 1)) (toU64 4)))) motive (λ _ → V6)
+            | wtrue => v6bad st
+            | wfalse => tailPacked st (putOct v4w dec acc))
+
+def v6finish : run Π (+ st : V6) → Addr :=
+  λ (+ st : V6) →
+    match st motive (λ _ → Addr)
+      | v6 ph n acc dec comp fl g0 g1 v4w =>
+          (match (onb fl (toU64 1)) motive (λ _ → Addr)
+            | wtrue => badAddr
+            | wfalse =>
+                (match (isNil ph) motive (λ _ → Addr)
+                  | wtrue => badAddr
+                  | wfalse =>
+                      (match (same ph (toU64 1)) motive (λ _ → Addr)
+                        | wtrue => buildAddr (match (storeVal ph st acc) motive (λ _ → U64) | v6 _ n2 _ _ _ _ _ _ _ => n2) comp (match (storeVal ph st acc) motive (λ _ → U64) | v6 _ _ _ _ _ fl2 _ _ _ => fl2) (match (storeVal ph st acc) motive (λ _ → U64) | v6 _ _ _ _ _ _ g02 _ _ => g02) (match (storeVal ph st acc) motive (λ _ → U64) | v6 _ _ _ _ _ _ _ g12 _ => g12)
+                        | wfalse =>
+                            (match (same ph (toU64 2)) motive (λ _ → Addr)
+                              | wtrue => badAddr
+                              | wfalse =>
+                                  (match (same ph (toU64 3)) motive (λ _ → Addr)
+                                    | wtrue => buildAddr n comp fl g0 g1
+                                    | wfalse =>
+                                        (match (finishTail st) motive (λ _ → Addr)
+                                          | v6 _ n2 _ _ comp2 fl2 g02 g12 _ => buildAddr n2 comp2 fl2 g02 g12))))))
+
+def parseV6 : run Π (+ s : Slice) → Addr :=
+  λ (+ s : Slice) →
+    v6finish (sliceFold V6 v6zero (λ (b : U8) → λ (_r : Slice) → λ (st : V6) → v6feed b st) s)
+
+def unbracket : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) →
+    match (wand (lei (toU64 2) (sliceLen s))
+            (wand (eqi (byteAt s (toU64 0)) (toU8 91))
+              (eqi (byteAt s (subi (sliceLen s) (toU64 1))) (toU8 93)))) motive (λ _ → Slice)
+      | wtrue => slice s (toU64 1) (subi (sliceLen s) (toU64 2))
+      | wfalse => s
+
+def classify : run Π (+ s : Slice) → Addr :=
+  λ (+ s : Slice) →
+    match (isNil (sliceLen (unbracket s))) motive (λ _ → Addr)
+      | wtrue => badAddr
+      | wfalse =>
+          (match (hasByte (unbracket s) (toU8 58)) motive (λ _ → Addr)
+            | wtrue => parseV6 (unbracket s)
+            | wfalse =>
+                (match (isNil (addrOk (parseV4 (unbracket s)))) motive (λ _ → Addr)
+                  | wtrue =>
+                      (match (domainOk (unbracket s)) motive (λ _ → Addr)
+                        | wtrue => dnsAddr
+                        | wfalse => badAddr)
+                  | wfalse => parseV4 (unbracket s)))
+
+def cidrHit : run Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → Π (+ nk : U64) → Π (+ nh : U64) → Π (+ nl : U64) → Π (+ p : U64) → WBool :=
+  λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) → λ (+ nk : U64) → λ (+ nh : U64) → λ (+ nl : U64) → λ (+ p : U64) →
+    match (same kind nk) motive (λ _ → WBool)
+      | wtrue =>
+          (match (same kind (toU64 2)) motive (λ _ → WBool)
+            | wtrue =>
+                (match (lei p (toU64 32)) motive (λ _ → WBool)
+                  | wtrue => isNil (andi (xorw lo nl) (mask32 p))
+                  | wfalse => wfalse)
+            | wfalse =>
+                (match (same kind (toU64 3)) motive (λ _ → WBool)
+                  | wtrue =>
+                      (match (lei p (toU64 128)) motive (λ _ → WBool)
+                        | wtrue =>
+                            (match (lei p (toU64 64)) motive (λ _ → WBool)
+                              | wtrue => wand (isNil (andi (xorw hi nh) (maskTop p))) (isNil (andi (xorw lo nl) (toU64 0)))
+                              | wfalse => wand (isNil (andi (xorw hi nh) allOnes)) (isNil (andi (xorw lo nl) (maskTop (subi p (toU64 64))))))
+                        | wfalse => wfalse)
+                  | wfalse => wfalse))
+      | wfalse => wfalse
+
+def readStep : run Π (+ b : U8) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ acc : U64) →
+    match (lei (toU64 256) acc) motive (λ _ → U64)
+      | wtrue => acc
+      | wfalse =>
+          (match (isDigit b) motive (λ _ → U64)
+            | wtrue => addi (muli acc (toU64 10)) (subi (asU64 b) (toU64 48))
+            | wfalse => toU64 256)
+
+def readPref : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    match (wor (isNil (sliceLen s)) (lti (toU64 3) (sliceLen s))) motive (λ _ → U64)
+      | wtrue => toU64 256
+      | wfalse =>
+          sliceFold U64 (toU64 0)
+            (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → readStep b acc)
+            s
+
+def endsWith : run Π (+ s : Slice) → Π (+ suf : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ suf : Slice) →
+    match (lei (sliceLen suf) (sliceLen s)) motive (λ _ → WBool)
+      | wtrue => nameEq (slice s (subi (sliceLen s) (sliceLen suf)) (sliceLen suf)) suf
+      | wfalse => wfalse
+
+def hostPat : run Π (+ pat : Slice) → Π (+ host : Slice) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → WBool :=
+  λ (+ pat : Slice) → λ (+ host : Slice) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) →
+    match (same kind (toU64 1)) motive (λ _ → WBool)
+      | wtrue =>
+          (match (wand (lei (toU64 2) (sliceLen pat))
+                   (wand (eqi (byteAt pat (toU64 0)) (toU8 42))
+                     (eqi (byteAt pat (toU64 1)) (toU8 46)))) motive (λ _ → WBool)
+            | wtrue =>
+                wand (lti (subi (sliceLen pat) (toU64 1)) (sliceLen host))
+                  (endsWith host (slice pat (toU64 1) (subi (sliceLen pat) (toU64 1))))
+            | wfalse =>
+                (match (eqi (byteAt pat (toU64 0)) (toU8 46)) motive (λ _ → WBool)
+                  | wtrue =>
+                      wor (nameEq host (slice pat (toU64 1) (subi (sliceLen pat) (toU64 1))))
+                        (endsWith host pat)
+                  | wfalse => nameEq host pat))
+      | wfalse =>
+          wand (wnot (isNil (addrOk (classify pat))))
+            (addrEq kind hi lo (classify pat))
+
+def leadStep : run Π (+ b : U8) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ acc : U64) →
+    match (isNil (andi acc (toU64 9223372036854775808))) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi b (toU8 32)) motive (λ _ → U64)
+            | wtrue => addi acc (toU64 1)
+            | wfalse => ori acc (toU64 9223372036854775808))
+      | wfalse => acc
+
+def leadSp : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    andi
+      (sliceFold U64 (toU64 0)
+        (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → leadStep b acc)
+        s)
+      (noti (toU64 9223372036854775808))
+
+def trailSp : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) →
+    sliceFold U64 (toU64 0)
+      (λ (b : U8) → λ (r : Slice) → λ (acc : U64) →
+        match (eqi b (toU8 32)) motive (λ _ → U64)
+          | wtrue => acc
+          | wfalse => addi (byteIdx s r) (toU64 1))
+      s
+
+def trim : run Π (+ s : Slice) → Slice :=
+  λ (+ s : Slice) →
+    match (lei (trailSp s) (leadSp s)) motive (λ _ → Slice)
+      | wtrue => slice s (toU64 0) (toU64 0)
+      | wfalse => slice s (leadSp s) (subi (trailSp s) (leadSp s))
+
+def digStep : run Π (+ b : U8) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ acc : U64) →
+    match (isNil acc) motive (λ _ → U64)
+      | wtrue => (match (isDigit b) motive (λ _ → U64) | wtrue => toU64 0 | wfalse => toU64 1)
+      | wfalse => acc
+
+def allDigits : run Π (+ s : Slice) → WBool :=
+  λ (+ s : Slice) →
+    wand (wnot (isNil (sliceLen s)))
+      (isNil
+        (sliceFold U64 (toU64 0)
+          (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → digStep b acc)
+          s))
+
+def portEq : run Π (+ has : WBool) → Π (+ p : U64) → Π (+ want : U64) → WBool :=
+  λ (+ has : WBool) → λ (+ p : U64) → λ (+ want : U64) →
+    match has motive (λ _ → WBool) | wtrue => same p want | wfalse => wtrue
+
+def plainAt : run Π (+ pat : Slice) → Π (+ host : Slice) → Π (+ port : U64) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → Π (+ c1 : U64) → WBool :=
+  λ (+ pat : Slice) → λ (+ host : Slice) → λ (+ port : U64) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) → λ (+ c1 : U64) →
+    match (lei (sliceLen pat) c1) motive (λ _ → WBool)
+      | wtrue => hostPat pat host kind hi lo
+      | wfalse =>
+          (match (lti (findFrom pat (addi c1 (toU64 1)) (toU8 58)) (sliceLen pat)) motive (λ _ → WBool)
+            | wtrue => wfalse
+            | wfalse =>
+                (match (allDigits (slice pat (addi c1 (toU64 1)) (subi (sliceLen pat) (addi c1 (toU64 1))))) motive (λ _ → WBool)
+                  | wtrue =>
+                      wand (same port (readPref (slice pat (addi c1 (toU64 1)) (subi (sliceLen pat) (addi c1 (toU64 1))))))
+                        (hostPat (slice pat (toU64 0) c1) host kind hi lo)
+                  | wfalse => wfalse))
+
+def plainPat : run Π (+ pat : Slice) → Π (+ host : Slice) → Π (+ port : U64) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → WBool :=
+  λ (+ pat : Slice) → λ (+ host : Slice) → λ (+ port : U64) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) →
+    plainAt pat host port kind hi lo (findFrom pat (toU64 0) (toU8 58))
+
+def cidrAt : run Π (+ pat : Slice) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → Π (+ sl : U64) → Π (+ p : U64) → WBool :=
+  λ (+ pat : Slice) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) → λ (+ sl : U64) → λ (+ p : U64) →
+    match (lei (sliceLen pat) sl) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse =>
+          (match (classify (slice pat (toU64 0) sl)) motive (λ _ → WBool)
+            | addr ok nk nh nl =>
+                wand (wnot (isNil ok)) (cidrHit kind hi lo nk nh nl p))
+
+def cidrPat : run Π (+ pat : Slice) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → WBool :=
+  λ (+ pat : Slice) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) →
+    cidrAt pat kind hi lo (findFrom pat (toU64 0) (toU8 47))
+      (readPref (slice pat (addi (findFrom pat (toU64 0) (toU8 47)) (toU64 1))
+        (subi (sliceLen pat) (addi (findFrom pat (toU64 0) (toU8 47)) (toU64 1)))))
+
+def entryBody : run Π (+ pat : Slice) → Π (+ host : Slice) → Π (+ port : U64) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → WBool :=
+  λ (+ pat : Slice) → λ (+ host : Slice) → λ (+ port : U64) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) →
+    match (isNil (sliceLen pat)) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse =>
+          (match (sliceEq pat b"*") motive (λ _ → WBool)
+            | wtrue => wtrue
+            | wfalse =>
+                (match (hasByte pat (toU8 47)) motive (λ _ → WBool)
+                  | wtrue => cidrPat pat kind hi lo
+                  | wfalse =>
+                      (match (eqi (byteAt pat (toU64 0)) (toU8 91)) motive (λ _ → WBool)
+                        | wtrue => bracketPat pat host port kind hi lo
+                        | wfalse => plainPat pat host port kind hi lo)))
+
+def bracketAt : run Π (+ pat : Slice) → Π (+ host : Slice) → Π (+ port : U64) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → Π (+ br : U64) → WBool :=
+  λ (+ pat : Slice) → λ (+ host : Slice) → λ (+ port : U64) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) → λ (+ br : U64) →
+    match (lei (sliceLen pat) br) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse =>
+          (match (same (addi br (toU64 1)) (sliceLen pat)) motive (λ _ → WBool)
+            | wtrue => hostPat (slice pat (toU64 1) (subi br (toU64 1))) host kind hi lo
+            | wfalse =>
+                (match (eqi (byteAt pat (addi br (toU64 1))) (toU8 58)) motive (λ _ → WBool)
+                  | wtrue =>
+                      wand (same port (readPref (slice pat (addi br (toU64 2)) (subi (sliceLen pat) (addi br (toU64 2))))))
+                        (hostPat (slice pat (toU64 1) (subi br (toU64 1))) host kind hi lo)
+                  | wfalse => wfalse))
+
+def bracketPat : run Π (+ pat : Slice) → Π (+ host : Slice) → Π (+ port : U64) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → WBool :=
+  λ (+ pat : Slice) → λ (+ host : Slice) → λ (+ port : U64) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) →
+    bracketAt pat host port kind hi lo (findFrom pat (toU64 1) (toU8 93))
+
+def entryMatch : run Π (+ raw : Slice) → Π (+ host : Slice) → Π (+ port : U64) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → WBool :=
+  λ (+ raw : Slice) → λ (+ host : Slice) → λ (+ port : U64) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) →
+    entryBody (trim raw) host port kind hi lo
+
+unboxed data Np : Type where
+  np : Π (+ start : U64) → Π (+ hit : U64) → Np
+
+def npStep : run Π (+ host : Slice) → Π (+ port : U64) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → Π (+ s : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ st : Np) → Np :=
+  λ (+ host : Slice) → λ (+ port : U64) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) → λ (+ s : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ st : Np) →
+    match st motive (λ _ → Np)
+      | np start hit =>
+          (match (isNil hit) motive (λ _ → Np)
+            | wtrue =>
+                (match (eqi b (toU8 44)) motive (λ _ → Np)
+                  | wtrue =>
+                      (match (entryMatch (slice s start (subi (byteIdx s r) start)) host port kind hi lo) motive (λ _ → Np)
+                        | wtrue => np (addi (byteIdx s r) (toU64 1)) (toU64 1)
+                        | wfalse => np (addi (byteIdx s r) (toU64 1)) (toU64 0))
+                  | wfalse => st)
+            | wfalse => st)
+
+def npEnd : run Π (+ host : Slice) → Π (+ port : U64) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → Π (+ s : Slice) → Π (+ st : Np) → WBool :=
+  λ (+ host : Slice) → λ (+ port : U64) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) → λ (+ s : Slice) → λ (+ st : Np) →
+    match st motive (λ _ → WBool)
+      | np start hit =>
+          (match (isNil hit) motive (λ _ → WBool)
+            | wtrue =>
+                (match (lei (sliceLen s) start) motive (λ _ → WBool)
+                  | wtrue => wfalse
+                  | wfalse => entryMatch (slice s start (subi (sliceLen s) start)) host port kind hi lo)
+            | wfalse => wtrue)
+
+def npMatch : run Π (+ list : Slice) → Π (+ host : Slice) → Π (+ port : U64) → Π (+ kind : U64) → Π (+ hi : U64) → Π (+ lo : U64) → WBool :=
+  λ (+ list : Slice) → λ (+ host : Slice) → λ (+ port : U64) → λ (+ kind : U64) → λ (+ hi : U64) → λ (+ lo : U64) →
+    npEnd host port kind hi lo list
+      (sliceFold Np (np (toU64 0) (toU64 0))
+        (λ (b : U8) → λ (r : Slice) → λ (st : Np) → npStep host port kind hi lo list b r st)
+        list)
+
+def choose : run Π (+ hasProxy : WBool) → Π (+ sch : U64) → Π (+ hit : WBool) → Route :=
+  λ (+ hasProxy : WBool) → λ (+ sch : U64) → λ (+ hit : WBool) →
+    match (wor (wnot hasProxy) hit) motive (λ _ → Route)
+      | wtrue => rtDirect
+      | wfalse =>
+          (match (same sch (toU64 2)) motive (λ _ → Route)
+            | wtrue => rtConnect
+            | wfalse =>
+                (match (same sch (toU64 1)) motive (λ _ → Route)
+                  | wtrue => rtForward
+                  | wfalse => rtBad))
+
+def kOf : run Π (+ h : Slice) → U64 :=
+  λ (+ h : Slice) → addrKind (classify h)
+
+def hiOf : run Π (+ h : Slice) → U64 :=
+  λ (+ h : Slice) → addrHi (classify h)
+
+def loOf : run Π (+ h : Slice) → U64 :=
+  λ (+ h : Slice) → addrLo (classify h)
+
+def hit : run Π (+ list : Slice) → Π (+ host : Slice) → Π (+ port : U64) → WBool :=
+  λ (+ list : Slice) → λ (+ host : Slice) → λ (+ port : U64) →
+    npMatch list host port (kOf host) (hiOf host) (loOf host)
+
+def p-pow : evidence {pow2 (toU64 8) ≡ toU64 256 : U64} := refl
+def p-v4 : evidence {addrLo (classify b"127.0.0.1") ≡ toU64 2130706433 : U64} := refl
+def p-v4k : evidence {addrKind (classify b"127.0.0.1") ≡ toU64 2 : U64} := refl
+def p-dns : evidence {addrKind (classify b"example.com") ≡ toU64 1 : U64} := refl
+def p-v6 : evidence {addrLo (classify b"::1") ≡ toU64 1 : U64} := refl
+def p-v6k : evidence {addrKind (classify b"::1") ≡ toU64 3 : U64} := refl
+def p-db8 : evidence {addrHi (classify b"2001:db8::") ≡ toU64 2306139568115548160 : U64} := refl
+def p-mapped : evidence {addrLo (classify b"::ffff:192.0.2.1") ≡ toU64 281473902969345 : U64} := refl
+def p-cidr : evidence {hit b"127.0.0.0/8" b"127.0.0.1" (toU64 80) ≡ wtrue : WBool} := refl
+def p-cidr-miss : evidence {hit b"10.0.0.0/8" b"127.0.0.1" (toU64 80) ≡ wfalse : WBool} := refl
+def p-star : evidence {hit b"*" b"example.com" (toU64 80) ≡ wtrue : WBool} := refl
+def p-exact : evidence {hit b"localhost" b"localhost" (toU64 80) ≡ wtrue : WBool} := refl
+def p-dot : evidence {hit b".example.com" b"www.example.com" (toU64 80) ≡ wtrue : WBool} := refl
+def p-apex : evidence {hit b".example.com" b"example.com" (toU64 443) ≡ wtrue : WBool} := refl
+def p-star-suf : evidence {hit b"*.example.com" b"www.example.com" (toU64 80) ≡ wtrue : WBool} := refl
+def p-star-apex : evidence {hit b"*.example.com" b"example.com" (toU64 80) ≡ wfalse : WBool} := refl
+def p-port : evidence {hit b"example.com:80" b"example.com" (toU64 80) ≡ wtrue : WBool} := refl
+def p-port-miss : evidence {hit b"example.com:80" b"example.com" (toU64 81) ≡ wfalse : WBool} := refl
+def p-v6cidr : evidence {hit b"::1/128" b"::1" (toU64 443) ≡ wtrue : WBool} := refl
+def p-db8cidr : evidence {hit b"2001:db8::/32" b"2001:db8::1" (toU64 80) ≡ wtrue : WBool} := refl
+def p-db8miss : evidence {hit b"2001:db8::/32" b"::1" (toU64 80) ≡ wfalse : WBool} := refl
+def p-list : evidence {hit b"10.0.0.0/8, 127.0.0.0/8" b"127.0.0.1" (toU64 80) ≡ wtrue : WBool} := refl
+def p-case : evidence {hit b".Example.COM" b"www.example.com" (toU64 80) ≡ wtrue : WBool} := refl
+def ch-https : evidence {choose wtrue (toU64 2) wfalse ≡ rtConnect : Route} := refl
+def ch-http : evidence {choose wtrue (toU64 1) wfalse ≡ rtForward : Route} := refl
+def ch-hit : evidence {choose wtrue (toU64 2) wtrue ≡ rtDirect : Route} := refl
+def ch-none : evidence {choose wfalse (toU64 2) wfalse ≡ rtDirect : Route} := refl
+def ch-bad : evidence {choose wtrue (toU64 9) wfalse ≡ rtBad : Route} := refl
