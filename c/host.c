@@ -136,6 +136,8 @@ typedef struct Slot {
   int want_read;
   int want_write;
   uint64_t deadline;
+  uint64_t hdr_deadline;
+  uint64_t write_deadline;
   int body_idle;
   struct HostIn hin;
   HttpStep step;
@@ -581,7 +583,20 @@ static void close_slot(Server *sv, Slot *s) {
   s->wr_blocked = 0;
   free(s->tail);
   s->tail = NULL;
-  close(s->fd);
+  if (s->fd >= 0) {
+    /* Half-close the write side and drain already-buffered unread bytes
+       without blocking so a closing error response (400/413/GOAWAY) is
+       not aborted by a kernel TCP RST on unread receive data. */
+    uint8_t drain[4096];
+    size_t drained = 0;
+    (void)shutdown(s->fd, SHUT_WR);
+    while (drained < 65536) {
+      ssize_t r = recv(s->fd, drain, sizeof drain, MSG_DONTWAIT);
+      if (r <= 0) break;
+      drained += (size_t)r;
+    }
+    close(s->fd);
+  }
   host_h2_free(s->h2);
   s->h2 = NULL;
   ws_conn_free(s->ws);
@@ -751,9 +766,15 @@ static int emit_span(Server *sv, Slot *s, const uint8_t *p, size_t len, int inte
       /* A TLS write can wait on a readable socket. The caller parks
          the span and sync_watch arms readable instead of writable. */
       if (s->xc) s->wr_blocked = sv->xt->write_wants_read(s->xc);
+      /* Slow-read bound: if the socket accepts no bytes for a whole
+         idle window, close the stalled writer. Any write progress
+         clears this deadline below. */
+      if (s->write_deadline == 0 && !s->hold_at)
+        s->write_deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
       return 0;
     }
     if (n <= 0) return -1;
+    s->write_deadline = 0;
     *wrote = (size_t)n;
     sv->writes_ok += 1;
     note_write(sv, (size_t)n);
@@ -884,6 +905,40 @@ static int after_write_step(Server *sv, Slot *s, int rc, const StepOut *o) {
 
 static int tail_owed(const Slot *s) { return s->tail_len > s->tail_off; }
 
+/* Arm a non-resetting deadline while a request head, cleartext preface
+   probe, or HTTP/2 frame/header-block is incomplete so a Slowloris
+   trickle cannot extend the connection indefinitely. */
+static void update_hdr_deadline(Server *sv, Slot *s) {
+  if (!s->used || s->hold_at) return;
+  if (s->app == 2) {
+    if (s->h2 && host_h2_in_partial(s->h2)) {
+      if (s->hdr_deadline == 0) s->hdr_deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+    } else {
+      s->hdr_deadline = 0;
+    }
+    return;
+  }
+  if (s->app == APP_PROBE) {
+    if (muro_http_step_in_len(&s->step) > 0) {
+      if (s->hdr_deadline == 0) s->hdr_deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+    } else {
+      s->hdr_deadline = 0;
+    }
+    return;
+  }
+  if (s->app == 1) {
+    int phase = muro_http_step_phase(&s->step);
+    if (phase == MURO_STEP_PH_READ && muro_http_step_in_len(&s->step) > 0 && !s->pend_len &&
+        !tail_owed(s)) {
+      if (s->hdr_deadline == 0) s->hdr_deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+    } else {
+      s->hdr_deadline = 0;
+    }
+    return;
+  }
+  s->hdr_deadline = 0;
+}
+
 /* The socket took part of a batch whose spans the step already
    counts as written. Keep the unwritten bytes here, with what the
    step asked for after them (d), and stop reading until they are out
@@ -975,6 +1030,7 @@ static int tail_finish(Server *sv, Slot *s) {
     return 1;
   }
   s->want_write = s->tail_wr;
+  if (!s->want_write) s->write_deadline = 0;
   s->deadline = s->tail_deadline;
   /* An absolute time from before a slow write is not a fresh window. */
   if (s->deadline && s->deadline < now + (uint64_t)sv->idle_ms) s->deadline = now + (uint64_t)sv->idle_ms;
@@ -1225,6 +1281,7 @@ static void drive(Server *sv, Slot *s, StepIn *in) {
     }
     s->want_read = out.read_more;
     s->want_write = out.write_more;
+    if (!s->want_write) s->write_deadline = 0;
     s->deadline = out.wake_at;
     s->pend = NULL;
     s->pend_len = 0;
@@ -1248,6 +1305,7 @@ static void h2_flush(Server *sv, Slot *s) {
     p = host_h2_pending(s->h2, &n);
     if (!p || n == 0) {
       s->want_write = 0;
+      s->write_deadline = 0;
       s->want_read = host_h2_want_read(s->h2);
       if (host_h2_closing(s->h2)) close_slot(sv, s);
       return;
@@ -1386,6 +1444,7 @@ static void h2_readable(Server *sv, Slot *s, int hangup) {
     ssize_t n = slot_read(sv, s, buf, sizeof buf);
     if (n > 0) {
       got = 1;
+      host_h2_set_now(s->h2, host_poll_now_ms());
       if (host_h2_input(s->h2, buf, (size_t)n) < 0) {
         /* GOAWAY is queued. Stop reading and let h2_flush write it. */
         s->want_read = 0;
@@ -1412,7 +1471,10 @@ static void h2_readable(Server *sv, Slot *s, int hangup) {
   if (got && !host_h2_closing(s->h2))
     s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
   h2_flush(sv, s);
-  if (s->used) sync_watch(sv, s);
+  if (s->used) {
+    update_hdr_deadline(sv, s);
+    sync_watch(sv, s);
+  }
 }
 
 static int ws_send_cb(void *ws, int op, const uint8_t *p, size_t n) {
@@ -1462,6 +1524,7 @@ static void ws_flush(Server *sv, Slot *s) {
       }
       s->want_read = 1;
       s->want_write = 0;
+      s->write_deadline = 0;
       return;
     }
     er = emit_span(sv, s, p, n, 0, &wrote);
@@ -1714,6 +1777,7 @@ static void resume_write(Server *sv, Slot *s) {
   if (s->used) {
     ws_consider(sv, s);
     if (s->used) flush_peer_eof(sv, s);
+    if (s->used) update_hdr_deadline(sv, s);
     if (s->used) sync_watch(sv, s);
   }
 }
@@ -1729,8 +1793,10 @@ static void promote_h2c(Server *sv, Slot *s, const uint8_t *buf, size_t len, int
     return;
   }
   s->app = 2;
+  s->hdr_deadline = 0;
   s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
   s->want_read = 1;
+  host_h2_set_now(s->h2, host_poll_now_ms());
   if (len > 0 && host_h2_input(s->h2, buf, len) < 0) s->want_read = 0;
   /* host_h2_input copied buf into its own buffer; drop the HTTP/1.1 buffers. */
   release_h1_step(s);
@@ -1852,6 +1918,7 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
        arms now+idle. */
     if (dec == H2C_NEED && !hit_eof && !hangup) {
       if (got) s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+      update_hdr_deadline(sv, s);
       if (s->used) sync_watch(sv, s);
       return;
     }
@@ -1889,6 +1956,7 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
   if (s->used) {
     ws_consider(sv, s);
     if (s->used) flush_peer_eof(sv, s);
+    if (s->used) update_hdr_deadline(sv, s);
     if (s->used) sync_watch(sv, s);
   }
 }
@@ -1980,7 +2048,40 @@ static void release_due(Server *sv, uint64_t now) {
 static void on_tick(Server *sv, Slot *s, uint64_t now) {
   int phase;
   StepIn in;
-  if (!s->used || s->deadline == 0 || s->deadline > now) return;
+  int hdr_due;
+  int idle_due;
+  if (!s->used) return;
+  if (s->write_deadline != 0 && s->write_deadline <= now) {
+    if (!fd_skipped(s->fd) && (!s->hold_at || tail_owed(s))) {
+      close_slot(sv, s);
+      return;
+    }
+  }
+  hdr_due = s->hdr_deadline != 0 && s->hdr_deadline <= now;
+  idle_due = s->deadline != 0 && s->deadline <= now;
+  if (!hdr_due && !idle_due) return;
+  if (hdr_due && !idle_due) {
+    if (s->hold_at || fd_skipped(s->fd)) return;
+    s->hdr_deadline = 0;
+    if (s->app == 2) {
+      s->deadline = 0;
+      host_h2_idle(s->h2);
+      h2_flush(sv, s);
+      if (s->used) sync_watch(sv, s);
+      return;
+    }
+    if (s->app == APP_PROBE) {
+      s->deadline = now;
+    } else if (s->app == 1) {
+      phase = muro_http_step_phase(&s->step);
+      if (phase != MURO_STEP_PH_READ) return;
+      s->deadline = now;
+    } else {
+      return;
+    }
+  } else if (hdr_due) {
+    s->hdr_deadline = 0;
+  }
   /* The hold deadline is the timer heap. The step's own deadline
      waits until the held span is out. Unsent bytes from before the
      hold are still bounded by idle_ms. */
@@ -2341,6 +2442,16 @@ static Slot *find_slot(Server *sv, int fd) {
   return NULL;
 }
 
+static uint64_t slot_soonest_deadline(const Slot *s) {
+  uint64_t d = 0;
+  if (!s->used) return 0;
+  if (s->deadline != 0 && (!s->hold_at || tail_owed(s))) d = s->deadline;
+  if (s->hdr_deadline != 0 && !s->hold_at && (d == 0 || s->hdr_deadline < d)) d = s->hdr_deadline;
+  if (s->write_deadline != 0 && (!s->hold_at || tail_owed(s)) && (d == 0 || s->write_deadline < d))
+    d = s->write_deadline;
+  return d;
+}
+
 static void arm_soonest(Server *sv) {
   uint64_t soon = 0;
   uint64_t now;
@@ -2348,11 +2459,10 @@ static void arm_soonest(Server *sv) {
   int i;
   int any = 0;
   for (i = 0; i < sv->slot_cap; i++) {
-    Slot *s = slot_at(sv, i);
-    if (!s->used || s->deadline == 0) continue;
-    if (s->hold_at && !tail_owed(s)) continue;
-    if (!any || s->deadline < soon) {
-      soon = s->deadline;
+    uint64_t d = slot_soonest_deadline(slot_at(sv, i));
+    if (d == 0) continue;
+    if (!any || d < soon) {
+      soon = d;
       any = 1;
     }
   }

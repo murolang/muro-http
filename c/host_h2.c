@@ -246,6 +246,20 @@ struct HostH2 {
   uint8_t date_rep[8];
   size_t date_rep_len;
   uint64_t date_gen;
+  /* Per-connection DoS and rate-window counters checked against the
+     bounds defined in priv/muro/http2/h2.muro. */
+  uint64_t rate_window_start;
+  uint64_t rate_now_ms;
+  int rate_clock_set;
+  uint64_t win_settings;
+  uint64_t win_pings;
+  uint64_t win_peer_resets;
+  uint64_t win_server_resets;
+  uint64_t win_priorities;
+  uint64_t win_small_wu;
+  uint64_t win_control;
+  uint64_t consec_empty;
+  uint64_t hdr_conts;
 };
 
 static muro__slice S(const uint8_t *p, size_t n) {
@@ -437,34 +451,32 @@ static int dec_str(HostH2 *c, const uint8_t *b, uint64_t off, uint64_t len, uint
   return 0;
 }
 
-/* 0 filled, -1 a bad index, -2 a copy could not be allocated. */
-static int take_index(HostH2 *c, uint64_t idx, H2Span *f) {
+/* Lookup static or dynamic entry without copying into c->scr.
+   0 ok, -1 invalid index. */
+static int lookup_index(const HostH2 *c, uint64_t idx, const uint8_t **np, size_t *nl,
+                        const uint8_t **vp, size_t *vl) {
   const H2Dyn *d = &c->dec;
-  const uint8_t *np, *vp;
-  size_t nl, vl;
   if (hpack_staticValid(idx)) {
     muro__slice sn = hpack_staticName(idx);
     muro__slice sv = hpack_staticValue(idx);
-    np = sn.p;
-    nl = sn.n;
-    vp = sv.p;
-    vl = sv.n;
-  } else {
+    *np = sn.p;
+    *nl = sn.n;
+    *vp = sv.p;
+    *vl = sv.n;
+    return 0;
+  }
+  {
     uint64_t pos, slot;
     if (idx < 62 || !d->slots) return -1;
     pos = hpack_dynPos(idx);
     if (pos >= d->count) return -1;
     slot = hpack_ringSlot(d->top, pos, d->slots);
-    np = d->ent[slot].name;
-    nl = d->ent[slot].nl;
-    vp = d->ent[slot].value;
-    vl = d->ent[slot].vl;
+    *np = d->ent[slot].name;
+    *nl = d->ent[slot].nl;
+    *vp = d->ent[slot].value;
+    *vl = d->ent[slot].vl;
+    return 0;
   }
-  if (scr_put(c, np, nl, &f->no) < 0) return -2;
-  f->nl = nl;
-  if (scr_put(c, vp, vl, &f->vo) < 0) return -2;
-  f->vl = vl;
-  return 0;
 }
 
 static void keep_or_free(uint8_t **b, size_t *cap) {
@@ -554,8 +566,30 @@ static void goaway(HostH2 *c, uint64_t code) {
   (void)put_frame(c, 8, (uint64_t)h2_muro__tag_FrameType_ftGoaway, 0, 0, p);
 }
 
+static int check_bound_verdict(HostH2 *c, h2_Verdict v) {
+  if (h2_classOf(v) == h2_muro__tag_Class_clsConn) {
+    goaway(c, (uint64_t)h2_codeOf(v));
+    return -1;
+  }
+  return 0;
+}
+
+static int note_control_frame(HostH2 *c) {
+  c->win_control += 1;
+  return check_bound_verdict(c, h2_checkControlFramesDefault(c->win_control));
+}
+
 static void emit_rst(HostH2 *c, uint64_t sid, uint64_t code) {
   uint8_t p[4];
+  if (c->goaway) return;
+  /* MadeYouReset protection (CVE-2025-8671): cap server-emitted error
+     RST_STREAM frames per window. NO_ERROR early-response resets (413)
+     are not stream errors. */
+  if (code != (uint64_t)h2_muro__tag_ErrCode_noError) {
+    c->win_server_resets += 1;
+    if (check_bound_verdict(c, h2_checkServerResetsDefault(c->win_server_resets)) < 0) return;
+    if (note_control_frame(c) < 0) return;
+  }
   put_u32(p, code);
   (void)put_frame(c, 4, (uint64_t)h2_muro__tag_FrameType_ftRstStream, 0, sid, p);
 }
@@ -1091,9 +1125,13 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
                         int end_stream, int keep) {
   H2Span tmp[H2_FIELDS];
   int nt = 0;
+  uint64_t nfields = 0;
+  uint64_t uncomp = 0;
+  uint64_t updates = 0;
   uint64_t off = 0;
   uint8_t seen = 0;
   int same_table = 1;
+  int rc = 0;
   h2sem_Hs hs = h2sem_hsInit();
   h2sem_Mode mode =
       trailer ? h2sem_muro__tag_Mode_mTrailer : h2sem_muro__tag_Mode_mRequest;
@@ -1116,34 +1154,72 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
     H2Span fs = {0, 0, 0, 0};
     if (st) {
       goaway(c, hpack_h2Code(st));
-      return -1;
+      rc = -1;
+      goto out;
     }
     rep = hpack_fldRep(f);
     idx = hpack_fldIdx(f);
     if (rep == 2) {
+      updates += 1;
+      if (check_bound_verdict(c, h2_checkTableUpdatesDefault(updates)) < 0) {
+        rc = -1;
+        goto out;
+      }
       same_table = 0;
       dyn_set_cap(&c->dec, idx);
     } else {
-      if (keep && nt >= H2_FIELDS) {
-        goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
-        return -1;
+      const uint8_t *np = NULL;
+      const uint8_t *vp = NULL;
+      size_t nl = 0, vl = 0;
+      size_t scr_mark = c->scr_len;
+      nfields += 1;
+      if (check_bound_verdict(c, h2_checkHeaderFieldsDefault(nfields)) < 0) {
+        rc = -1;
+        goto out;
       }
-      if (rep == 0 || idx != 0) {
-        int trc = take_index(c, idx, &fs);
-        if (trc < 0) {
-          goaway(c, (uint64_t)(trc == -2 ? h2_muro__tag_ErrCode_internalError
-                                         : h2_muro__tag_ErrCode_compressionError));
-          return -1;
+      if (rep == 0) {
+        if (lookup_index(c, idx, &np, &nl, &vp, &vl) < 0) {
+          goaway(c, (uint64_t)h2_muro__tag_ErrCode_compressionError);
+          rc = -1;
+          goto out;
         }
-      }
-      if (rep != 0) {
-        if (idx == 0) {
+        if (check_bound_verdict(c, h2_checkHeaderListDefault(uncomp, (uint64_t)nl, (uint64_t)vl)) < 0) {
+          rc = -1;
+          goto out;
+        }
+        uncomp = h2_hdrListNext(uncomp, (uint64_t)nl, (uint64_t)vl);
+        if (keep) {
+          if (scr_put(c, np, nl, &fs.no) < 0 || scr_put(c, vp, vl, &fs.vo) < 0) {
+            goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+            rc = -1;
+            goto out;
+          }
+          fs.nl = nl;
+          fs.vl = vl;
+        }
+      } else {
+        if (idx != 0) {
+          if (lookup_index(c, idx, &np, &nl, &vp, &vl) < 0) {
+            goaway(c, (uint64_t)h2_muro__tag_ErrCode_compressionError);
+            rc = -1;
+            goto out;
+          }
+          fs.nl = nl;
+          if (keep) {
+            if (scr_put(c, np, nl, &fs.no) < 0) {
+              goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+              rc = -1;
+              goto out;
+            }
+          }
+        } else {
           int nrc = dec_str(c, blk, hpack_fldNameOff(f), hpack_fldNameLen(f), hpack_fldNameHuff(f),
                             &fs.no, &fs.nl);
           if (nrc < 0) {
             goaway(c, (uint64_t)(nrc == -2 ? h2_muro__tag_ErrCode_internalError
                                            : h2_muro__tag_ErrCode_compressionError));
-            return -1;
+            rc = -1;
+            goto out;
           }
         }
         {
@@ -1152,46 +1228,62 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
           if (vrc < 0) {
             goaway(c, (uint64_t)(vrc == -2 ? h2_muro__tag_ErrCode_internalError
                                            : h2_muro__tag_ErrCode_compressionError));
-            return -1;
+            rc = -1;
+            goto out;
           }
         }
+        if (check_bound_verdict(c, h2_checkHeaderListDefault(uncomp, (uint64_t)fs.nl,
+                                                             (uint64_t)fs.vl)) < 0) {
+          rc = -1;
+          goto out;
+        }
+        uncomp = h2_hdrListNext(uncomp, (uint64_t)fs.nl, (uint64_t)fs.vl);
         if (rep == 1) {
+          const uint8_t *name_ptr = (idx != 0) ? np : (c->scr + fs.no);
           same_table = 0;
-          if (dyn_add(&c->dec, c->scr + fs.no, fs.nl, c->scr + fs.vo, fs.vl) < 0) {
+          if (dyn_add(&c->dec, name_ptr, fs.nl, c->scr + fs.vo, fs.vl) < 0) {
             goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
-            return -1;
+            rc = -1;
+            goto out;
           }
         }
       }
       if (keep) {
         tmp[nt++] = fs;
         hs = h2sem_fieldStep(mode, hs, S(c->scr + fs.no, fs.nl), S(c->scr + fs.vo, fs.vl));
+      } else {
+        c->scr_len = scr_mark;
       }
     }
     seen = hpack_seenAfter(seen, f);
     next = hpack_fldNext(f);
     if (next <= off || next > n) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_compressionError);
-      return -1;
+      rc = -1;
+      goto out;
     }
     off = next;
   }
-  if (!keep) return 0;
+  if (!keep) goto out;
   hs = h2sem_blockEndWith(mode, hs, (uint64_t)end_stream);
   if (h2sem_hsFault(hs)) {
     stream_rst(c, s, h2sem_hsCode(hs));
-    return 0;
+    goto out;
   }
-  if (trailer) return 0;
+  if (trailer) goto out;
   if (fields_set(s, c->scr, c->scr_len, tmp, nt) < 0) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
-    return -1;
+    rc = -1;
+    goto out;
   }
   s->has_len = h2sem_hsHasLength(hs);
   s->length = h2sem_hsLength(hs);
   s->headers_done = 1;
   if (same_table) rq_store(c, blk, n, tmp, nt, s->has_len, s->length);
-  return 0;
+out:
+  c->scr_len = 0;
+  keep_or_free(&c->scr, &c->scr_cap);
+  return rc;
 }
 
 static int reject_too_large(HostH2 *c, H2Stream *s);
@@ -1212,8 +1304,10 @@ static int finish_block(HostH2 *c, H2Stream *s) {
   n = s->hdr_len;
   rc = decode_block(c, s, blk, n, trailer, s->hdr_es, drop ? 0 : 1);
   clear_hdr(s);
+  c->hdr_conts = 0;
   s->block_drop = 0;
   if (rc < 0 || c->goaway || s->rst_sent || drop) return rc < 0 ? rc : 0;
+  c->consec_empty = 0;
   if (!trailer && !s->discard && !s->responded &&
       h2sem_bodyHeaderAdmit(s->has_len, s->length, c->max_body, (uint64_t)s->hdr_es) ==
           h2sem_muro__tag_BodyAdmit_baTooLarge) {
@@ -2402,7 +2496,11 @@ static int on_settings(HostH2 *c, const uint8_t *p, uint64_t len, uint64_t flags
     goaway(c, err);
     return -1;
   }
-  if (flags & h2_flagAck()) return 0;
+  if (flags & h2_flagAck()) return note_control_frame(c);
+  if (check_bound_verdict(c, h2_checkSettingsParamsDefault(len)) < 0) return -1;
+  c->win_settings += 1;
+  if (check_bound_verdict(c, h2_checkSettingsFramesDefault(c->win_settings)) < 0) return -1;
+  if (note_control_frame(c) < 0) return -1;
   for (i = 0; i + 6 <= (size_t)len; i += 6) {
     uint64_t id = (h2_oct(sl, i) << 8) | h2_oct(sl, i + 1);
     uint64_t val = h2_be32(h2_oct(sl, i + 2), h2_oct(sl, i + 3), h2_oct(sl, i + 4), h2_oct(sl, i + 5));
@@ -2504,6 +2602,13 @@ static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const u
   }
   data = p + skip;
   data_n = (size_t)flen - skip - pad;
+  if (data_n == 0 && !es) {
+    c->consec_empty += 1;
+    if (check_bound_verdict(c, h2_checkEmptyFramesDefault(c->consec_empty)) < 0) return -1;
+    if (note_control_frame(c) < 0) return -1;
+  } else {
+    c->consec_empty = 0;
+  }
   sw = s ? s->recv_win : (int64_t)c->recv_init_window;
   held = s ? s->recv_held : 0;
   alive = s && !drop && !s->rst_sent && !s->discard && !s->responded;
@@ -2582,10 +2687,13 @@ static int take_hdr_frag(HostH2 *c, H2Stream *s, uint64_t flags, const uint8_t *
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
       return -1;
     }
+    c->hdr_conts = 0;
     frag = p + off;
     fn = n;
     s->hdr_es = (flags & h2_flagEndStream()) ? 1 : 0;
   } else {
+    c->hdr_conts += 1;
+    if (check_bound_verdict(c, h2_checkContinuationsDefault(c->hdr_conts)) < 0) return -1;
     frag = p;
     fn = (size_t)len;
   }
@@ -2673,7 +2781,11 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
     goaway(c, (uint64_t)ecode);
     return -1;
   }
-  if (cls == h2_muro__tag_Class_clsIgnore) return 0;
+  if (cls == h2_muro__tag_Class_clsIgnore) {
+    c->consec_empty += 1;
+    if (check_bound_verdict(c, h2_checkEmptyFramesDefault(c->consec_empty)) < 0) return -1;
+    return note_control_frame(c);
+  }
   if (cls == h2_muro__tag_Class_clsStream) {
     int headers = ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders;
     st = state_recv(c, ty, flags, sid, &s, &code);
@@ -2701,7 +2813,10 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
   }
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftSettings) return on_settings(c, p, len, flags);
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftPing) {
-    if (flags & h2_flagAck()) return 0;
+    if (flags & h2_flagAck()) return note_control_frame(c);
+    c->win_pings += 1;
+    if (check_bound_verdict(c, h2_checkPingFramesDefault(c->win_pings)) < 0) return -1;
+    if (note_control_frame(c) < 0) return -1;
     if (put_frame(c, 8, (uint64_t)h2_muro__tag_FrameType_ftPing, h2_flagAck(), 0, p) < 0) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
@@ -2714,6 +2829,11 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
   }
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate) {
     uint64_t incr = h2_wordAt(S(p, (size_t)len), 0);
+    if (h2_isSmallWindowUpdate(incr)) {
+      c->win_small_wu += 1;
+      if (check_bound_verdict(c, h2_checkSmallWindowUpdatesDefault(c->win_small_wu)) < 0) return -1;
+      if (note_control_frame(c) < 0) return -1;
+    }
     if (sid == 0) {
       if (wu_apply(0, &c->send_conn, incr, &code) < 0) {
         goaway(c, code);
@@ -2760,6 +2880,9 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
     return on_data(c, s, sid, flags, p, len, 0);
   }
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftRstStream) {
+    c->win_peer_resets += 1;
+    if (check_bound_verdict(c, h2_checkPeerResetsDefault(c->win_peer_resets)) < 0) return -1;
+    if (note_control_frame(c) < 0) return -1;
     st = state_recv(c, ty, flags, sid, &s, &code);
     if (st < 0) {
       goaway(c, code);
@@ -2774,6 +2897,9 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
     return 0;
   }
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftPriority) {
+    c->win_priorities += 1;
+    if (check_bound_verdict(c, h2_checkPriorityFramesDefault(c->win_priorities)) < 0) return -1;
+    if (note_control_frame(c) < 0) return -1;
     st = state_recv(c, ty, flags, sid, &s, &code);
     if (st < 0) {
       goaway(c, code);
@@ -2918,7 +3044,7 @@ static int queue_preface_settings(HostH2 *c) {
     (uint32_t)c->max_streams,
     (uint32_t)c->recv_init_window,
     16384,
-    (uint32_t)h2_defaultMaxHeaderBlock()
+    (uint32_t)h2_defaultMaxHeaderList()
   };
   int i;
   for (i = 0; i < 6; i++) {
@@ -3048,6 +3174,32 @@ int host_h2_want_read(const HostH2 *c) {
   if (!c || c->goaway) return 0;
   if (out_live(c) >= H2_OUT_PAUSE) return 0;
   return 1;
+}
+
+void host_h2_set_now(HostH2 *c, uint64_t now_ms) {
+  if (!c) return;
+  c->rate_now_ms = now_ms;
+  if (!c->rate_clock_set) {
+    c->rate_clock_set = 1;
+    c->rate_window_start = now_ms;
+    return;
+  }
+  if (now_ms >= c->rate_window_start &&
+      now_ms - c->rate_window_start >= (uint64_t)HOST_H2_RATE_WINDOW_MS) {
+    c->rate_window_start = now_ms;
+    c->win_settings = 0;
+    c->win_pings = 0;
+    c->win_peer_resets = 0;
+    c->win_server_resets = 0;
+    c->win_priorities = 0;
+    c->win_small_wu = 0;
+    c->win_control = 0;
+  }
+}
+
+int host_h2_in_partial(const HostH2 *c) {
+  if (!c || c->goaway) return 0;
+  return !c->preface_ok || in_have(c) > 0 || c->expect != 0;
 }
 
 int host_h2_closing(const HostH2 *c) {

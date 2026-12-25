@@ -173,13 +173,32 @@ static int feed_ck(struct HostIn *in, uint8_t b, uint8_t *emit, int *did) {
   uint64_t total = ckTotal(in->ck);
   *did = 0;
   if (prev == 8 || prev == 9) return 0;
-  if (prev == 2 && b == '\n' && rem > 0) {
-    /* The size line just finished. Reject before any of this chunk
-       is copied out. If the 200 is already on the wire, the caller
-       closes. That close is not a second status. */
-    if (rem > in->max_body || total > in->max_body || rem > in->max_body - total) {
-      in->err = 413;
+  /* Bound per-chunk size+extension lines and total trailer octets so
+     leading zeros, oversized chunk extensions, or trailer floods cannot
+     spin the streamed chunk decoder indefinitely. */
+  if (prev == 0 || prev == 1 || prev == 2) {
+    in->ck_line_len += 1;
+    if (in->ck_line_len > HOST_IN_MAX_CHUNK_LINE) {
+      in->err = 400;
       return -1;
+    }
+  } else if (prev == 6 || prev == 7) {
+    in->ck_trailer_len += 1;
+    if (in->ck_trailer_len > HOST_IN_MAX_TRAILERS) {
+      in->err = 400;
+      return -1;
+    }
+  }
+  if (prev == 2 && b == '\n') {
+    in->ck_line_len = 0;
+    if (rem > 0) {
+      /* The size line just finished. Reject before any of this chunk
+         is copied out. If the 200 is already on the wire, the caller
+         closes. That close is not a second status. */
+      if (rem > in->max_body || total > in->max_body || rem > in->max_body - total) {
+        in->err = 413;
+        return -1;
+      }
     }
   }
   if (prev == 0) {
@@ -216,6 +235,8 @@ static int decode_chunked(struct HostIn *in, const uint8_t *p, size_t n) {
   size_t cap = 0;
   uint8_t *out = NULL;
   in->ck = ckStart();
+  in->ck_line_len = 0;
+  in->ck_trailer_len = 0;
   for (i = 0; i < n; i++) {
     uint8_t em = 0;
     int did = 0;
@@ -313,6 +334,8 @@ int host_in_bind(struct HostIn *in, const uint8_t *buf, size_t n, MuroHttpReques
   if (te == 1 && in->captured) {
     in->kind = IN_CHUNK;
     in->ck = ckStart();
+    in->ck_line_len = 0;
+    in->ck_trailer_len = 0;
     in->open = 1;
     req->body.p = NULL;
     req->body.n = 0;

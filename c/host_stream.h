@@ -16,6 +16,9 @@
 #include "muro_http.h"
 #include "conn.h"
 
+#define HOST_IN_MAX_CHUNK_LINE 4096u
+#define HOST_IN_MAX_TRAILERS 16384u
+
 struct HostIn;
 
 struct MuroHttpBody {
@@ -43,6 +46,8 @@ struct HostIn {
   size_t scratch_len;
   size_t scratch_off;
   Ck ck;
+  size_t ck_line_len;
+  size_t ck_trailer_len;
   int kind;
   int captured;
   int open;
