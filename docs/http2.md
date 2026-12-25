@@ -174,14 +174,15 @@ defaultMaxControlFrames : U64       -- 512
 no `U64` addition can wrap, and `hdrListNext` advances the running sum.
 `checkSettingsParams` / `checkSettingsParamsDefault` bound the number of
 6-octet parameters in one `SETTINGS` frame without multiplication
-overflow. The per-category `*Default` wrappers (`checkHeaderFieldsDefault`,
-`checkContinuationsDefault`, `checkTableUpdatesDefault`,
+overflow. In `c/host_h2.c`, `checkHeaderFieldsDefault`,
+`checkContinuationsDefault`, and `checkTableUpdatesDefault` are enforced
+per header block; `checkEmptyFramesDefault` bounds consecutive empty or
+ignored frames (reset on real progress); and
 `checkSettingsFramesDefault`, `checkPingFramesDefault`,
 `checkPeerResetsDefault`, `checkServerResetsDefault`,
-`checkPriorityFramesDefault`, `checkEmptyFramesDefault`,
-`isSmallWindowUpdate`, `checkSmallWindowUpdatesDefault`, and
-`checkControlFramesDefault`) are enforced by `c/host_h2.c` across a
-10-second tumbling window (`HOST_H2_RATE_WINDOW_MS`) fed by
+`checkPriorityFramesDefault`, `checkSmallWindowUpdatesDefault` (using
+`isSmallWindowUpdate`), and `checkControlFramesDefault` are enforced
+across a 10-second tumbling window (`HOST_H2_RATE_WINDOW_MS`) fed by
 `host_h2_set_now`. See [security-audit.md](security-audit.md).
 
 ## Stream states

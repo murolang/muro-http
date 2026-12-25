@@ -70,6 +70,14 @@ class Srv:
                 self.proc.wait()
         return self.proc.returncode
 
+    def stop_rusage(self):
+        if self.proc.poll() is None:
+            self.proc.send_signal(15)
+        _pid, status, ru = os.wait4(self.proc.pid, 0)
+        rc = os.waitstatus_to_exitcode(status)
+        self.proc.returncode = rc
+        return rc, ru
+
 
 def make_cert(d):
     cert = os.path.join(d, "server.pem")
@@ -264,6 +272,19 @@ class H2Reader:
         self.sock = sock
         self.buf = bytearray()
 
+    def pop_frame(self):
+        if len(self.buf) < 9:
+            return None
+        length = int.from_bytes(self.buf[0:3], "big")
+        if len(self.buf) < 9 + length:
+            return None
+        ty = self.buf[3]
+        flags = self.buf[4]
+        sid = int.from_bytes(self.buf[5:9], "big") & 0x7FFFFFFF
+        payload = bytes(self.buf[9 : 9 + length])
+        del self.buf[: 9 + length]
+        return ty, flags, sid, payload
+
     def next_frame(self, timeout=3.0):
         self.sock.settimeout(timeout)
         while len(self.buf) < 9:
@@ -291,9 +312,19 @@ class H2Reader:
         return ty, flags, sid, payload
 
 
-def h2_open_h2c(port, timeout=3.0):
-    s = raw_connect(port, timeout=timeout)
-    s.sendall(PREFACE + h2_settings())
+def h2_open_h2c(port, timeout=3.0, rcvbuf=None, init_window=None):
+    if rcvbuf is not None:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        s.settimeout(timeout)
+        s.connect((HOST, port))
+    else:
+        s = raw_connect(port, timeout=timeout)
+    pairs = [(4, init_window)] if init_window is not None else ()
+    init_flight = PREFACE + h2_settings(pairs)
+    if init_window is not None and init_window > 65535:
+        init_flight += h2_wu(0, init_window - 65535)
+    s.sendall(init_flight)
     r = H2Reader(s)
     saw_srv_settings = False
     saw_ack = False
@@ -500,17 +531,24 @@ def run_h1_cves(port):
             expect_h1_reject(port, hdr + body, 400, lbl)
         # Valid small leading zeros and valid RFC 9112 §7.1.1 chunk extension accepted.
         expect_h1_ok(port, hdr + b"000005;ext=1;q=\"ok\"\r\nhello\r\n0\r\n\r\n", b"hello", "valid-ext")
-        # Streamed chunked request past bodyLimit (16384): long leading-zero line (>4096) rejected 400!
+        # Streamed chunked request past bodyLimit (16384): split sends so the first
+        # read leaves the chunked body incomplete with tail > 16384 (streamTake == 1),
+        # genuinely routing the second chunk line through read_chunk -> feed_ck.
         first_chunk = b"4100\r\n" + b"a" * 0x4100 + b"\r\n"
-        bad_second = b"0" * 4200 + b"\r\n\r\n"
-        s = raw_connect(port)
-        try:
-            s.sendall(hdr + first_chunk + bad_second)
-            st, _h, _b, _r = read_h1_resp(s)
-            if st != 400:
-                raise Fail("streamed long-zeros status %d, want 400" % st)
-        finally:
-            s.close()
+        for lbl, bad_second in [
+            ("streamed-long-zeros", b"0" * 4200 + b"\r\n\r\n"),
+            ("streamed-long-ext", b"5;x=" + b"a" * 4200 + b"\r\nhello\r\n0\r\n\r\n"),
+        ]:
+            s = raw_connect(port)
+            try:
+                s.sendall(hdr + first_chunk)
+                time.sleep(0.05)
+                send_ignoring_broken_pipe(s, bad_second)
+                st, hdrs, _b, _r = read_h1_resp(s)
+                if st != 400 or hdrs.get("connection", "").lower() != "close":
+                    raise Fail("%s: status %d hdrs %r, want 400 close" % (lbl, st, hdrs))
+            finally:
+                s.close()
 
     def malformed_trailers():
         hdr = b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"
@@ -538,10 +576,23 @@ def run_h1_cves(port):
                 raise Fail("trailer framing desync: %d/%r %d/%r" % (st1, b1, st2, b2))
         finally:
             s.close()
-        # Streamed oversized trailers (>16384 bytes) rejected 400.
-        big_first = b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n4100\r\n" + b"a" * 0x4100 + b"\r\n0\r\n"
-        big_tr = (b"X-T: " + b"t" * 100 + b"\r\n") * 200 + b"\r\n"
-        expect_h1_reject(port, big_first + big_tr, 400, "streamed-oversize-trailers")
+        # Streamed oversized trailers (>16384 bytes) via split send (streamTake == 1 -> read_chunk).
+        big_first = (
+            b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n4100\r\n"
+            + b"a" * 0x4100
+            + b"\r\n"
+        )
+        big_tr = b"0\r\n" + (b"X-T: " + b"t" * 100 + b"\r\n") * 200 + b"\r\n"
+        s = raw_connect(port)
+        try:
+            s.sendall(big_first)
+            time.sleep(0.05)
+            send_ignoring_broken_pipe(s, big_tr)
+            st, hdrs, _b, _r = read_h1_resp(s)
+            if st != 400 or hdrs.get("connection", "").lower() != "close":
+                raise Fail("streamed-oversize-trailers: status %d hdrs %r, want 400 close" % (st, hdrs))
+        finally:
+            s.close()
 
     def authority_mismatch():
         # RFC 9112 §3.2.2: valid absolute-form with Host present (even mismatched) is accepted
@@ -797,6 +848,30 @@ def run_h2_cves(port):
         finally:
             s.close()
 
+    def control_frame_aggregate():
+        # Unsolicited PING ACK flood hits aggregate defaultMaxControlFrames (512).
+        s, r = h2_open_h2c(port)
+        try:
+            send_ignoring_broken_pipe(s, h2_ping(ack=True) * 520)
+            wait_goaway(r, 11, "ping-ack-aggregate")
+        finally:
+            s.close()
+        # Mixed control frames all below individual caps still hit aggregate 512.
+        s, r = h2_open_h2c(port)
+        try:
+            burst = bytearray()
+            burst += h2_settings() * 55
+            burst += h2_ping() * 55
+            burst += h2_priority(1, dep=0) * 120
+            burst += h2_wu(0, 1) * 200
+            for i in range(90):
+                sid = 2 * i + 1
+                burst += h2_headers(sid, POST_H2, end_stream=False) + h2_rst(sid, 8)
+            send_ignoring_broken_pipe(s, bytes(burst))
+            wait_goaway(r, 11, "mixed-control-aggregate")
+        finally:
+            s.close()
+
     check("cve-h2-rapid-reset", rapid_reset)
     check("cve-h2-continuation-flood", continuation_flood)
     check("cve-h2-madeyoureset", madeyoureset)
@@ -808,6 +883,7 @@ def run_h2_cves(port):
     check("cve-h2-hpack-bomb-and-churn", hpack_bomb_and_churn)
     check("cve-h2-priority-abuse", priority_abuse)
     check("cve-h2-zero-byte-header-and-oversize-list", zero_byte_header_and_oversize_list)
+    check("cve-h2-control-frame-aggregate", control_frame_aggregate)
 
 
 # =========================================================================
@@ -885,12 +961,16 @@ def run_transport_checks(plain_bin):
                 s.close()
 
         def slowloris_h2():
+            # Trickle 18 empty CONTINUATION frames at 0.1 s intervals (1.8 s total,
+            # well under the 32-frame count cap) against --idle-ms 400. Server must
+            # emit GOAWAY or close DURING the trickle (well before 1.8 s), without
+            # waiting past idle_ms after the trickle stops.
             s, r = h2_open_h2c(port, timeout=3.0)
             try:
                 t0 = time.monotonic()
                 s.sendall(h2_headers(1, GET_H2, end_stream=True, end_headers=False))
                 got_goaway = False
-                for _ in range(12):
+                for _ in range(18):
                     time.sleep(0.1)
                     try:
                         s.sendall(h2_continuation(1, b"", end_headers=False))
@@ -899,62 +979,224 @@ def run_transport_checks(plain_bin):
                         break
                     s.setblocking(False)
                     try:
-                        chunk = s.recv(4096)
-                        if chunk == b"":
-                            got_goaway = True
-                            break
-                        if chunk:
+                        while True:
+                            chunk = s.recv(4096)
+                            if chunk == b"":
+                                got_goaway = True
+                                break
                             r.buf += chunk
                     except BlockingIOError:
                         pass
                     except ConnectionResetError:
                         got_goaway = True
-                        break
                     finally:
                         s.settimeout(3.0)
-                if not got_goaway:
-                    # Check if GOAWAY arrived in r.buf.
-                    f = r.next_frame(timeout=0.5)
-                    if f is not None and f[0] == 7:
-                        got_goaway = True
+                    while True:
+                        f = r.pop_frame()
+                        if f is None:
+                            break
+                        if f[0] == 7:
+                            got_goaway = True
+                            break
+                    if got_goaway:
+                        break
                 elapsed = time.monotonic() - t0
                 if not got_goaway:
-                    raise Fail("slowloris h2 stayed open %.2fs" % elapsed)
+                    raise Fail("slowloris h2 stayed open during %.2fs trickle" % elapsed)
+                if elapsed > 1.1:
+                    raise Fail("slowloris h2 took %.2fs (want <= 1.1s, idle_ms=0.4s)" % elapsed)
+            finally:
+                s.close()
+
+        def slowloris_h2_skip():
+            # Send a 9-byte oversized DATA frame header (len = 32768 > 16384 max_frame)
+            # triggering stream FRAME_SIZE_ERROR and c->skip = 32768 with in_have == 0,
+            # then trickle 1 byte every 0.1 s for up to 1.6 s. hdr_deadline must fire
+            # during the trickle (~0.4 s) rather than letting c->skip refresh idle.
+            s, r = h2_open_h2c(port, timeout=3.0)
+            try:
+                s.sendall(h2_headers(1, POST_H2, end_stream=False, end_headers=True))
+                t0 = time.monotonic()
+                # 9-byte DATA header claiming 32768-byte payload on stream 1.
+                oversize_hdr = (32768).to_bytes(3, "big") + bytes([0, 0]) + (1).to_bytes(4, "big")
+                s.sendall(oversize_hdr)
+                got_goaway = False
+                for _ in range(16):
+                    time.sleep(0.1)
+                    try:
+                        s.sendall(b"x")
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        got_goaway = True
+                        break
+                    s.setblocking(False)
+                    try:
+                        while True:
+                            chunk = s.recv(4096)
+                            if chunk == b"":
+                                got_goaway = True
+                                break
+                            r.buf += chunk
+                    except BlockingIOError:
+                        pass
+                    except ConnectionResetError:
+                        got_goaway = True
+                    finally:
+                        s.settimeout(3.0)
+                    while True:
+                        f = r.pop_frame()
+                        if f is None:
+                            break
+                        if f[0] == 7:
+                            got_goaway = True
+                            break
+                    if got_goaway:
+                        break
+                elapsed = time.monotonic() - t0
+                if not got_goaway:
+                    raise Fail("slowloris h2 skip stayed open during %.2fs trickle" % elapsed)
+                if elapsed > 1.1:
+                    raise Fail("slowloris h2 skip took %.2fs (want <= 1.1s, idle_ms=0.4s)" % elapsed)
+            finally:
+                s.close()
+
+        def h2_backpressure_survives():
+            # Healthy pipelined HTTP/2 burst held by output backpressure longer than
+            # --idle-ms (400 ms) must survive while making steady write progress, and
+            # must not be killed by a stale hdr_deadline after draining.
+            # 80 * 200 KiB = 16 MiB exceeds kernel loopback SO_SNDBUF so the server
+            # stays backpressured across H2_OUT_PAUSE and writes continuously past 2x idle_ms.
+            s, r = h2_open_h2c(port, timeout=5.0, rcvbuf=65536, init_window=32 * 1024 * 1024)
+            try:
+                get_200k = bytes([0x82, 0x86]) + enc_lit_idx(4, b"/gz/200000?pad=bin")
+                n_streams = 80
+                burst1 = b"".join(h2_headers(2 * i + 1, get_200k, end_stream=True) for i in range(40))
+                s.sendall(burst1)
+                # Let server fill H2_OUT_PAUSE and kernel send buffer, then queue more
+                # complete frames behind output backpressure.
+                time.sleep(0.05)
+                burst2 = b"".join(h2_headers(2 * i + 1, get_200k, end_stream=True) for i in range(40, n_streams))
+                burst2 += h2_ping(b"bp-alive")
+                s.sendall(burst2)
+
+                # Pace reads over the first 10 MiB (~0.95 s, > 2x idle_ms = 0.4 s) while
+                # > 6 MiB still remains to be written, then drain the tail at full speed
+                # so the server never sits idle waiting for the client to empty SO_SNDBUF.
+                t0 = time.monotonic()
+                done = {}
+                body_len = {}
+                tot = 0
+                next_pause = 512 * 1024
+                deadline = t0 + 8.0
+                while len(done) < n_streams:
+                    if time.monotonic() > deadline:
+                        raise Fail("h2 backpressure timeout (%d/%d done)" % (len(done), n_streams))
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        raise Fail("h2 backpressure closed early at %.2fs (%d/%d done)" % (time.monotonic() - t0, len(done), n_streams))
+                    tot += len(chunk)
+                    r.buf += chunk
+                    while True:
+                        f = r.pop_frame()
+                        if f is None:
+                            break
+                        ty, flags, sid, payload = f
+                        if ty == 7:
+                            code = int.from_bytes(payload[4:8], "big") if len(payload) >= 8 else -1
+                            raise Fail("h2 backpressure got GOAWAY(%d) at %.2fs (%d/%d done)" % (code, time.monotonic() - t0, len(done), n_streams))
+                        if ty == 0:
+                            body_len[sid] = body_len.get(sid, 0) + len(payload)
+                        if ty in (0, 1) and (flags & 1):
+                            done[sid] = True
+                    if tot < 10 * 1024 * 1024 and tot >= next_pause:
+                        next_pause += 512 * 1024
+                        time.sleep(0.05)
+                elapsed = time.monotonic() - t0
+                if elapsed < 0.75:
+                    raise Fail("h2 backpressure finished too fast (%.2fs) to test > idle_ms" % elapsed)
+                for i in range(n_streams):
+                    sid = 2 * i + 1
+                    if body_len.get(sid) != 200000:
+                        raise Fail("h2 backpressure stream %d len %r != 200000" % (sid, body_len.get(sid)))
+                # Wait briefly and send a follow-up request: no stale hdr_deadline may kill it.
+                time.sleep(0.15)
+                follow_sid = 2 * n_streams + 1
+                s.sendall(h2_headers(follow_sid, GET_H2, end_stream=True))
+                wait_stream_headers(r, follow_sid, "h2-bp-followup")
             finally:
                 s.close()
 
         def slow_read_h1():
-            # Force server write EAGAIN by capping client SO_RCVBUF and sending a large echo body,
-            # then refusing to read; server must close the stalled writer near idle_ms.
-            body = b"R" * (512 * 1024)
-            req = b"POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n" % len(body) + body
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-            s.settimeout(4.0)
-            s.connect((HOST, port))
+            # 1. Verify a stalled slow reader does not block another client on the shared server.
+            n_req = 250
+            expected_total = n_req * 60000
+            req = b"GET /gz/60000?pad=bin HTTP/1.1\r\nHost: t\r\n\r\n" * n_req
+            s_iso = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s_iso.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s_iso.settimeout(4.0)
+            s_iso.connect((HOST, port))
             try:
-                s.sendall(req)
-                # Verify another connection stays fast while this slow reader stalls.
-                t0 = time.monotonic()
+                s_iso.sendall(req)
+                t_iso = time.monotonic()
                 expect_h1_ok(port, b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", b"hello\n", "slow-read-isolation")
-                if time.monotonic() - t0 > 0.5:
+                if time.monotonic() - t_iso > 0.5:
                     raise Fail("slow reader blocked other client")
-                # Wait past idle_ms (400ms), then drain: must hit EOF well short of the full 512 KiB.
-                time.sleep(0.85)
-                got = 0
-                s.settimeout(1.5)
-                while True:
-                    try:
-                        chunk = s.recv(65536)
-                    except (ConnectionResetError, socket.timeout):
-                        break
-                    if not chunk:
-                        break
-                    got += len(chunk)
-                if got >= len(body):
-                    raise Fail("slow reader received full %d bytes instead of timing out" % got)
             finally:
-                s.close()
+                s_iso.close()
+
+            # 2. On a 1-slot server (--max-connections 1, --idle-ms 400), stall writes on
+            # 250 pipelined GET /gz/60000?pad=bin responses (each ~60 KiB < OUT_CAP, 15 MiB total).
+            # A second client blocks in the listen backlog until Slot.write_deadline closes
+            # slot 1, measuring the exact server close time portably without reading slot 1.
+            sr_srv = Srv(plain_bin, ["--idle-ms", "400", "--max-connections", "1", "--max-body", "1048576"])
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                s.settimeout(4.0)
+                s.connect((HOST, sr_srv.port))
+                try:
+                    t0 = time.monotonic()
+                    s.sendall(req)
+                    time.sleep(0.05)
+                    probe = raw_connect(sr_srv.port, timeout=3.0)
+                    try:
+                        probe.sendall(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                        pst, _ph, pbody, _pr = read_h1_resp(probe)
+                        close_elapsed = time.monotonic() - t0
+                    finally:
+                        probe.close()
+                    if pst != 200 or pbody != b"hello\n":
+                        raise Fail("slow reader probe resp %d %r" % (pst, pbody))
+                    if close_elapsed < 0.25:
+                        raise Fail("slow reader closed immediately in %.3fs (did not wait for write_deadline)" % close_elapsed)
+                    if close_elapsed > 1.5:
+                        raise Fail("slow reader took %.2fs to close (write_deadline did not fire)" % close_elapsed)
+                    # Drain buffered response bytes to EOF: must have written real 200 OK bytes
+                    # (got > 0) and stopped well short of the full 15 MiB.
+                    got = 0
+                    head_sample = b""
+                    s.settimeout(1.5)
+                    while True:
+                        try:
+                            chunk = s.recv(65536)
+                        except (ConnectionResetError, socket.timeout):
+                            break
+                        if not chunk:
+                            break
+                        if len(head_sample) < 32:
+                            head_sample += chunk[: 32 - len(head_sample)]
+                        got += len(chunk)
+                    if got <= 0:
+                        raise Fail("slow reader got 0 bytes (mitigation not exercised)")
+                    if not head_sample.startswith(b"HTTP/1.1 200 OK\r\n"):
+                        raise Fail("slow reader unexpected response prefix %r" % head_sample)
+                    if got >= expected_total:
+                        raise Fail("slow reader received full %d bytes instead of timing out" % got)
+                finally:
+                    s.close()
+            finally:
+                sr_rc = sr_srv.stop()
+            if sr_rc != 0:
+                raise Fail("slow reader server exit %r" % sr_rc)
 
         def half_open_and_idle():
             # Open 16 half-open idle connections (filling max-connections=16), wait past idle_ms,
@@ -1001,12 +1243,45 @@ def run_transport_checks(plain_bin):
         check("transport-slowloris-h1", slowloris_h1)
         check("transport-slowloris-probe", slowloris_probe)
         check("transport-slowloris-h2", slowloris_h2)
+        check("transport-slowloris-h2-skip", slowloris_h2_skip)
+        check("transport-h2-backpressure-survives", h2_backpressure_survives)
         check("transport-slow-read-h1", slow_read_h1)
         check("transport-half-open-and-idle", half_open_and_idle)
         check("transport-memory-cap-under-load", memory_cap_under_load)
     finally:
         rc = srv.stop()
     check("transport-server-clean-exit", lambda: None if rc == 0 else (_ for _ in ()).throw(Fail("exit %r" % rc)))
+
+    def streamed_body_no_spin():
+        # Split HTTP/1.1 headers across 2 reads (arming hdr_deadline), then stream
+        # a 24 KiB body over ~0.8 s (> 5x idle_ms=150 ms). Server must not spin at
+        # 1 ms timer wakeups during the body upload.
+        spin_srv = Srv(plain_bin, ["--idle-ms", "150", "--max-connections", "8", "--max-body", "1048576"])
+        try:
+            s = raw_connect(spin_srv.port, timeout=3.0)
+            try:
+                s.sendall(b"POST / HTTP/1.1\r\nHost: t\r\n")
+                time.sleep(0.04)
+                s.sendall(b"Content-Length: 24576\r\nConnection: close\r\n\r\n" + b"a" * 1024)
+                for _ in range(23):
+                    time.sleep(0.035)
+                    s.sendall(b"a" * 1024)
+                st, _h, body, _r = read_h1_resp(s)
+                if st != 200 or body != b"hello\n":
+                    raise Fail("streamed upload resp %d %r" % (st, body))
+            finally:
+                s.close()
+        finally:
+            spin_rc, ru = spin_srv.stop_rusage()
+        if spin_rc != 0:
+            raise Fail("streamed upload server exit %r" % spin_rc)
+        cpu = ru.ru_utime + ru.ru_stime
+        if cpu > 0.25:
+            raise Fail("streamed upload burned %.3fs CPU (expected < 0.25s)" % cpu)
+        if ru.ru_nvcsw > 250:
+            raise Fail("streamed upload caused %d voluntary context switches (expected <= 250; timer spin)" % ru.ru_nvcsw)
+
+    check("transport-streamed-body-no-spin", streamed_body_no_spin)
 
 
 # =========================================================================

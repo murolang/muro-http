@@ -501,7 +501,7 @@ rewritten first, the same way as HTTP/1.1. `HEAD`, 204, and 304 send no `DATA`. 
 
 The server's first flight is a non-ACK `SETTINGS` (header table
 `hpack_advertisedHeaderTable()` (4096), push disabled, `h2_max_streams` concurrent streams (default 100, 1 through 256, set with `--h2-max-streams`), initial window `h2sem_recvInitialWindow(max_body)` (`clamp(max_body + 16384, 65535, 2^31-1)`),
-max frame 16384, max header list `h2_defaultMaxHeaderBlock()` (65536)). After a valid preface it adds a one-time connection
+max frame 16384, max header list `h2_defaultMaxHeaderList()` (65536)). After a valid preface it adds a one-time connection
 `WINDOW_UPDATE` of `h2sem_recvConnRaise(max_body)` octets when `max_body > 49151`. Client `SETTINGS` is acked.
 `SETTINGS_HEADER_TABLE_SIZE` caps the encoder dynamic table via
 `hpack_encoderTableCap` (`min(peer, 4096)`).
