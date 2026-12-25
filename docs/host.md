@@ -894,4 +894,21 @@ are in [examples.md](examples.md).
   tests check a clean close and reopen, not crash or power-loss
   durability.
 - An authorization value longer than 16384 bytes is `auth-bad-token`.
+- Chunked body decoding (`c/host_stream.c`) bounds each chunk
+  size+extension line at `HOST_IN_MAX_CHUNK_LINE` (4096 bytes) and
+  total chunk trailers at `HOST_IN_MAX_TRAILERS` (16384 bytes),
+  returning 400 on either overflow.
+- Incomplete request heads, cleartext HTTP/2 preface probes, and
+  partial HTTP/2 frames or open `CONTINUATION` blocks are bounded by
+  a non-resetting `Slot.hdr_deadline` (`idle_ms`), and stalled socket
+  writes (`EAGAIN` with no progress) are bounded by `Slot.write_deadline`
+  (`idle_ms`).
+- `close_slot()` calls `shutdown(fd, SHUT_WR)` and performs a
+  non-blocking bounded `recv(..., MSG_DONTWAIT)` drain (up to 64 KiB
+  of already-buffered bytes) before `close(fd)` so closing error
+  responses (400/413/GOAWAY) are not aborted by a kernel TCP RST.
+- HTTP/2 per-connection flood counters (`c/host_h2.c`) roll over on a
+  10-second window (`HOST_H2_RATE_WINDOW_MS = 10000`) via
+  `host_h2_set_now` and enforce the bounds modeled in
+  `priv/muro/http2/h2.muro`. See [security-audit.md](security-audit.md).
 

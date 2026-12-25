@@ -163,6 +163,9 @@ jobs:
       - name: HTTPS cases and conformance over TLS
         run: make c-tls-check
 
+      - name: CVE and production-server quirks regression suite
+        run: make c-security-audit
+
   sanitize:
     name: asan
     runs-on: ubuntu-latest
@@ -181,6 +184,9 @@ jobs:
       # make c-conformance does not rebuild it when it is current.
       - name: HTTP/1.1 conformance on epoll under ASan and UBSan
         run: make c-conformance
+
+      - name: CVE and production-server quirks suite under ASan and UBSan
+        run: make c-security-audit
 
   # doctorcorral/muro-http is public. Standard macos-latest is not
   # billed. Larger macOS runners are billed, so this job does not use
@@ -203,6 +209,9 @@ jobs:
 
       - name: C drivers and muro-httpd with kqueue
         run: make c-check
+
+      - name: CVE and production-server quirks suite with kqueue
+        run: make c-security-audit
 
   gzip-zlib:
     name: gzip-zlib

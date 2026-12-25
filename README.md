@@ -407,6 +407,7 @@ and the wait. The backend contract is
 | [docs/examples.md](docs/examples.md) | Hello, stream, JSON, challenge, and static servers |
 | [docs/emitted.md](docs/emitted.md) | What muro emits and what is hand-written |
 | [docs/check.md](docs/check.md) | Book checks and C drivers |
+| [docs/security-audit.md](docs/security-audit.md) | HTTP/1.1 and HTTP/2 CVE audit, DoS bounds, and production-server quirks matrix |
 | [docs/protocol-backend.md](docs/protocol-backend.md) | Step/backend contract |
 | [BENCH.md](BENCH.md) | TLS 1.3 HTTP/2 and HTTP/1.1 vs nginx 1.30.7 and h2o 2.3.0-DEV |
 
