@@ -47,7 +47,9 @@ response. `response.muro` selects the body: `Content-Length`,
 chunked, close-delimited, or no body for HEAD, 1xx, 204, and 304.
 Informational 1xx responses other than 101 are discarded and the
 next head is read. Line and header caps are the response book
-defaults (8192 and 16384). The host stops a body at 8 MiB.
+defaults (8192 and 16384). The host stops a body at 8 MiB. A socket
+error while reading a close-delimited body is a failure. End of
+file is the end of that body.
 
 ## HTTP/2
 
@@ -65,6 +67,17 @@ not updated by the encoder. Response blocks go through
 `h2` header-block and header-list caps (65536), and `h2sem_fieldStep`
 in `mResponse`. Huffman decoding uses `hpack_huffOctet` into a caller
 buffer. `hpack_huffDecode` allocates and is not used.
+
+Flow control and `content-length` go through `h2sem`. The host sends
+a connection `WINDOW_UPDATE` and, after the request `HEADERS`, a
+stream `WINDOW_UPDATE`, each raising the receive window from 65535
+to the 8 MiB body budget. It waits for the peer's `WINDOW_UPDATE`
+when the send window is exhausted. A window above 2^31-1 is a
+flow-control error. `RST_STREAM` before the body is finished, or
+`END_STREAM` with a `DATA` count other than `content-length`, is an
+error. HEAD, 204, and 304 have no payload, so a declared
+`content-length` is not checked against `DATA`. A `Location` value
+longer than the URL buffer is not followed.
 
 ## Retry disposition (RFC 9113 section 8.7)
 
@@ -179,9 +192,10 @@ both cases. `muro_client_response_free` releases the copies.
 `c/muro-hello-tls` on loopback. That is part of `make c-check` and
 `make c-sanitize`. The suite covers book decisions with
 `muro_http_allocs() == 0`, plain HTTP/1.1, cleartext prior-knowledge
-HTTP/2, chunked and close-delimited bodies, HEAD with no body, a
-private CA (IP SAN match, IP SAN mismatch, DNS name mismatch,
-untrusted CA, ALPN `h2` and `http/1.1`), redirects that drop
+HTTP/2, bodies larger than the initial flow-control window, a
+truncated HTTP/2 body, a reset during a close-delimited body, HEAD
+with no body, a private CA (IP SAN match, IP SAN mismatch, DNS name
+mismatch, untrusted CA, ALPN `h2` and `http/1.1`), redirects that drop
 credentials across origins, 307 method and body retention, relative
 `Location`, `NO_PROXY` CIDR, and a live `REFUSED_STREAM` from
 `--h2-max-streams 1`. No outside server is required.

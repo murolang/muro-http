@@ -15,11 +15,14 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -515,6 +518,23 @@ static void serve_one(int c, int kind, int echo_port, int self_port) {
     send_str(c, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbye\n");
     return;
   }
+  if (strstr(req, " /reset ")) {
+    int one = 1, i, q = 0;
+    struct linger lg;
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    send_str(c, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial\n");
+    for (i = 0; i < 50; i++) {
+      q = 0;
+      if (ioctl(c, TIOCOUTQ, &q) < 0 || q == 0) break;
+      usleep(10000);
+    }
+    /* Let the client finish the headers and block in the body read. */
+    usleep(150000);
+    lg.l_onoff = 1;
+    lg.l_linger = 0;
+    setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    return;
+  }
   if (strstr(req, " /cont ")) {
     send_str(c, "HTTP/1.1 100 Continue\r\n\r\n");
     reply_text(c, "200 OK", "", "go\n");
@@ -738,6 +758,419 @@ static void test_refused(const char *hello) {
   stop_pid(pid);
 }
 
+static void expect_msg(const char *what, const MuroClientResponse *o, const char *msg) {
+  if (o->error_msg && msg && strcmp(o->error_msg, msg) == 0) return;
+  fprintf(stderr, "FAIL %s msg %s\n", what, o->error_msg ? o->error_msg : "(null)");
+  fails++;
+}
+
+enum {
+  H2_WINDOW = 1,
+  H2_RST_MID = 2,
+  H2_LEN_SHORT = 3,
+  H2_WU_OVER = 4,
+  H2_GOAWAY = 5,
+  H2_RST = 6,
+  H2_HEAD = 7,
+  H2_HEAD_DATA = 8,
+  H2_204 = 9,
+  H2_LONG_LOC = 10
+};
+
+enum { H2_BIG = 100000 };
+
+static int h2_send_frame(int fd, uint64_t len, uint64_t ty, uint64_t flags, uint64_t sid, const uint8_t *p) {
+  uint8_t hdr[9];
+  uint64_t i;
+  for (i = 0; i < 9; i++) hdr[i] = h2_encOctet(len, ty, flags, sid, i);
+  if (sendn(fd, hdr, 9) < 0) return -1;
+  if (len && p && sendn(fd, p, (size_t)len) < 0) return -1;
+  return 0;
+}
+
+static int h2_recv_frame(int fd, uint8_t **out, size_t *outn) {
+  uint8_t hdr[9];
+  uint64_t n;
+  uint8_t *f;
+  if (recvn(fd, hdr, 9, 4000) < 0) return -1;
+  n = h2_hdrLen(muro__slice_of(hdr, 9));
+  if (n > 1024u * 1024u) return -1;
+  f = (uint8_t *)malloc(9 + (size_t)n);
+  if (!f) return -1;
+  memcpy(f, hdr, 9);
+  if (n && recvn(fd, f + 9, (size_t)n, 4000) < 0) {
+    free(f);
+    return -1;
+  }
+  *out = f;
+  *outn = 9 + (size_t)n;
+  return 0;
+}
+
+static void put_u31(uint8_t *p, uint64_t v) {
+  p[0] = (uint8_t)((v >> 24) & 0x7f);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static void put_u32(uint8_t *p, uint64_t v) {
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static void allow_add(uint64_t *w, uint64_t inc) {
+  if (inc > 0x7fffffffu - *w) *w = 0x7fffffffu;
+  else *w += inc;
+}
+
+/* Indexed :status, then a literal content-length (static name 28) when clen is set. */
+static size_t resp_block(uint8_t *dst, size_t cap, unsigned status_ix, const char *clen) {
+  size_t n = 0, L;
+  if (cap < 1 || status_ix < 1 || status_ix > 14) return 0;
+  dst[n++] = (uint8_t)(0x80 | status_ix);
+  if (!clen) return n;
+  L = strlen(clen);
+  if (L > 127 || n + 3 + L > cap) return 0;
+  dst[n++] = 0x0f;
+  dst[n++] = 13;
+  dst[n++] = (uint8_t)L;
+  memcpy(dst + n, clen, L);
+  return n + L;
+}
+
+static int h2_send_block(int fd, const uint8_t *block, size_t n, int end_stream) {
+  uint64_t fl = h2_flagEndHeaders();
+  if (end_stream) fl |= h2_flagEndStream();
+  return h2_send_frame(fd, n, (uint64_t)h2_muro__tag_FrameType_ftHeaders, fl, 1, block);
+}
+
+static int h2_send_data(int fd, const uint8_t *p, size_t n, uint64_t *allow_c, uint64_t *allow_s) {
+  size_t off = 0;
+  if (!n) return h2_send_frame(fd, 0, (uint64_t)h2_muro__tag_FrameType_ftData, h2_flagEndStream(), 1, NULL);
+  while (off < n) {
+    uint64_t room = *allow_c < *allow_s ? *allow_c : *allow_s;
+    size_t chunk;
+    int last;
+    if (room > 16384) room = 16384;
+    if (!room) {
+      uint8_t *fr = NULL;
+      size_t fn = 0;
+      uint64_t ty, flags, sid, plen;
+      if (h2_recv_frame(fd, &fr, &fn) < 0) return -1;
+      ty = h2_hdrType(muro__slice_of(fr, 9));
+      flags = h2_hdrFlags(muro__slice_of(fr, 9));
+      sid = h2_hdrSid(muro__slice_of(fr, 9));
+      plen = h2_hdrLen(muro__slice_of(fr, 9));
+      if (ty == (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate && plen >= 4) {
+        uint64_t inc = h2_be31(fr[9], fr[10], fr[11], fr[12]);
+        if (sid == 0) allow_add(allow_c, inc);
+        else if (sid == 1) allow_add(allow_s, inc);
+      }
+      (void)flags;
+      free(fr);
+      continue;
+    }
+    chunk = n - off;
+    if ((uint64_t)chunk > room) chunk = (size_t)room;
+    last = off + chunk == n;
+    if (h2_send_frame(fd, chunk, (uint64_t)h2_muro__tag_FrameType_ftData, last ? h2_flagEndStream() : 0, 1,
+                      p + off) < 0)
+      return -1;
+    *allow_c -= chunk;
+    *allow_s -= chunk;
+    off += chunk;
+  }
+  return 0;
+}
+
+static int h2_data_off(uint64_t flags, const uint8_t *p, uint64_t plen, size_t *off, size_t *n) {
+  size_t o = 0, pad = 0;
+  if (flags & h2_flagPadded()) {
+    if (plen < 1) return -1;
+    pad = p[0];
+    o = 1;
+  }
+  if (o + pad > (size_t)plen) return -1;
+  *off = o;
+  *n = (size_t)plen - o - pad;
+  return 0;
+}
+
+static void h2_serve(int fd, int mode, int arg) {
+  uint8_t pre[24];
+  uint8_t *req = NULL;
+  size_t req_got = 0;
+  int req_end = 0, saw_headers = 0, frames;
+  uint64_t allow_c = 65535, allow_s = 65535;
+  if (recvn(fd, pre, 24, 4000) < 0 || memcmp(pre, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) != 0) return;
+  if (mode == H2_WINDOW) {
+    uint8_t set[6] = {0x00, 0x04, 0x00, 0x00, 0x40, 0x00};
+    req = (uint8_t *)malloc(H2_BIG);
+    if (!req) return;
+    if (h2_send_frame(fd, 6, (uint64_t)h2_muro__tag_FrameType_ftSettings, 0, 0, set) < 0) {
+      free(req);
+      return;
+    }
+  } else if (mode == H2_WU_OVER) {
+    uint8_t blob[13 + 13];
+    uint8_t wu[4];
+    uint64_t i;
+    put_u31(wu, 0x7fffffffu);
+    for (i = 0; i < 9; i++)
+      blob[i] = h2_encOctet(0, (uint64_t)h2_muro__tag_FrameType_ftSettings, 0, 0, i);
+    for (i = 0; i < 9; i++)
+      blob[9 + i] = h2_encOctet(4, (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate, 0, 0, i);
+    memcpy(blob + 18, wu, 4);
+    if (sendn(fd, blob, 22) < 0) return;
+  } else if (h2_send_frame(fd, 0, (uint64_t)h2_muro__tag_FrameType_ftSettings, 0, 0, NULL) < 0) {
+    return;
+  }
+  for (frames = 0; frames < 10000 && !req_end; frames++) {
+    uint8_t *fr = NULL;
+    size_t fn = 0, off = 0, pn = 0;
+    uint64_t ty, flags, sid, plen;
+    if (mode != H2_WINDOW && mode != H2_WU_OVER && saw_headers) break;
+    if (h2_recv_frame(fd, &fr, &fn) < 0) break;
+    ty = h2_hdrType(muro__slice_of(fr, 9));
+    flags = h2_hdrFlags(muro__slice_of(fr, 9));
+    sid = h2_hdrSid(muro__slice_of(fr, 9));
+    plen = h2_hdrLen(muro__slice_of(fr, 9));
+    if (ty == (uint64_t)h2_muro__tag_FrameType_ftSettings && (flags & h2_flagAck()) == 0) {
+      (void)h2_send_frame(fd, 0, (uint64_t)h2_muro__tag_FrameType_ftSettings, h2_flagAck(), 0, NULL);
+    } else if (ty == (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate && plen >= 4) {
+      uint64_t inc = h2_be31(fr[9], fr[10], fr[11], fr[12]);
+      if (sid == 0) allow_add(&allow_c, inc);
+      else if (sid == 1) allow_add(&allow_s, inc);
+    } else if (ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders && sid == 1) {
+      saw_headers = 1;
+      if (flags & h2_flagEndStream()) req_end = 1;
+    } else if (ty == (uint64_t)h2_muro__tag_FrameType_ftData && sid == 1) {
+      if (h2_data_off(flags, fr + 9, plen, &off, &pn) == 0) {
+        if (req && req_got < H2_BIG) {
+          size_t take = pn;
+          if (take > H2_BIG - req_got) take = H2_BIG - req_got;
+          memcpy(req + req_got, fr + 9 + off, take);
+        }
+        req_got += pn;
+      }
+      if (mode == H2_WINDOW && plen) {
+        uint8_t wu[4];
+        put_u31(wu, plen);
+        (void)h2_send_frame(fd, 4, (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate, 0, 0, wu);
+        (void)h2_send_frame(fd, 4, (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate, 0, 1, wu);
+      }
+      if (flags & h2_flagEndStream()) req_end = 1;
+    }
+    free(fr);
+    if (mode == H2_WU_OVER) continue;
+    if (mode != H2_WINDOW && saw_headers) break;
+    if (mode == H2_WINDOW && req_end) break;
+  }
+  if (mode == H2_WINDOW && req && req_end && req_got >= H2_BIG) {
+    uint8_t block[32];
+    size_t bn = resp_block(block, sizeof block, 8, "100000");
+    if (bn && h2_send_block(fd, block, bn, 0) == 0) (void)h2_send_data(fd, req, H2_BIG, &allow_c, &allow_s);
+  } else if (mode == H2_RST_MID && saw_headers) {
+    uint8_t block[32], rst[4];
+    size_t bn = resp_block(block, sizeof block, 8, "100");
+    const uint8_t ten[] = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    put_u32(rst, 8);
+    if (bn && h2_send_block(fd, block, bn, 0) == 0 &&
+        h2_send_frame(fd, sizeof ten, (uint64_t)h2_muro__tag_FrameType_ftData, 0, 1, ten) == 0)
+      (void)h2_send_frame(fd, 4, (uint64_t)h2_muro__tag_FrameType_ftRstStream, 0, 1, rst);
+  } else if (mode == H2_LEN_SHORT && saw_headers) {
+    uint8_t block[32];
+    size_t bn = resp_block(block, sizeof block, 8, "5");
+    const uint8_t hi[] = {'h', 'i'};
+    if (bn && h2_send_block(fd, block, bn, 0) == 0)
+      (void)h2_send_frame(fd, 2, (uint64_t)h2_muro__tag_FrameType_ftData, h2_flagEndStream(), 1, hi);
+  } else if (mode == H2_GOAWAY && saw_headers) {
+    uint8_t p[8];
+    memset(p, 0, sizeof p);
+    put_u31(p, (uint64_t)arg);
+    (void)h2_send_frame(fd, 8, (uint64_t)h2_muro__tag_FrameType_ftGoaway, 0, 0, p);
+  } else if (mode == H2_RST && saw_headers) {
+    uint8_t p[4];
+    put_u32(p, (uint64_t)arg);
+    (void)h2_send_frame(fd, 4, (uint64_t)h2_muro__tag_FrameType_ftRstStream, 0, 1, p);
+  } else if (mode == H2_HEAD && saw_headers) {
+    uint8_t block[32];
+    size_t bn = resp_block(block, sizeof block, 8, "5");
+    if (bn) (void)h2_send_block(fd, block, bn, 1);
+  } else if (mode == H2_HEAD_DATA && saw_headers) {
+    uint8_t block[32];
+    size_t bn = resp_block(block, sizeof block, 8, "1");
+    if (bn && h2_send_block(fd, block, bn, 0) == 0)
+      (void)h2_send_frame(fd, 1, (uint64_t)h2_muro__tag_FrameType_ftData, h2_flagEndStream(), 1,
+                          (const uint8_t *)"x");
+  } else if (mode == H2_204 && saw_headers) {
+    uint8_t block[32];
+    size_t bn = resp_block(block, sizeof block, 9, "4");
+    if (bn) (void)h2_send_block(fd, block, bn, 1);
+  } else if (mode == H2_LONG_LOC && saw_headers) {
+    enum { LOC_N = 9001 };
+    uint8_t *block = (uint8_t *)malloc(16 + LOC_N);
+    size_t n = 0, rem;
+    if (block) {
+      block[n++] = 0x08;
+      block[n++] = 0x03;
+      block[n++] = '3';
+      block[n++] = '0';
+      block[n++] = '2';
+      block[n++] = 0x0f;
+      block[n++] = 31;
+      block[n++] = 0x7f;
+      rem = (size_t)LOC_N - 127;
+      block[n++] = (uint8_t)((rem & 0x7f) | 0x80);
+      block[n++] = (uint8_t)(rem >> 7);
+      block[n++] = '/';
+      memset(block + n, 'a', LOC_N - 1);
+      n += LOC_N - 1;
+      (void)h2_send_block(fd, block, n, 1);
+      free(block);
+    }
+  }
+  free(req);
+}
+
+static pid_t start_h2(int mode, int arg, int *port) {
+  int sp[2], lfd, self = 0;
+  pid_t pid;
+  if (pipe(sp) < 0) return -1;
+  lfd = listen_local(&self);
+  if (lfd < 0) {
+    close(sp[0]);
+    close(sp[1]);
+    return -1;
+  }
+  pid = fork();
+  if (pid < 0) {
+    close(lfd);
+    close(sp[0]);
+    close(sp[1]);
+    return -1;
+  }
+  if (pid == 0) {
+    char line[64];
+    int n, one = 1;
+    signal(SIGPIPE, SIG_IGN);
+    close(sp[0]);
+    n = snprintf(line, sizeof line, "listening 127.0.0.1 %d\n", self);
+    if (n > 0) {
+      ssize_t w = write(sp[1], line, (size_t)n);
+      (void)w;
+    }
+    close(sp[1]);
+    for (;;) {
+      int c = accept(lfd, NULL, NULL);
+      if (c < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+      h2_serve(c, mode, arg);
+      close(c);
+      break;
+    }
+    _exit(0);
+  }
+  close(lfd);
+  close(sp[1]);
+  *port = read_port_line(sp[0]);
+  close(sp[0]);
+  if (*port < 0) {
+    stop_pid(pid);
+    return -1;
+  }
+  return pid;
+}
+
+static void h2_one(int mode, int arg, const char *name, const char *method, const void *body, size_t blen,
+                   int want_err, int want_status, int want_disp, const char *want_msg, long want_blen) {
+  int port = 0;
+  pid_t pid = start_h2(mode, arg, &port);
+  MuroClientConfig cfg;
+  MuroClientResponse out;
+  char url[64];
+  expect(pid > 0 && port > 0, name);
+  if (pid <= 0 || port <= 0) return;
+  cfg_init(&cfg);
+  cfg.http2_prior = 1;
+  snprintf(url, sizeof url, "http://127.0.0.1:%d/x", port);
+  expect_i(name, xchg(&cfg, method, url, NULL, 0, body, blen, &out), want_err);
+  if (want_status >= 0) expect_i(name, out.status, want_status);
+  expect_i(name, out.disposition, want_disp);
+  if (want_msg) expect_msg(name, &out, want_msg);
+  if (want_blen >= 0) expect_i(name, (long)out.body_len, want_blen);
+  muro_client_response_free(&out);
+  stop_pid(pid);
+}
+
+static void h2_peer_tests(void) {
+  uint8_t *big = (uint8_t *)malloc(H2_BIG);
+  size_t i;
+  int port = 0;
+  pid_t pid;
+  MuroClientConfig cfg;
+  MuroClientResponse out;
+  char url[64];
+  expect(big != NULL, "h2 window alloc");
+  if (big) {
+    for (i = 0; i < H2_BIG; i++) big[i] = (uint8_t)(i * 17u + 3u);
+    pid = start_h2(H2_WINDOW, 0, &port);
+    expect(pid > 0 && port > 0, "h2 window server");
+    if (pid > 0 && port > 0) {
+      cfg_init(&cfg);
+      cfg.http2_prior = 1;
+      snprintf(url, sizeof url, "http://127.0.0.1:%d/echo", port);
+      expect_i("h2 window", xchg(&cfg, "POST", url, NULL, 0, big, H2_BIG, &out), 0);
+      expect_i("h2 window status", out.status, 200);
+      expect_i("h2 window proto", out.proto, 2);
+      expect_i("h2 window disp", out.disposition, 2);
+      expect_i("h2 window len", (long)out.body_len, H2_BIG);
+      expect(out.body && memcmp(out.body, big, H2_BIG) == 0, "h2 window body");
+      muro_client_response_free(&out);
+      stop_pid(pid);
+    }
+    free(big);
+  }
+  h2_one(H2_RST_MID, 0, "h2 rst mid", "GET", NULL, 0, MURO_CLIENT_ERR_PROTOCOL, 200, 2, "rst_stream", 10);
+  h2_one(H2_LEN_SHORT, 0, "h2 len short", "GET", NULL, 0, MURO_CLIENT_ERR_PROTOCOL, 200, 2, "content-length", 2);
+  h2_one(H2_WU_OVER, 0, "h2 wu over", "GET", NULL, 0, MURO_CLIENT_ERR_PROTOCOL, -1, 0, "flow control", -1);
+  h2_one(H2_GOAWAY, 0, "h2 goaway below", "GET", NULL, 0, MURO_CLIENT_ERR_PROTOCOL, -1, 0, "goaway", -1);
+  h2_one(H2_GOAWAY, 1, "h2 goaway equal", "GET", NULL, 0, MURO_CLIENT_ERR_CLOSED, -1, 1, "reading frame", -1);
+  h2_one(H2_GOAWAY, 5, "h2 goaway above", "GET", NULL, 0, MURO_CLIENT_ERR_CLOSED, -1, 1, "reading frame", -1);
+  h2_one(H2_RST, 7, "h2 rst refused", "GET", NULL, 0, MURO_CLIENT_ERR_PROTOCOL, -1, 0, "rst_stream", -1);
+  h2_one(H2_RST, 2, "h2 rst internal", "GET", NULL, 0, MURO_CLIENT_ERR_PROTOCOL, -1, 1, "rst_stream", -1);
+  h2_one(H2_RST, 8, "h2 rst cancel", "GET", NULL, 0, MURO_CLIENT_ERR_PROTOCOL, -1, 1, "rst_stream", -1);
+  h2_one(H2_HEAD, 0, "h2 head", "HEAD", NULL, 0, 0, 200, 2, NULL, 0);
+  h2_one(H2_HEAD_DATA, 0, "h2 head data", "HEAD", NULL, 0, MURO_CLIENT_ERR_PROTOCOL, 200, 2, "response data", -1);
+  h2_one(H2_204, 0, "h2 204", "GET", NULL, 0, 0, 204, 2, NULL, 0);
+  pid = start_h2(H2_LONG_LOC, 0, &port);
+  expect(pid > 0 && port > 0, "h2 long loc server");
+  if (pid > 0 && port > 0) {
+    size_t hi;
+    int saw = 0;
+    cfg_init(&cfg);
+    cfg.http2_prior = 1;
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/x", port);
+    expect_i("h2 long loc", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), 0);
+    expect_i("h2 long loc status", out.status, 302);
+    expect(out.final_url && strstr(out.final_url, "/x"), "h2 long loc url");
+    for (hi = 0; hi < out.header_count; hi++) {
+      if (out.header_names[hi] && out.header_values[hi] && strcmp(out.header_names[hi], "location") == 0 &&
+          strlen(out.header_values[hi]) >= 8192)
+        saw = 1;
+    }
+    expect(saw, "h2 long loc value");
+    muro_client_response_free(&out);
+    stop_pid(pid);
+  }
+}
+
 static void live(const char *hello, const char *hello_tls) {
   MuroClientConfig cfg;
   MuroClientResponse out;
@@ -787,6 +1220,22 @@ static void live(const char *hello, const char *hello_tls) {
     expect(body_is(&out, "hello\n"), "h2c body");
     expect_i("h2c disp", out.disposition, 2);
     muro_client_response_free(&out);
+    {
+      size_t n = 200000, bi;
+      uint8_t *b = (uint8_t *)malloc(n);
+      expect(b != NULL, "h2 echo alloc");
+      if (b) {
+        for (bi = 0; bi < n; bi++) b[bi] = (uint8_t)(bi * 17u + 3u);
+        snprintf(url, sizeof url, "http://127.0.0.1:%d/echo", hello_port);
+        expect_i("h2 echo", xchg(&cfg, "POST", url, NULL, 0, b, n, &out), 0);
+        expect_i("h2 echo status", out.status, 200);
+        expect_i("h2 echo proto", out.proto, 2);
+        expect_i("h2 echo len", (long)out.body_len, (long)n);
+        expect(out.body && memcmp(out.body, b, n) == 0, "h2 echo body");
+        muro_client_response_free(&out);
+        free(b);
+      }
+    }
     cfg.http2_prior = 0;
     stop_pid(hello_pid);
   }
@@ -801,6 +1250,10 @@ static void live(const char *hello, const char *hello_tls) {
     snprintf(url, sizeof url, "http://127.0.0.1:%d/close", path_port);
     expect_i("close", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), 0);
     expect(body_is(&out, "bye\n"), "close body");
+    muro_client_response_free(&out);
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/reset", path_port);
+    expect_i("reset", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), MURO_CLIENT_ERR_CLOSED);
+    expect_msg("reset msg", &out, "reading body");
     muro_client_response_free(&out);
     snprintf(url, sizeof url, "http://127.0.0.1:%d/head", path_port);
     expect_i("head", xchg(&cfg, "HEAD", url, NULL, 0, NULL, 0, &out), 0);
@@ -985,6 +1438,7 @@ int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   books();
   live(argv[1], argv[2]);
+  h2_peer_tests();
   test_refused(argv[1]);
   if (fails) {
     fprintf(stderr, "%d failed\n", fails);

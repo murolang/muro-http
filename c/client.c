@@ -5,6 +5,7 @@
 #include "creq.h"
 #include "h2.h"
 #include "h2client.h"
+#include "h2sem.h"
 #include "proxy.h"
 #include "redir.h"
 #include "response.h"
@@ -890,8 +891,9 @@ static int read_h1(Io *io, int rk, MuroClientResponse *out, int sent) {
       uint8_t tmp[2048];
       size_t g = 0;
       if (io_read_some(io, tmp, sizeof tmp, &g) < 0) {
-        if (io->err == MURO_CLIENT_ERR_CLOSED) break;
-        fail_out(out, io->err, "reading body", sent, 0, 0, 0, 0, 0, 1);
+        /* ECONNRESET and other recv failures are not a clean end.
+           A peer close is g == 0 below. */
+        fail_out(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "reading body", sent, 0, 0, 0, 0, 0, 1);
         return -1;
       }
       if (g == 0) break;
@@ -1178,22 +1180,144 @@ static int payload_of(uint64_t flags, const uint8_t *p, uint64_t len, int header
   return 0;
 }
 
+static int h2_fail(MuroClientResponse *out, int err, const char *msg, int sent, uint64_t last_id,
+                   uint64_t sid, int has_go, uint64_t rst, int rst_on, int terminal, uint8_t *frame,
+                   uint8_t *block, MuroHpackTable *table) {
+  free(frame);
+  free(block);
+  if (table) muro_hpack_table_free(table);
+  fail_out(out, err, msg, sent, last_id, sid, has_go, rst, rst_on, terminal);
+  return -1;
+}
+
+static void h2_signal_err(Io *io, int *sent, int conn, uint64_t sid, uint64_t code) {
+  uint8_t p[8];
+  if (conn) {
+    p[0] = (uint8_t)((sid >> 24) & 0x7f);
+    p[1] = (uint8_t)(sid >> 16);
+    p[2] = (uint8_t)(sid >> 8);
+    p[3] = (uint8_t)sid;
+    p[4] = (uint8_t)(code >> 24);
+    p[5] = (uint8_t)(code >> 16);
+    p[6] = (uint8_t)(code >> 8);
+    p[7] = (uint8_t)code;
+    (void)write_frame(io, sent, 0, 8, (uint64_t)h2_muro__tag_FrameType_ftGoaway, 0, 0, p);
+  } else {
+    p[0] = (uint8_t)(code >> 24);
+    p[1] = (uint8_t)(code >> 16);
+    p[2] = (uint8_t)(code >> 8);
+    p[3] = (uint8_t)code;
+    (void)write_frame(io, sent, 0, 4, (uint64_t)h2_muro__tag_FrameType_ftRstStream, 0, sid, p);
+  }
+}
+
+static int h2_flow_fail(Io *io, int *sent, int conn, uint64_t sid, uint64_t code, MuroClientResponse *out,
+                        uint64_t last_id, int has_go, uint64_t rst, int rst_on, int terminal, uint8_t *frame,
+                        uint8_t *block, MuroHpackTable *table) {
+  h2_signal_err(io, sent, conn, sid, code);
+  return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "flow control", *sent, last_id, sid, has_go, rst, rst_on,
+                 terminal, frame, block, table);
+}
+
+static int apply_window(int64_t *w, uint64_t sid, uint64_t incr, uint64_t *code, int *is_conn) {
+  h2sem_Win r = h2sem_windowUpdate(sid, *w, incr);
+  if (h2sem_winClass(r) == h2sem_clsOkW()) {
+    *w = h2sem_winValue(r);
+    return 0;
+  }
+  if (code) *code = h2sem_winCode(r);
+  if (is_conn) *is_conn = h2sem_winClass(r) == h2sem_clsConnW();
+  return -1;
+}
+
+static int apply_initial(uint64_t *peer_init, int64_t *stream, uint64_t val, uint64_t *code) {
+  h2sem_Win r = h2sem_initialUpdate(*peer_init, val, *stream);
+  if (h2sem_winClass(r) != h2sem_clsOkW()) {
+    if (code) *code = h2sem_winCode(r);
+    return -1;
+  }
+  *stream = h2sem_winValue(r);
+  *peer_init = val;
+  return 0;
+}
+
+static int emit_wu(Io *io, int *sent, uint64_t sid, uint64_t incr) {
+  uint8_t p[4];
+  if (!incr) return 0;
+  p[0] = (uint8_t)((incr >> 24) & 0x7f);
+  p[1] = (uint8_t)(incr >> 16);
+  p[2] = (uint8_t)(incr >> 8);
+  p[3] = (uint8_t)incr;
+  return write_frame(io, sent, 0, 4, (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate, 0, sid, p);
+}
+
+static int emit_recv_wu(Io *io, int *sent, uint64_t sid, h2sem_RecvAct ra) {
+  if (emit_wu(io, sent, 0, h2sem_ractConnWu(ra)) < 0) return -1;
+  if (emit_wu(io, sent, sid, h2sem_ractStreamWu(ra)) < 0) return -1;
+  return 0;
+}
+
+/* Bytes already queued for read. A zero wait so the send loop can
+   drain a WINDOW_UPDATE before it writes another DATA frame. */
+static int io_readable(Io *io) {
+  struct pollfd p;
+  int r;
+  if (io->push && io->push_off < io->push_n) return 1;
+  if (io->ssl && SSL_pending(io->ssl) > 0) return 1;
+  p.fd = io->fd;
+  p.events = POLLIN;
+  for (;;) {
+    r = poll(&p, 1, 0);
+    if (r < 0 && errno == EINTR) continue;
+    break;
+  }
+  if (r > 0 && (p.revents & (POLLIN | POLLERR | POLLHUP))) return 1;
+  return 0;
+}
+
+static int take_content_length(const MuroHpackField *f, int n, uint64_t *has, uint64_t *len) {
+  int i;
+  *has = 0;
+  *len = 0;
+  for (i = 0; i < n; i++) {
+    h2sem_Num num;
+    if (!name_eq(f[i].name, f[i].nl, (const uint8_t *)"content-length", 14)) continue;
+    num = h2sem_numOf(S(f[i].value, f[i].vl));
+    if (!h2sem_numOk(num)) return -1;
+    *has = 1;
+    *len = h2sem_numVal(num);
+  }
+  return 0;
+}
+
 static int h2_exchange(Io *io, MuroClientResponse *out, const char *method, const char *scheme,
                        const char *authority, const char *path, const MuroClientHeader *hs, size_t nh,
-                       const uint8_t *body, size_t blen) {
+                       const uint8_t *body, size_t blen, int rk) {
   h2_ConnPhase phase = h2_muro__tag_ConnPhase_cpNeedSettings;
   h2_StreamState sst = h2_muro__tag_StreamState_ssIdle;
   uint64_t expect = 0;
   uint64_t sid = 1;
   uint64_t max_frame = h2cl_maxFrameSizze();
-  int64_t conn_win = (int64_t)h2cl_initialWindow();
-  int64_t stream_win = (int64_t)h2cl_initialWindow();
+  int64_t send_conn = h2sem_defaultWindow();
+  int64_t send_stream = h2sem_defaultWindow();
+  uint64_t peer_init = h2sem_defaultWindowWord();
+  int64_t recv_conn = h2sem_defaultWindow();
+  int64_t recv_stream = h2sem_defaultWindow();
+  uint64_t recv_held = 0;
+  uint64_t raise = h2sem_recvConnRaise((uint64_t)CL_BODY);
   int sent = 0, got_settings = 0, acked = 0;
-  int has_go = 0, rst_on = 0, terminal = 0, stream_done = 0;
+  int has_go = 0, rst_on = 0, terminal = 0;
+  int headers_sent = 0, stream_raised = 0, peer_reset = 0;
+  int no_body = rk == (int)resp_muro__tag_ReqKind_rkHead;
   uint64_t last_id = 0, rst_code = 0;
+  uint64_t has_len = 0, content_len = 0, got = 0;
+  uint64_t wu_code = 0;
+  int wu_conn = 0;
+  int body_complete = 0;
+  size_t body_off = 0, body_cap = 0;
   uint8_t *block = NULL;
   size_t block_n = 0, block_cap = 0;
-  int block_open = 0;
+  int block_open = 0, block_es = 0;
   uint64_t block_sid = 0;
   MuroHpackTable table;
   const char *names[CL_HDRS], *values[CL_HDRS];
@@ -1209,17 +1333,19 @@ static int h2_exchange(Io *io, MuroClientResponse *out, const char *method, cons
   pre = h2cl_clientPreface();
   settings = h2cl_settingsFrame();
   if (io_write_all(io, pre.p, pre.n) < 0 || io_write_all(io, settings.p, settings.n) < 0) {
-    fail_out(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "preface", 0, 0, sid, 0, 0, 0, 0);
-    muro_hpack_table_free(&table);
-    return -1;
+    return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "preface", 0, 0, sid, 0, 0, 0, 0, NULL,
+                   NULL, &table);
   }
-  if (write_frame(io, &sent, 0, 4, h2_muro__tag_FrameType_ftWindowUpdate, 0, 0,
-                  (const uint8_t *)"\x00\x10\x00\x00") < 0) {
-    fail_out(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "window", 0, 0, sid, 0, 0, 0, 0);
-    muro_hpack_table_free(&table);
-    return -1;
+  /* recvConnRaise lifts the receive window from the default 65535 to the
+     8 MiB body budget. The same increment is sent on the stream after
+     HEADERS. Neither frame is a request byte. */
+  if (raise) {
+    if (apply_window(&recv_conn, 0, raise, &wu_code, &wu_conn) < 0)
+      return h2_flow_fail(io, &sent, wu_conn, sid, wu_code, out, 0, 0, 0, 0, 0, NULL, NULL, &table);
+    if (emit_wu(io, &sent, 0, raise) < 0)
+      return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "window", 0, 0, sid, 0, 0, 0, 0, NULL,
+                     NULL, &table);
   }
-  /* 0x00100000 connection window increment, not a request byte. sent stays 0. */
   sent = 0;
   for (i = 0; i < nh && i < CL_HDRS; i++) {
     names[i] = hs[i].name;
@@ -1227,287 +1353,308 @@ static int h2_exchange(Io *io, MuroClientResponse *out, const char *method, cons
   }
   if (muro_hpack_encode_request(enc, sizeof enc, &enc_n, method, scheme, authority, path, names, values,
                                 (int)nh) < 0) {
-    fail_out(out, MURO_CLIENT_ERR_REQUEST, "hpack encode", 0, 0, sid, 0, 0, 0, 0);
-    muro_hpack_table_free(&table);
-    return -1;
+    return h2_fail(out, MURO_CLIENT_ERR_REQUEST, "hpack encode", 0, 0, sid, 0, 0, 0, 0, NULL, NULL, &table);
   }
-  while (!stream_done) {
+  while (!body_complete && !peer_reset) {
     uint8_t *frame = NULL;
     size_t flen = 0;
-    uint64_t ty, flags, fsid, plen;
-    h2_Verdict verd;
-    h2_Class cls;
-    const uint8_t *pay;
-    if (!got_settings) {
-      /* still before the request, unless we already wrote it */
-    }
+    int do_read = 0;
     if (got_settings && !acked) {
       if (write_frame(io, &sent, 0, 0, h2_muro__tag_FrameType_ftSettings, h2_flagAck(), 0, NULL) < 0) {
-        fail_out(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "settings ack", sent, last_id, sid, has_go,
-                 rst_code, rst_on, terminal);
-        free(block);
-        muro_hpack_table_free(&table);
-        return -1;
+        return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "settings ack", sent, last_id, sid,
+                       has_go, rst_code, rst_on, terminal, NULL, block, &table);
       }
-      if (!sent) sent = 0;
       acked = 1;
     }
-    if (got_settings && acked && !sent && !stream_done) {
+    if (!got_settings || !acked || io_readable(io)) {
+      do_read = 1;
+    } else if (!headers_sent) {
       uint64_t fl = h2_flagEndHeaders();
       h2_Event ev;
       if (blen == 0) fl |= h2_flagEndStream();
       ev = blen == 0 ? h2_muro__tag_Event_evSendHeadersEnd : h2_muro__tag_Event_evSendHeaders;
       if (enc_n > max_frame || apply_stream(&sst, ev, sid) < 0 ||
           write_frame(io, &sent, 1, enc_n, h2_muro__tag_FrameType_ftHeaders, fl, sid, enc) < 0) {
-        fail_out(out, io->err ? io->err : MURO_CLIENT_ERR_PROTOCOL, "request headers", sent, last_id, sid,
-                 has_go, rst_code, rst_on, terminal);
-        free(block);
-        muro_hpack_table_free(&table);
-        return -1;
+        return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "request headers", sent, last_id, sid, has_go, rst_code,
+                       rst_on, terminal, NULL, block, &table);
       }
-      if (blen) {
-        size_t off = 0;
-        while (off < blen) {
-          size_t chunk;
-          int last;
-          h2_Event dev;
-          while (conn_win <= 0 || stream_win <= 0) {
-            /* filled below by reading; break out by using a nested read. */
-            break;
-          }
-          if (conn_win <= 0 || stream_win <= 0) break;
-          chunk = blen - off;
-          if ((int64_t)chunk > conn_win) chunk = (size_t)conn_win;
-          if ((int64_t)chunk > stream_win) chunk = (size_t)stream_win;
-          if (chunk > max_frame) chunk = (size_t)max_frame;
-          last = off + chunk == blen;
-          dev = last ? h2_muro__tag_Event_evSendDataEnd : h2_muro__tag_Event_evSendData;
-          if (apply_stream(&sst, dev, sid) < 0 ||
-              write_frame(io, &sent, 1, chunk, h2_muro__tag_FrameType_ftData,
-                          last ? h2_flagEndStream() : 0, sid, body + off) < 0) {
-            fail_out(out, io->err ? io->err : MURO_CLIENT_ERR_PROTOCOL, "request body", 1, last_id, sid,
-                     has_go, rst_code, rst_on, terminal);
-            free(block);
-            muro_hpack_table_free(&table);
-            return -1;
-          }
-          conn_win -= (int64_t)chunk;
-          stream_win -= (int64_t)chunk;
-          off += chunk;
-        }
-        if (off < blen) {
-          /* Need a window update. Fall through and read, then the loop
-             retries the send because sent is already 1. The remainder is
-             not retried by this loop. Fail rather than drop bytes. */
-          fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "send window", 1, last_id, sid, has_go, rst_code, rst_on,
-                   terminal);
-          free(block);
-          muro_hpack_table_free(&table);
-          return -1;
-        }
+      headers_sent = 1;
+      /* WINDOW_UPDATE is legal in half-closed (local). An idle stream is not. */
+      if (!stream_raised && raise) {
+        if (apply_window(&recv_stream, sid, raise, &wu_code, &wu_conn) < 0)
+          return h2_flow_fail(io, &sent, wu_conn, sid, wu_code, out, last_id, has_go, rst_code, rst_on,
+                              terminal, NULL, block, &table);
+        if (emit_wu(io, &sent, sid, raise) < 0)
+          return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "window", sent, last_id, sid, has_go,
+                         rst_code, rst_on, terminal, NULL, block, &table);
+        stream_raised = 1;
       }
+      continue;
+    } else if (body_off < blen) {
+      uint64_t room = h2sem_sendable(send_conn, send_stream, max_frame);
+      if (room > 0) {
+        size_t remain = blen - body_off;
+        size_t chunk;
+        int last;
+        h2sem_Acct acct;
+        h2_Event dev;
+        if (room > remain) room = remain;
+        chunk = (size_t)room;
+        last = body_off + chunk == blen;
+        acct = h2sem_dataSend(send_conn, send_stream, max_frame, room);
+        if (h2sem_acctClass(acct) != h2sem_clsOkW()) {
+          return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "send window", 1, last_id, sid, has_go, rst_code,
+                         rst_on, terminal, NULL, block, &table);
+        }
+        dev = last ? h2_muro__tag_Event_evSendDataEnd : h2_muro__tag_Event_evSendData;
+        if (apply_stream(&sst, dev, sid) < 0 ||
+            write_frame(io, &sent, 1, chunk, h2_muro__tag_FrameType_ftData, last ? h2_flagEndStream() : 0, sid,
+                        body + body_off) < 0) {
+          return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_PROTOCOL, "request body", 1, last_id, sid,
+                         has_go, rst_code, rst_on, terminal, NULL, block, &table);
+        }
+        send_conn = h2sem_acctConn(acct);
+        send_stream = h2sem_acctStream(acct);
+        body_off += chunk;
+        continue;
+      }
+      /* Window is exhausted. Block in read_frame for a peer WINDOW_UPDATE. */
+      do_read = 1;
+    } else {
+      do_read = 1;
     }
+    if (!do_read) continue;
     if (read_frame(io, &frame, &flen, max_frame) < 0) {
       int err = io->err ? io->err : MURO_CLIENT_ERR_CLOSED;
       int term = terminal;
       if (!sent) term = 0;
-      fail_out(out, err, "reading frame", sent, last_id, sid, has_go, rst_code, rst_on, term);
-      free(frame);
-      free(block);
-      muro_hpack_table_free(&table);
-      return -1;
+      return h2_fail(out, err, "reading frame", sent, last_id, sid, has_go, rst_code, rst_on, term, frame, block,
+                     &table);
     }
-    verd = h2_checkFramePhase(S(frame, flen), max_frame, h2_muro__tag_Role_roleClient, expect, phase);
-    cls = h2_classOf(verd);
-    ty = h2_hdrType(S(frame, 9));
-    flags = h2_hdrFlags(S(frame, 9));
-    fsid = h2_hdrSid(S(frame, 9));
-    plen = h2_hdrLen(S(frame, 9));
-    pay = frame + 9;
-    if (cls == h2_muro__tag_Class_clsConn || cls == h2_muro__tag_Class_clsStream ||
-        cls == h2_muro__tag_Class_clsMore) {
-      free(frame);
-      fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "frame rejected", sent, last_id, sid, has_go, rst_code, rst_on,
-               terminal);
-      free(block);
-      muro_hpack_table_free(&table);
-      return -1;
-    }
-    phase = h2_nextPhase(phase, ty, flags);
-    expect = h2_nextExpect(ty, flags, fsid, expect);
-    if (ty == h2_muro__tag_FrameType_ftSettings && !(flags & h2_flagAck())) {
-      size_t o;
-      got_settings = 1;
-      for (o = 0; o + 6 <= (size_t)plen; o += 6) {
-        unsigned id = ((unsigned)pay[o] << 8) | pay[o + 1];
-        uint64_t val = h2_be32(pay[o + 2], pay[o + 3], pay[o + 4], pay[o + 5]);
-        if (id == 4) stream_win = (int64_t)val;
-        if (id == 5 && val >= 16384 && val <= 16777215) max_frame = val;
+    {
+      h2_Verdict verd =
+          h2_checkFramePhase(S(frame, flen), max_frame, h2_muro__tag_Role_roleClient, expect, phase);
+      h2_Class cls = h2_classOf(verd);
+      uint64_t ty = h2_hdrType(S(frame, 9));
+      uint64_t flags = h2_hdrFlags(S(frame, 9));
+      uint64_t fsid = h2_hdrSid(S(frame, 9));
+      uint64_t plen = h2_hdrLen(S(frame, 9));
+      const uint8_t *pay = frame + 9;
+      if (cls == h2_muro__tag_Class_clsConn || cls == h2_muro__tag_Class_clsStream ||
+          cls == h2_muro__tag_Class_clsMore) {
+        return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "frame rejected", sent, last_id, sid, has_go, rst_code,
+                       rst_on, terminal, frame, block, &table);
       }
-    } else if (ty == h2_muro__tag_FrameType_ftPing && !(flags & h2_flagAck())) {
-      if (plen == 8 && write_frame(io, &sent, 0, 8, h2_muro__tag_FrameType_ftPing, h2_flagAck(), 0, pay) < 0) {
-        int keep = sent;
-        free(frame);
-        fail_out(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "ping", keep, last_id, sid, has_go, rst_code,
-                 rst_on, terminal);
-        free(block);
-        muro_hpack_table_free(&table);
-        return -1;
-      }
-    } else if (ty == h2_muro__tag_FrameType_ftWindowUpdate && plen >= 4) {
-      uint64_t inc = h2_be31(pay[0], pay[1], pay[2], pay[3]);
-      if (fsid == 0) conn_win += (int64_t)inc;
-      else if (fsid == sid) stream_win += (int64_t)inc;
-    } else if (ty == h2_muro__tag_FrameType_ftGoaway && plen >= 8) {
-      has_go = 1;
-      last_id = h2_be31(pay[0], pay[1], pay[2], pay[3]);
-      if (!terminal && sent && last_id < sid) {
-        free(frame);
-        fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "goaway", sent, last_id, sid, 1, rst_code, rst_on, 0);
-        free(block);
-        muro_hpack_table_free(&table);
-        return -1;
-      }
-    } else if (ty == h2_muro__tag_FrameType_ftRstStream && plen >= 4 && fsid == sid) {
-      rst_on = 1;
-      rst_code = h2_be32(pay[0], pay[1], pay[2], pay[3]);
-      apply_stream(&sst, h2_muro__tag_Event_evRecvRst, sid);
-      stream_done = 1;
-    } else if (ty == h2_muro__tag_FrameType_ftHeaders || ty == h2_muro__tag_FrameType_ftContinuation) {
-      size_t off = 0, pn = 0;
-      int headers = ty == h2_muro__tag_FrameType_ftHeaders;
-      if (headers) {
-        if (block_open) {
-          free(frame);
-          fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "header block", sent, last_id, sid, has_go, rst_code, rst_on,
-                   terminal);
-          free(block);
-          muro_hpack_table_free(&table);
-          return -1;
-        }
-        block_open = 1;
-        block_sid = fsid;
-        if (fsid == sid) {
-          h2_Event ev = (flags & h2_flagEndStream()) ? h2_muro__tag_Event_evRecvHeadersEnd
-                                                     : h2_muro__tag_Event_evRecvHeaders;
-          if (apply_stream(&sst, ev, sid) < 0) {
-            free(frame);
-            fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "stream state", sent, last_id, sid, has_go, rst_code,
-                     rst_on, terminal);
-            free(block);
-            muro_hpack_table_free(&table);
-            return -1;
+      phase = h2_nextPhase(phase, ty, flags);
+      expect = h2_nextExpect(ty, flags, fsid, expect);
+      if (ty == h2_muro__tag_FrameType_ftSettings && !(flags & h2_flagAck())) {
+        size_t o;
+        got_settings = 1;
+        for (o = 0; o + 6 <= (size_t)plen; o += 6) {
+          unsigned id = ((unsigned)pay[o] << 8) | pay[o + 1];
+          uint64_t val = h2_be32(pay[o + 2], pay[o + 3], pay[o + 4], pay[o + 5]);
+          if (id == 4 && apply_initial(&peer_init, &send_stream, val, &wu_code) < 0) {
+            return h2_flow_fail(io, &sent, 1, sid, wu_code, out, last_id, has_go, rst_code, rst_on, terminal,
+                                frame, block, &table);
           }
+          if (id == 5 && val >= 16384 && val <= 16777215) max_frame = val;
         }
-      }
-      if (payload_of(flags, pay, plen, headers, &off, &pn) < 0 ||
-          verdict_bad_local(h2_checkHeaderBlockDefault(block_n, pn))) {
-        free(frame);
-        fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "header block", sent, last_id, sid, has_go, rst_code, rst_on,
-                 terminal);
-        free(block);
-        muro_hpack_table_free(&table);
-        return -1;
-      }
-      if (pn > block_cap - block_n) {
-        size_t nc = block_cap ? block_cap * 2 : 256;
-        uint8_t *np;
-        while (nc < block_n + pn) nc *= 2;
-        if (nc > h2cl_maxHeaderBlock()) {
-          free(frame);
-          fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "header block", sent, last_id, sid, has_go, rst_code, rst_on,
-                   terminal);
-          free(block);
-          muro_hpack_table_free(&table);
-          return -1;
+      } else if (ty == h2_muro__tag_FrameType_ftPing && !(flags & h2_flagAck())) {
+        if (plen == 8 &&
+            write_frame(io, &sent, 0, 8, h2_muro__tag_FrameType_ftPing, h2_flagAck(), 0, pay) < 0) {
+          return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "ping", sent, last_id, sid, has_go,
+                         rst_code, rst_on, terminal, frame, block, &table);
         }
-        np = (uint8_t *)realloc(block, nc);
-        if (!np) {
-          free(frame);
-          fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "out of memory", sent, last_id, sid, has_go, rst_code, rst_on,
-                   terminal);
-          free(block);
-          muro_hpack_table_free(&table);
-          return -1;
+      } else if (ty == h2_muro__tag_FrameType_ftWindowUpdate && plen >= 4) {
+        uint64_t inc = h2_be31(pay[0], pay[1], pay[2], pay[3]);
+        if (fsid == 0) {
+          if (apply_window(&send_conn, 0, inc, &wu_code, &wu_conn) < 0)
+            return h2_flow_fail(io, &sent, wu_conn, sid, wu_code, out, last_id, has_go, rst_code, rst_on,
+                                terminal, frame, block, &table);
+        } else if (fsid == sid) {
+          if (apply_window(&send_stream, sid, inc, &wu_code, &wu_conn) < 0)
+            return h2_flow_fail(io, &sent, wu_conn, sid, wu_code, out, last_id, has_go, rst_code, rst_on,
+                                terminal, frame, block, &table);
+        } else {
+          h2_signal_err(io, &sent, 1, sid, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+          return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "protocol", sent, last_id, sid, has_go, rst_code, rst_on,
+                         terminal, frame, block, &table);
         }
-        block = np;
-        block_cap = nc;
-      }
-      if (pn) memcpy(block + block_n, pay + off, pn);
-      block_n += pn;
-      if (flags & h2_flagEndHeaders()) {
-        if (block_sid == sid) {
-          MuroHpackField fields[128];
-          int fn = 0, status = 0, endst = (flags & h2_flagEndStream()) ? 1 : 0;
-          int dec = muro_hpack_decode_response(&table, block, block_n, endst, fields, 128, &fn, &status);
-          int hi;
-          if (dec != 0 || status < 100) {
-            muro_hpack_fields_free(fields, fn);
-            free(frame);
-            fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "response headers", sent, last_id, sid, has_go, rst_code,
-                     rst_on, terminal);
-            free(block);
-            muro_hpack_table_free(&table);
-            return -1;
+      } else if (ty == h2_muro__tag_FrameType_ftGoaway && plen >= 8) {
+        has_go = 1;
+        last_id = h2_be31(pay[0], pay[1], pay[2], pay[3]);
+        if (!terminal && sent && last_id < sid) {
+          return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "goaway", sent, last_id, sid, 1, rst_code, rst_on, 0,
+                         frame, block, &table);
+        }
+      } else if (ty == h2_muro__tag_FrameType_ftRstStream && plen >= 4 && fsid == sid) {
+        rst_on = 1;
+        rst_code = h2_be32(pay[0], pay[1], pay[2], pay[3]);
+        apply_stream(&sst, h2_muro__tag_Event_evRecvRst, sid);
+        peer_reset = 1;
+      } else if (ty == h2_muro__tag_FrameType_ftHeaders || ty == h2_muro__tag_FrameType_ftContinuation) {
+        size_t off = 0, pn = 0;
+        int headers = ty == h2_muro__tag_FrameType_ftHeaders;
+        if (headers) {
+          if (block_open) {
+            return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "header block", sent, last_id, sid, has_go, rst_code,
+                           rst_on, terminal, frame, block, &table);
           }
-          if (status >= 200 || endst) {
-            for (hi = 0; hi < fn; hi++) {
-              if (add_hdr(out, fields[hi].name, fields[hi].nl, fields[hi].value, fields[hi].vl) < 0) {
-                muro_hpack_fields_free(fields, fn);
-                free(frame);
-                fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "out of memory", sent, last_id, sid, has_go, rst_code,
-                         rst_on, 1);
-                free(block);
-                muro_hpack_table_free(&table);
-                return -1;
-              }
-              if (name_eq(fields[hi].name, fields[hi].nl, (const uint8_t *)"alt-svc", 7))
-                take_alts(out, S(fields[hi].value, fields[hi].vl));
+          block_open = 1;
+          block_es = (flags & h2_flagEndStream()) ? 1 : 0;
+          block_sid = fsid;
+          if (fsid == sid) {
+            h2_Event ev = (flags & h2_flagEndStream()) ? h2_muro__tag_Event_evRecvHeadersEnd
+                                                       : h2_muro__tag_Event_evRecvHeaders;
+            if (apply_stream(&sst, ev, sid) < 0) {
+              return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "stream state", sent, last_id, sid, has_go, rst_code,
+                             rst_on, terminal, frame, block, &table);
             }
-            out->status = status;
-            terminal = 1;
-            if (endst) stream_done = 1;
           }
-          muro_hpack_fields_free(fields, fn);
         }
-        block_n = 0;
-        block_open = 0;
+        if (payload_of(flags, pay, plen, headers, &off, &pn) < 0 ||
+            verdict_bad_local(h2_checkHeaderBlockDefault(block_n, pn))) {
+          return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "header block", sent, last_id, sid, has_go, rst_code,
+                         rst_on, terminal, frame, block, &table);
+        }
+        if (pn > block_cap - block_n) {
+          size_t nc = block_cap ? block_cap * 2 : 256;
+          uint8_t *np;
+          while (nc < block_n + pn) nc *= 2;
+          if (nc > h2cl_maxHeaderBlock()) {
+            return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "header block", sent, last_id, sid, has_go, rst_code,
+                           rst_on, terminal, frame, block, &table);
+          }
+          np = (uint8_t *)realloc(block, nc);
+          if (!np) {
+            return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "out of memory", sent, last_id, sid, has_go, rst_code,
+                           rst_on, terminal, frame, block, &table);
+          }
+          block = np;
+          block_cap = nc;
+        }
+        if (pn) memcpy(block + block_n, pay + off, pn);
+        block_n += pn;
+        if (flags & h2_flagEndHeaders()) {
+          if (block_sid == sid) {
+            MuroHpackField fields[128];
+            int fn = 0, status = 0, endst = block_es;
+            int dec = muro_hpack_decode_response(&table, block, block_n, endst, fields, 128, &fn, &status);
+            int hi;
+            int bad_len = 0;
+            if (dec != 0 || status < 100) {
+              muro_hpack_fields_free(fields, fn);
+              return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "response headers", sent, last_id, sid, has_go,
+                             rst_code, rst_on, terminal, frame, block, &table);
+            }
+            if (status >= 200 || endst) {
+              for (hi = 0; hi < fn; hi++) {
+                if (add_hdr(out, fields[hi].name, fields[hi].nl, fields[hi].value, fields[hi].vl) < 0) {
+                  muro_hpack_fields_free(fields, fn);
+                  return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "out of memory", sent, last_id, sid, has_go,
+                                 rst_code, rst_on, 1, frame, block, &table);
+                }
+                if (name_eq(fields[hi].name, fields[hi].nl, (const uint8_t *)"alt-svc", 7))
+                  take_alts(out, S(fields[hi].value, fields[hi].vl));
+              }
+              out->status = status;
+              terminal = 1;
+              if (status == 204 || status == 304) no_body = 1;
+              if (take_content_length(fields, fn, &has_len, &content_len) < 0) bad_len = 1;
+            }
+            muro_hpack_fields_free(fields, fn);
+            if (bad_len) {
+              return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "content-length", sent, last_id, sid, has_go,
+                             rst_code, rst_on, terminal, frame, block, &table);
+            }
+            if (endst) {
+              uint64_t fault = h2sem_finishStream(no_body ? 0 : has_len, content_len, got);
+              if (fault) {
+                h2_signal_err(io, &sent, 0, sid, h2sem_faultCode(fault));
+                return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "content-length", sent, last_id, sid, has_go,
+                               rst_code, rst_on, terminal, frame, block, &table);
+              }
+              body_complete = 1;
+            }
+          }
+          block_n = 0;
+          block_open = 0;
+        }
+      } else if (ty == h2_muro__tag_FrameType_ftData && fsid == sid) {
+        size_t off = 0, pn = 0;
+        int es = (flags & h2_flagEndStream()) ? 1 : 0;
+        h2_Event ev = es ? h2_muro__tag_Event_evRecvDataEnd : h2_muro__tag_Event_evRecvData;
+        h2sem_RecvAct ra;
+        uint64_t rcls;
+        uint64_t keep;
+        if (payload_of(flags, pay, plen, 0, &off, &pn) < 0) {
+          return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "response data", sent, last_id, sid, has_go, rst_code,
+                         rst_on, terminal, frame, block, &table);
+        }
+        keep = (!no_body && pn > 0) ? 1 : 0;
+        ra = h2sem_recvData(recv_conn, recv_stream, recv_held, plen, (uint64_t)pn, keep, (uint64_t)es);
+        rcls = h2sem_ractClass(ra);
+        if (rcls == h2sem_clsConnW() || rcls == h2sem_clsStreamW()) {
+          return h2_flow_fail(io, &sent, rcls == h2sem_clsConnW(), sid, h2sem_ractCode(ra), out, last_id, has_go,
+                              rst_code, rst_on, terminal, frame, block, &table);
+        }
+        if (no_body && pn > 0) {
+          h2_signal_err(io, &sent, 0, sid, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+          return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "response data", sent, last_id, sid, has_go, rst_code,
+                         rst_on, terminal, frame, block, &table);
+        }
+        recv_conn = h2sem_ractConn(ra);
+        recv_stream = h2sem_ractStream(ra);
+        recv_held = h2sem_ractHeld(ra);
+        if (emit_recv_wu(io, &sent, sid, ra) < 0) {
+          return h2_fail(out, io->err ? io->err : MURO_CLIENT_ERR_CLOSED, "window", sent, last_id, sid, has_go,
+                         rst_code, rst_on, terminal, frame, block, &table);
+        }
+        if (!no_body) {
+          h2sem_Body b = h2sem_dataStep(has_len, content_len, got, (uint64_t)pn);
+          if (h2sem_bodyFault(b)) {
+            h2_signal_err(io, &sent, 0, sid, h2sem_faultCode(h2sem_bodyFault(b)));
+            return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "content-length", sent, last_id, sid, has_go, rst_code,
+                           rst_on, terminal, frame, block, &table);
+          }
+          got = h2sem_bodyGot(b);
+          if (pn && append_body(&out->body, &out->body_len, &body_cap, pay + off, pn) < 0) {
+            return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "body too large", sent, last_id, sid, has_go, rst_code,
+                           rst_on, terminal, frame, block, &table);
+          }
+        }
+        if (apply_stream(&sst, ev, sid) < 0) {
+          return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "response data", sent, last_id, sid, has_go, rst_code,
+                         rst_on, terminal, frame, block, &table);
+        }
+        if (es) {
+          uint64_t fault = h2sem_finishStream(no_body ? 0 : has_len, content_len, got);
+          if (fault) {
+            h2_signal_err(io, &sent, 0, sid, h2sem_faultCode(fault));
+            return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "content-length", sent, last_id, sid, has_go, rst_code,
+                           rst_on, terminal, frame, block, &table);
+          }
+          body_complete = 1;
+        }
       }
-    } else if (ty == h2_muro__tag_FrameType_ftData && fsid == sid) {
-      size_t off = 0, pn = 0;
-      size_t bcap = out->body_len;
-      h2_Event ev = (flags & h2_flagEndStream()) ? h2_muro__tag_Event_evRecvDataEnd
-                                                 : h2_muro__tag_Event_evRecvData;
-      if (payload_of(flags, pay, plen, 0, &off, &pn) < 0 || apply_stream(&sst, ev, sid) < 0 ||
-          append_body(&out->body, &out->body_len, &bcap, pay + off, pn) < 0) {
-        free(frame);
-        fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "response data", sent, last_id, sid, has_go, rst_code, rst_on,
-                 terminal);
-        free(block);
-        muro_hpack_table_free(&table);
-        return -1;
+      free(frame);
+      if (has_go && !terminal && last_id < sid) {
+        return h2_fail(out, MURO_CLIENT_ERR_PROTOCOL, "goaway", sent, last_id, sid, 1, rst_code, rst_on, 0, NULL,
+                       block, &table);
       }
-      if (flags & h2_flagEndStream()) stream_done = 1;
-    }
-    free(frame);
-    if (has_go && !terminal && last_id < sid) {
-      fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "goaway", sent, last_id, sid, 1, rst_code, rst_on, 0);
-      free(block);
-      muro_hpack_table_free(&table);
-      return -1;
     }
   }
   free(block);
   muro_hpack_table_free(&table);
-  if (rst_on && !terminal) {
-    fail_out(out, MURO_CLIENT_ERR_PROTOCOL, "rst_stream", sent, last_id, sid, has_go, rst_code, 1, 0);
+  if (!body_complete) {
+    fail_out(out, MURO_CLIENT_ERR_PROTOCOL, rst_on ? "rst_stream" : "truncated body", sent, last_id, sid, has_go,
+             rst_code, rst_on, terminal ? 1 : 0);
     return -1;
   }
   set_disp(out, sent, last_id, sid, has_go, rst_code, rst_on, terminal ? 1 : 0);
-  out->error = terminal ? 0 : MURO_CLIENT_ERR_PROTOCOL;
-  if (!terminal) out->error_msg = "no response";
+  out->error = 0;
   out->proto = 2;
-  return out->error ? -1 : 0;
+  return 0;
 }
 
 /* Local wrapper so the H2 loop can name the check without a static clash. */
@@ -1647,7 +1794,7 @@ static int do_round(const MuroClientConfig *cfg, MuroClientResponse *out, const 
   if (use_h2) {
     const char *scheme = sch == 2 ? "https" : "http";
     out->proto = 2;
-    if (h2_exchange(&io, out, method, scheme, auth, target, hs, nh, body, blen) < 0) {
+    if (h2_exchange(&io, out, method, scheme, auth, target, hs, nh, body, blen, (int)rk) < 0) {
       io_close(&io);
       return -1;
     }
@@ -1766,7 +1913,10 @@ int muro_client_exchange(const MuroClientConfig *cfg, const MuroClientRequest *r
     for (hi = 0; hi < out->header_count; hi++) {
       if (name_eq((const uint8_t *)out->header_names[hi], strlen(out->header_names[hi]),
                   (const uint8_t *)"location", 8)) {
-        snprintf(loc, sizeof loc, "%s", out->header_values[hi]);
+        size_t vl = strlen(out->header_values[hi]);
+        /* A value that does not fit is not a URL we can follow. */
+        if (vl == 0 || vl >= sizeof loc) loc[0] = 0;
+        else memcpy(loc, out->header_values[hi], vl + 1);
         break;
       }
     }

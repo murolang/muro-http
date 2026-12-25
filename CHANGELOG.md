@@ -13,6 +13,17 @@
   verification is on by default. An Elixir host is not included
   (#110, #132).
 
+- HTTP/2 flow control and truncated bodies. The client tracks send
+  and receive windows through `h2sem`, sends a connection and a
+  stream `WINDOW_UPDATE` up to the 8 MiB body budget, and waits for
+  the peer window instead of stopping at 65535 octets. A window that
+  would pass 2^31-1 is a flow-control error. `RST_STREAM` before the
+  body ends, or `END_STREAM` whose `DATA` count does not match
+  `content-length`, is an error. A socket error on a close-delimited
+  HTTP/1.1 body is an error. A clean close is still the end of the
+  body. HEAD, 204, and 304 carry no HTTP/2 payload. A `Location`
+  value that does not fit the URL buffer is not followed (#110, #132).
+
 - Unary gRPC over HTTP/2. `priv/muro/grpc/grpc.muro` checks the
   length-prefixed frame, `application/grpc` and `application/grpc+`
   content types, `te: trailers`, the status map, and the int32

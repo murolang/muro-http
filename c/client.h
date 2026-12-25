@@ -62,7 +62,7 @@ typedef struct MuroClientResponse {
   const char *error_msg;
   int status;
   int proto;
-  int verified;
+  int verified; /* 1 after a TLS name check. Cleartext is 1 and has no certificate. */
   int disposition;
   int retry;
   char *final_url;
