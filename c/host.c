@@ -1442,7 +1442,10 @@ static int h1_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *
 
 /* HTTP/2 streams do not defer yet. A deferred response is refused
    rather than sent early: the stream gets the handler-failure path
-   (500 when owe_status is set, RST_STREAM otherwise). */
+   (500 when owe_status is set, RST_STREAM otherwise).
+   Trailers on resp are HTTP/2 only. host_h2 sends them as HEADERS
+   with END_STREAM after DATA, or as the second HEADERS block when
+   the body is empty. HTTP/1.1 leaves the field unsent. */
 static int h2_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   Server *sv = user;
   int star = answer_star(sv, req, resp);

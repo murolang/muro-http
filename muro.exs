@@ -70,6 +70,10 @@
      [kind: :exunit, impl: MuroHttp.WsFrame, imports: false]},
     {"priv/muro/ws/upgrade.muro", MuroHttp.WsUpgrade, "lib/muro_http/ws_upgrade.ex"},
     {"priv/muro/ws/upgrade.muro", MuroHttp.WsUpgradeTest, "test/ws_upgrade_test.exs",
-     [kind: :exunit, impl: MuroHttp.WsUpgrade, imports: false]}
+     [kind: :exunit, impl: MuroHttp.WsUpgrade, imports: false]},
+    {"priv/muro/grpc/grpc.muro", "c/generated/grpc.c", [kind: :c, c_prefix: "grpc_"]},
+    {"priv/muro/grpc/grpc.muro", MuroHttp.Grpc, "lib/muro_http/grpc.ex"},
+    {"priv/muro/grpc/grpc.muro", MuroHttp.GrpcTest, "test/grpc_test.exs",
+     [kind: :exunit, impl: MuroHttp.Grpc, imports: false]}
   ]
 ]
