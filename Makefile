@@ -9,7 +9,7 @@ ALL_CFLAGS = $(CFLAGS) $(DEPFLAGS)
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
-.PHONY: all c-check c-response-check c-ws-check c-ws-sanitize c-ws-autobahn c-ws-autobahn-main c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-response fuzz-smoke fuzz-response-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec c-gzip-zlib c-gzip-libdeflate
+.PHONY: all c-check c-response-check c-ws-check c-ws-sanitize c-ws-autobahn c-ws-autobahn-main c-sanitize c-conformance c-conformance-ref c-security-audit c-sanitize-security-audit clean fuzz fuzz-ref fuzz-response fuzz-smoke fuzz-response-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec c-gzip-zlib c-gzip-libdeflate
 
 # c/host_tls.c and libssl are linked only by the -tls targets.
 # Plain binaries link libcrypto: c/host_ws.c computes
@@ -589,6 +589,16 @@ c-conformance: c/muro-hello c/muro-hello-ref
 # The same suite against the reference-step server only.
 c-conformance-ref: c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
+
+# Known HTTP/1.1 & HTTP/2 CVE audit and production-server quirks suite
+# against the default and reference-step servers (plain and TLS).
+c-security-audit: c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_security_audit.py c/muro-hello c/muro-hello-tls
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_security_audit.py c/muro-hello-ref c/muro-hello-ref-tls
+
+c-sanitize-security-audit:
+	$(MAKE) clean
+	$(MAKE) c-security-audit CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
 c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_response c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/muro-arena c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_gzip c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/test_delay_host c/test_delay_host_ref c/test_router
 	./c/test_classify

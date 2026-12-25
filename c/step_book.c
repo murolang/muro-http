@@ -398,7 +398,7 @@ static int render_handler(BookStep *b, const StepIn *in, uint64_t book_keep, int
     if (b->in && b->in_len) host_in_capture(b->hin, b->in, b->in_len);
   }
   dec = host_in_bind(b->hin, b->in, b->in_len, &req);
-  if (dec) return -1;
+  if (dec) return render_over(b, in, dec, note);
   b->is_head = req.method.n == 4 && req.method.p && memcmp(req.method.p, "HEAD", 4) == 0;
   b->ver11 = req.version.n == 8 && req.version.p && memcmp(req.version.p, "HTTP/1.1", 8) == 0;
   memset(&resp, 0, sizeof resp);

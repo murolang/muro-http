@@ -18,6 +18,10 @@ typedef struct HostH2 HostH2;
 #define HOST_H2_DEFAULT_STREAMS 100
 #define HOST_H2_MAX_STREAMS 256
 
+/* Rate-limiting window (milliseconds) for per-connection HTTP/2 flood
+   counters checked against the bounds in priv/muro/http2/h2.muro. */
+#define HOST_H2_RATE_WINDOW_MS 10000u
+
 /* Queues the server preface SETTINGS. max_streams is the concurrent
    stream limit, 1 through HOST_H2_MAX_STREAMS; 0 is the default. A
    stream past it is refused with REFUSED_STREAM. NULL on allocation
@@ -28,6 +32,16 @@ void host_h2_free(HostH2 *c);
 /* Append plaintext bytes (already decrypted). 0: keep the connection.
    -1: a connection error is queued; write what is pending, then close. */
 int host_h2_input(HostH2 *c, const uint8_t *p, size_t n);
+
+/* Update monotonic clock (milliseconds) so per-window flood counters
+   roll over after HOST_H2_RATE_WINDOW_MS. Optional for unit tests. */
+void host_h2_set_now(HostH2 *c, uint64_t now_ms);
+
+/* 1 while the connection has an incomplete preface, skipped oversized
+   frame awaiting payload octets, incomplete buffered frame, or an open
+   CONTINUATION header block (expect != 0). Returns 0 when complete
+   frames are paused behind output backpressure. */
+int host_h2_in_partial(const HostH2 *c);
 
 /* Peer TCP close, or the idle deadline. Queues GOAWAY NO_ERROR when
    no connection error is already queued. */

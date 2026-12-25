@@ -5,6 +5,7 @@
 
 #include "host_h2.h"
 #include "host_date.h"
+#include "hpack.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -3027,14 +3028,50 @@ static void test_recv_window_policy(void) {
   }
 }
 
+static size_t enc_hpack_int(uint8_t *dst, size_t val, unsigned nbits, uint8_t tag) {
+  size_t limit = ((size_t)1 << nbits) - 1;
+  size_t n = 0;
+  if (val < limit) {
+    dst[n++] = (uint8_t)(tag | val);
+    return n;
+  }
+  dst[n++] = (uint8_t)(tag | limit);
+  val -= limit;
+  while (val >= 128) {
+    dst[n++] = (uint8_t)((val & 0x7fu) | 0x80u);
+    val >>= 7;
+  }
+  dst[n++] = (uint8_t)val;
+  return n;
+}
+
+static size_t huff_repeat(uint8_t ch, size_t count, uint8_t *dst, size_t cap) {
+  hpack_He st = hpack_heStart();
+  size_t out = 0;
+  for (size_t i = 0; i < count; i++) {
+    st = hpack_huffPush(st, ch);
+    uint64_t k = hpack_heCount(st);
+    for (uint64_t j = 0; j < k && out < cap; j++) {
+      dst[out++] = (uint8_t)hpack_heOctet(st, j);
+    }
+  }
+  {
+    uint64_t fl = hpack_huffFlush(st);
+    if (fl <= 255 && out < cap) dst[out++] = (uint8_t)fl;
+  }
+  return out;
+}
+
 /* RFC 9113 §6.5.2 & §10.5.1: server advertises SETTINGS_MAX_HEADER_LIST_SIZE
-   (id 6) == h2_defaultMaxHeaderBlock() (65536), accepts an assembled header
-   block of exact size 65536 across HEADERS + CONTINUATION (plus empty
-   CONTINUATION), and rejects 65537 octets with GOAWAY ENHANCE_YOUR_CALM (11). */
+   (id 6) == 65536, accepts an assembled wire header block of exact size 65536
+   across HEADERS + CONTINUATION (when uncompressed header list <= 65536),
+   rejects 65537 wire octets with GOAWAY ENHANCE_YOUR_CALM (11), and enforces
+   uncompressed SETTINGS_MAX_HEADER_LIST_SIZE (sum(nl + vl + 32) <= 65536). */
 static void test_header_block_cap(void) {
   static uint8_t blk[65536];
+  static uint8_t hbuf[20000];
   uint8_t b[20000];
-  size_t n, pn = 0;
+  size_t n, pn = 0, pos = 0, hn;
   const uint8_t *p;
   HostH2 *c;
 
@@ -3049,23 +3086,40 @@ static void test_header_block_cap(void) {
     host_h2_free(c);
   }
 
-  /* Build a valid 65536-byte HPACK block: GET / (3 bytes: 0x82, 0x86, 0x84)
-     plus literal without indexing: name "x" (0x00, 0x01, 'x') + value length
-     65527 (7-bit prefix int: 0x7f, 0xf8, 0xff, 0x03 -> 127 + 120 + 127*128 + 3*16384 = 65527)
-     + 65527 'a' bytes. Total = 3 + 3 + 4 + 65527? Wait: 3+3+4 = 10 -> 65526 'a' bytes!
-     65526 - 127 = 65399 = 0xFF77 = (0x77) + (0x7E << 7) + (0x03 << 14):
-     127 + 119 + 126*128 + 3*16384 = 127 + 119 + 16128 + 49152 = 65526! */
-  blk[0] = 0x82; /* :method GET */
-  blk[1] = 0x86; /* :scheme http */
-  blk[2] = 0x84; /* :path / */
-  blk[3] = 0x00; /* literal without indexing, new name */
-  blk[4] = 0x01; /* name len 1 */
-  blk[5] = 'x';
-  blk[6] = 0x7f; /* value len = 127 + 65399 = 65526 */
-  blk[7] = 0xf7; /* 0x77 | 0x80 */
-  blk[8] = 0xfe; /* 0x7e | 0x80 */
-  blk[9] = 0x03; /* 3 << 14 = 49152 */
-  memset(blk + 10, 'a', 65526);
+  /* Build a valid 65536-byte wire HPACK block whose uncompressed header list
+     size stays well under 65536 (using 13-bit Huffman-encoded '~' values so
+     each Huffman string is <= 32768 wire octets and total uncompressed is
+     ~47013 <= 65536). */
+  blk[pos++] = 0x82; /* :method GET */
+  blk[pos++] = 0x86; /* :scheme http */
+  blk[pos++] = 0x84; /* :path / */
+  hn = huff_repeat('~', 10000, hbuf, sizeof hbuf);
+  CHECK(hn == 16250, "huff 10000 '~' len %zu want 16250", hn);
+  for (int k = 0; k < 3; k++) {
+    blk[pos++] = 0x00;
+    blk[pos++] = 0x01;
+    blk[pos++] = (uint8_t)('a' + k);
+    pos += enc_hpack_int(blk + pos, hn, 7, 0x80);
+    memcpy(blk + pos, hbuf, hn);
+    pos += hn;
+  }
+  {
+    /* Pad with one raw field "d" to hit exactly 65536 wire bytes. */
+    size_t left = 65536 - pos;
+    uint8_t len_enc[8];
+    size_t vlen = left - 3;
+    size_t ln = enc_hpack_int(len_enc, vlen - 4, 7, 0x00);
+    vlen = left - 3 - ln;
+    ln = enc_hpack_int(len_enc, vlen, 7, 0x00);
+    blk[pos++] = 0x00;
+    blk[pos++] = 0x01;
+    blk[pos++] = 'd';
+    memcpy(blk + pos, len_enc, ln);
+    pos += ln;
+    memset(blk + pos, 'a', vlen);
+    pos += vlen;
+    CHECK(pos == 65536, "built exact 65536 wire block (%zu)", pos);
+  }
 
   /* 2. Exact 65536 octets across HEADERS (16384) + 3 CONTINUATION (16384 each)
      + empty CONTINUATION(END_HEADERS) -> accepted and served 200. */
@@ -3112,6 +3166,49 @@ static void test_header_block_cap(void) {
     CHECK(host_h2_input(c, b, n) < 0, "hdr cap 65537 rejected");
     expect_goaway_code(c, 11, "hdr cap 65537 ENHANCE_YOUR_CALM");
     host_h2_free(c);
+  }
+
+  /* 4. Uncompressed SETTINGS_MAX_HEADER_LIST_SIZE exact boundary:
+     :method GET (42) + :scheme http (43) + :path / (38) = 123,
+     plus 16 * 4064 (dynamic entry "k" + 4031 'a's, referenced 15 times) = 65024,
+     plus "z" + 356 'b's (389) = 65536 exact -> 200 OK; 357 'b's = 65537 -> ENHANCE_YOUR_CALM. */
+  for (int over = 0; over <= 1; over++) {
+    uint8_t ublk[5000];
+    size_t u = 0;
+    ublk[u++] = 0x82;
+    ublk[u++] = 0x86;
+    ublk[u++] = 0x84;
+    /* Literal with incremental indexing: name "k", value 4031 'a's (entry size 4064). */
+    ublk[u++] = 0x40;
+    ublk[u++] = 0x01;
+    ublk[u++] = 'k';
+    u += enc_hpack_int(ublk + u, 4031, 7, 0x00);
+    memset(ublk + u, 'a', 4031);
+    u += 4031;
+    for (int r = 0; r < 15; r++) ublk[u++] = 0xbe; /* indexed 62 */
+    ublk[u++] = 0x00;
+    ublk[u++] = 0x01;
+    ublk[u++] = 'z';
+    u += enc_hpack_int(ublk + u, (size_t)(356 + over), 7, 0x00);
+    memset(ublk + u, 'b', (size_t)(356 + over));
+    u += (size_t)(356 + over);
+
+    c = host_h2_new(handle, NULL, 1024, 16);
+    CHECK(c != NULL, "uncomp alloc %d", over);
+    if (c) {
+      n = preface_settings(b, sizeof b);
+      n += put_frame(b + n, sizeof b - n, 1, 0x05, 1, ublk, u);
+      if (!over) {
+        CHECK(host_h2_input(c, b, n) == 0, "uncomp 65536 ok");
+        CHECK(!host_h2_closing(c), "uncomp 65536 open");
+        p = host_h2_pending(c, &pn);
+        CHECK(p && headers_on(p, pn, 1) && rst_code(p, pn, 1) < 0, "uncomp 65536 served");
+      } else {
+        CHECK(host_h2_input(c, b, n) < 0, "uncomp 65537 rejected");
+        expect_goaway_code(c, 11, "uncomp 65537 ENHANCE_YOUR_CALM");
+      }
+      host_h2_free(c);
+    }
   }
 }
 
@@ -3221,6 +3318,583 @@ static void test_header_table_cap(void) {
   }
 }
 
+/* CVE-2016-6581, CVE-2019-9511..9518, CVE-2023-44487, CVE-2024-27983,
+   CVE-2025-8671: protocol-legal HTTP/2 DoS bounds enforced by h2.muro
+   verdicts in c/host_h2.c. */
+static void test_dos_mitigations(void) {
+  uint8_t b[16384];
+  size_t n, pn = 0;
+  const uint8_t *p;
+  HostH2 *c;
+
+  /* 1. HPACK bomb on a discarded header block (keep == 0 via refused stream
+     past max_streams=1): dynamic entry of 4064 bytes referenced 20 times ->
+     81280 uncompressed > 65536 -> GOAWAY ENHANCE_YOUR_CALM (11). */
+  c = host_h2_new(handle, NULL, 1024, 1);
+  CHECK(c != NULL, "dos hpack bomb alloc");
+  if (c) {
+    uint8_t bomb[5000];
+    size_t u = 0;
+    bomb[u++] = 0x82;
+    bomb[u++] = 0x86;
+    bomb[u++] = 0x84;
+    bomb[u++] = 0x40;
+    bomb[u++] = 0x01;
+    bomb[u++] = 'k';
+    u += enc_hpack_int(bomb + u, 4031, 7, 0x00);
+    memset(bomb + u, 'a', 4031);
+    u += 4031;
+    for (int r = 0; r < 20; r++) bomb[u++] = 0xbe;
+    n = preface_settings(b, sizeof b);
+    /* Open stream 1 without END_STREAM so max_streams=1 is full. */
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "dos bomb open s1");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    /* Stream 3 is refused (REFUSED_STREAM, keep == 0) with HPACK bomb block. */
+    n = put_frame(b, sizeof b, 1, 0x05, 3, bomb, u);
+    CHECK(host_h2_input(c, b, n) < 0, "dos discarded hpack bomb rejected");
+    expect_goaway_code(c, 11, "dos discarded hpack bomb ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+
+  /* 2. Dynamic Table Size Update churn (CVE-2019-9516): 8 updates ok, 9th -> ENHANCE_YOUR_CALM. */
+  for (int cnt = 8; cnt <= 9; cnt++) {
+    uint8_t blk[32];
+    size_t u = 0;
+    for (int i = 0; i < cnt; i++) blk[u++] = (uint8_t)(0x20 + (i & 1));
+    blk[u++] = 0x82;
+    blk[u++] = 0x86;
+    blk[u++] = 0x84;
+    c = host_h2_new(handle, NULL, 1024, 16);
+    CHECK(c != NULL, "dos tbl churn alloc %d", cnt);
+    if (c) {
+      n = preface_settings(b, sizeof b);
+      n += put_frame(b + n, sizeof b - n, 1, 0x05, 1, blk, u);
+      if (cnt == 8) {
+        CHECK(host_h2_input(c, b, n) == 0, "dos 8 table updates ok");
+        CHECK(!host_h2_closing(c), "dos 8 table updates open");
+      } else {
+        CHECK(host_h2_input(c, b, n) < 0, "dos 9 table updates rejected");
+        expect_goaway_code(c, 11, "dos 9 table updates ENHANCE_YOUR_CALM");
+      }
+      host_h2_free(c);
+    }
+  }
+
+  /* 3. Field count cap on discarded block: 129 indexed fields -> ENHANCE_YOUR_CALM. */
+  c = host_h2_new(handle, NULL, 1024, 1);
+  CHECK(c != NULL, "dos fields discard alloc");
+  if (c) {
+    uint8_t many[132];
+    many[0] = 0x82;
+    many[1] = 0x86;
+    many[2] = 0x84;
+    memset(many + 3, 0x82, 126); /* total 129 fields */
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "dos fields open s1");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    n = put_frame(b, sizeof b, 1, 0x05, 3, many, 129);
+    CHECK(host_h2_input(c, b, n) < 0, "dos 129 discarded fields rejected");
+    expect_goaway_code(c, 11, "dos 129 discarded fields ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+
+  /* 4. CONTINUATION flood (CVE-2024-27983 / CVE-2024-27316 / CVE-2024-30255):
+     32 empty CONTINUATIONs + END_HEADERS ok; 33rd -> GOAWAY ENHANCE_YOUR_CALM. */
+  for (int cnt = 32; cnt <= 33; cnt++) {
+    c = host_h2_new(handle, NULL, 1024, 16);
+    CHECK(c != NULL, "dos cont alloc %d", cnt);
+    if (c) {
+      n = preface_settings(b, sizeof b);
+      n += put_frame(b + n, sizeof b - n, 1, 0x01, 1, GET_BLOCK, sizeof GET_BLOCK);
+      CHECK(host_h2_input(c, b, n) == 0, "dos cont open %d", cnt);
+      CHECK(host_h2_in_partial(c) == 1, "dos cont partial %d", cnt);
+      p = host_h2_pending(c, &pn);
+      host_h2_consume(c, pn);
+      int rc = 0;
+      for (int i = 1; i <= cnt; i++) {
+        uint8_t fl = (i == cnt) ? 0x04 : 0x00;
+        n = put_frame(b, sizeof b, 9, fl, 1, NULL, 0);
+        rc = host_h2_input(c, b, n);
+        if (rc < 0) break;
+      }
+      if (cnt == 32) {
+        CHECK(rc == 0 && !host_h2_closing(c), "dos 32 continuations ok");
+        CHECK(host_h2_in_partial(c) == 0, "dos 32 continuations complete");
+        p = host_h2_pending(c, &pn);
+        CHECK(p && headers_on(p, pn, 1), "dos 32 continuations served");
+      } else {
+        CHECK(rc < 0, "dos 33 continuations rejected");
+        expect_goaway_code(c, 11, "dos 33 continuations ENHANCE_YOUR_CALM");
+      }
+      host_h2_free(c);
+    }
+  }
+
+  /* 5. Rapid Reset / Reset Flood (CVE-2023-44487, CVE-2019-9514):
+     200 HEADERS + RST_STREAM pairs ok; 201st -> GOAWAY ENHANCE_YOUR_CALM. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "dos rapid reset alloc");
+  if (c) {
+    uint8_t rst_cancel[4] = {0, 0, 0, 8};
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "dos rapid reset preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int i = 0; i < 200; i++) {
+      uint32_t sid = (uint32_t)(2 * i + 1);
+      n = put_frame(b, sizeof b, 1, 0x04, sid, POST_BLOCK, sizeof POST_BLOCK);
+      n += put_frame(b + n, sizeof b - n, 3, 0x00, sid, rst_cancel, 4);
+      CHECK(host_h2_input(c, b, n) == 0, "dos rapid reset %d ok", i + 1);
+      p = host_h2_pending(c, &pn);
+      host_h2_consume(c, pn);
+    }
+    n = put_frame(b, sizeof b, 1, 0x04, 401, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 3, 0x00, 401, rst_cancel, 4);
+    CHECK(host_h2_input(c, b, n) < 0, "dos 201st rapid reset rejected");
+    expect_goaway_code(c, 11, "dos rapid reset ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+
+  /* 6. MadeYouReset (CVE-2025-8671): 100 zero-increment stream WINDOW_UPDATEs
+     trigger 100 server RST_STREAMs (ok); 101st -> GOAWAY ENHANCE_YOUR_CALM. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "dos madeyoureset alloc");
+  if (c) {
+    uint8_t zero_wu[4] = {0, 0, 0, 0};
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "dos myr preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int i = 0; i < 100; i++) {
+      uint32_t sid = (uint32_t)(2 * i + 1);
+      n = put_frame(b, sizeof b, 1, 0x04, sid, POST_BLOCK, sizeof POST_BLOCK);
+      n += put_frame(b + n, sizeof b - n, 8, 0x00, sid, zero_wu, 4);
+      CHECK(host_h2_input(c, b, n) == 0, "dos myr %d ok", i + 1);
+      p = host_h2_pending(c, &pn);
+      host_h2_consume(c, pn);
+    }
+    n = put_frame(b, sizeof b, 1, 0x04, 201, POST_BLOCK, sizeof POST_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 8, 0x00, 201, zero_wu, 4);
+    CHECK(host_h2_input(c, b, n) < 0, "dos 101st madeyoureset rejected");
+    expect_goaway_code(c, 11, "dos madeyoureset ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+
+  /* 7. PING flood (CVE-2019-9512) + rate window rollover (host_h2_set_now). */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "dos ping alloc");
+  if (c) {
+    uint8_t ping[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    host_h2_set_now(c, 1000);
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "dos ping preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int i = 0; i < 64; i++) {
+      n = put_frame(b, sizeof b, 6, 0x00, 0, ping, 8);
+      CHECK(host_h2_input(c, b, n) == 0, "dos ping %d ok", i + 1);
+      p = host_h2_pending(c, &pn);
+      host_h2_consume(c, pn);
+    }
+    /* Advance past rate window -> counters reset; 64 more PINGs succeed. */
+    host_h2_set_now(c, 1000 + HOST_H2_RATE_WINDOW_MS);
+    for (int i = 0; i < 64; i++) {
+      n = put_frame(b, sizeof b, 6, 0x00, 0, ping, 8);
+      CHECK(host_h2_input(c, b, n) == 0, "dos ping window2 %d ok", i + 1);
+      p = host_h2_pending(c, &pn);
+      host_h2_consume(c, pn);
+    }
+    /* 65th in the same window -> GOAWAY ENHANCE_YOUR_CALM. */
+    n = put_frame(b, sizeof b, 6, 0x00, 0, ping, 8);
+    CHECK(host_h2_input(c, b, n) < 0, "dos 65th ping rejected");
+    expect_goaway_code(c, 11, "dos ping flood ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+
+  /* 8. SETTINGS flood (CVE-2019-9515): frame count (64 ok, 65 -> CALM) and
+     per-frame parameter count (64 params ok, 65 params -> CALM). */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "dos settings flood alloc");
+  if (c) {
+    n = preface_settings(b, sizeof b); /* counts as SETTINGS frame #1 */
+    CHECK(host_h2_input(c, b, n) == 0, "dos settings preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int i = 1; i < 64; i++) {
+      n = put_frame(b, sizeof b, 4, 0x00, 0, NULL, 0);
+      CHECK(host_h2_input(c, b, n) == 0, "dos settings %d ok", i + 1);
+      p = host_h2_pending(c, &pn);
+      host_h2_consume(c, pn);
+    }
+    n = put_frame(b, sizeof b, 4, 0x00, 0, NULL, 0);
+    CHECK(host_h2_input(c, b, n) < 0, "dos 65th settings rejected");
+    expect_goaway_code(c, 11, "dos settings flood ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "dos settings params alloc");
+  if (c) {
+    uint8_t sp[65 * 6];
+    memset(sp, 0, sizeof sp);
+    for (int i = 0; i < 65; i++) {
+      sp[i * 6 + 1] = 0x03; /* MAX_CONCURRENT_STREAMS */
+      sp[i * 6 + 5] = 100;
+    }
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "dos settings params preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    n = put_frame(b, sizeof b, 4, 0x00, 0, sp, 64 * 6);
+    CHECK(host_h2_input(c, b, n) == 0, "dos 64 settings params ok");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    n = put_frame(b, sizeof b, 4, 0x00, 0, sp, 65 * 6);
+    CHECK(host_h2_input(c, b, n) < 0, "dos 65 settings params rejected");
+    expect_goaway_code(c, 11, "dos settings params ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+
+  /* 9. PRIORITY flood (CVE-2019-9513): 128 ok, 129 -> ENHANCE_YOUR_CALM. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "dos priority alloc");
+  if (c) {
+    uint8_t prio[5] = {0, 0, 0, 0, 16};
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "dos prio preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int i = 0; i < 128; i++) {
+      n = put_frame(b, sizeof b, 2, 0x00, 1, prio, 5);
+      CHECK(host_h2_input(c, b, n) == 0, "dos prio %d ok", i + 1);
+    }
+    n = put_frame(b, sizeof b, 2, 0x00, 1, prio, 5);
+    CHECK(host_h2_input(c, b, n) < 0, "dos 129th prio rejected");
+    expect_goaway_code(c, 11, "dos prio flood ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+
+  /* 10. Empty frames flood (CVE-2019-9518): 32 empty non-END_STREAM DATA frames
+     ok, non-empty DATA resets streak, 33 consecutive -> ENHANCE_YOUR_CALM. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "dos empty data alloc");
+  if (c) {
+    uint8_t one = 'a';
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "dos empty open s1");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int i = 0; i < 32; i++) {
+      n = put_frame(b, sizeof b, 0, 0x00, 1, NULL, 0);
+      CHECK(host_h2_input(c, b, n) == 0, "dos empty %d ok", i + 1);
+    }
+    /* 1 byte of real data resets the consecutive empty counter. */
+    n = put_frame(b, sizeof b, 0, 0x00, 1, &one, 1);
+    CHECK(host_h2_input(c, b, n) == 0, "dos non-empty resets streak");
+    for (int i = 0; i < 32; i++) {
+      n = put_frame(b, sizeof b, 0, 0x00, 1, NULL, 0);
+      CHECK(host_h2_input(c, b, n) == 0, "dos empty2 %d ok", i + 1);
+    }
+    n = put_frame(b, sizeof b, 0, 0x00, 1, NULL, 0);
+    CHECK(host_h2_input(c, b, n) < 0, "dos 33rd empty data rejected");
+    expect_goaway_code(c, 11, "dos empty data ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+
+  /* 11. Small WINDOW_UPDATE flood (CVE-2019-9511): 256 increments of 1 ok,
+     257th -> ENHANCE_YOUR_CALM; increments of 1024 are not counted. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "dos small wu alloc");
+  if (c) {
+    uint8_t wu1[4] = {0, 0, 0, 1};
+    uint8_t wu1024[4] = {0, 0, 4, 0};
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "dos wu preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int i = 0; i < 300; i++) {
+      n = put_frame(b, sizeof b, 8, 0x00, 0, wu1024, 4);
+      CHECK(host_h2_input(c, b, n) == 0, "dos large wu %d ok", i + 1);
+    }
+    for (int i = 0; i < 256; i++) {
+      n = put_frame(b, sizeof b, 8, 0x00, 0, wu1, 4);
+      CHECK(host_h2_input(c, b, n) == 0, "dos small wu %d ok", i + 1);
+    }
+    n = put_frame(b, sizeof b, 8, 0x00, 0, wu1, 4);
+    CHECK(host_h2_input(c, b, n) < 0, "dos 257th small wu rejected");
+    expect_goaway_code(c, 11, "dos small wu ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+}
+
+static uint8_t big_resp_body[20000];
+
+static int handle_big(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)req;
+  (void)user;
+  memset(big_resp_body, 'B', sizeof big_resp_body);
+  resp->status = 200;
+  resp->headers = "content-type: application/octet-stream\r\n";
+  resp->headers_len = strlen(resp->headers);
+  resp->body = big_resp_body;
+  resp->body_len = sizeof big_resp_body;
+  return 0;
+}
+
+/* 12. Aggregate control frames cap (defaultMaxControlFrames = 512),
+   peer GOAWAY and closed-stream large WINDOW_UPDATE accounting,
+   host_h2_in_partial backpressure + c->skip tracking, and NULL+0
+   scratch-pointer safety in decode_block. */
+static void test_review_regressions(void) {
+  uint8_t b[16384];
+  size_t n, pn = 0;
+  const uint8_t *p;
+  HostH2 *c;
+
+  /* A. c->scr == NULL empty-literal paths in decode_block (C11 NULL+0 UB check). */
+  /* A1: discarded HEADERS (self-dependency stream error -> keep == 0) on a fresh
+     HostH2 whose first field is rep == 1, idx == 1 (:authority), empty raw value. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "scr null a1 alloc");
+  if (c) {
+    /* 5-byte priority (dep=1 self-dep, weight=16) + 0x41 (inc idx 1) + 0x00 (empty val). */
+    uint8_t blk[] = {0, 0, 0, 1, 16, 0x41, 0x00};
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x25, 1, blk, sizeof blk);
+    CHECK(host_h2_input(c, b, n) == 0, "scr null a1 input");
+    CHECK(!host_h2_closing(c), "scr null a1 stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && rst_code(p, pn, 1) == 1, "scr null a1 stream PROTOCOL_ERROR");
+    host_h2_consume(c, pn);
+    /* Follow-up normal request confirms dynamic table stayed intact. */
+    n = put_frame(b, sizeof b, 1, 0x05, 3, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "scr null a1 followup");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 3), "scr null a1 followup served");
+    host_h2_free(c);
+  }
+  /* A2: discarded HEADERS on fresh HostH2 with rep == 1, idx == 0, empty name + empty value. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "scr null a2 alloc");
+  if (c) {
+    uint8_t blk[] = {0, 0, 0, 1, 16, 0x40, 0x00, 0x00};
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x25, 1, blk, sizeof blk);
+    CHECK(host_h2_input(c, b, n) == 0, "scr null a2 input");
+    CHECK(!host_h2_closing(c), "scr null a2 stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && rst_code(p, pn, 1) == 1, "scr null a2 stream PROTOCOL_ERROR");
+    host_h2_free(c);
+  }
+  /* A3: kept HEADERS on fresh HostH2 with rep == 3, idx == 0, empty name + empty value. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "scr null a3 alloc");
+  if (c) {
+    uint8_t blk[] = {0x00, 0x00, 0x00};
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 1, blk, sizeof blk);
+    CHECK(host_h2_input(c, b, n) == 0, "scr null a3 input");
+    CHECK(!host_h2_closing(c), "scr null a3 stays open");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && rst_code(p, pn, 1) == 1, "scr null a3 empty name PROTOCOL_ERROR");
+    host_h2_free(c);
+  }
+
+  /* B. host_h2_in_partial under output backpressure (complete frames paused in inb). */
+  c = host_h2_new(handle_big, NULL, 1024, 16);
+  CHECK(c != NULL, "partial backpressure alloc");
+  if (c) {
+    uint8_t set_win[6] = {0, 4, 0, 0x10, 0, 0}; /* INITIAL_WINDOW_SIZE = 1 MiB */
+    uint8_t conn_wu[4] = {0, 0x10, 0, 0};      /* conn WINDOW_UPDATE +1 MiB */
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 4, 0x00, 0, set_win, 6);
+    n += put_frame(b + n, sizeof b - n, 8, 0x00, 0, conn_wu, 4);
+    CHECK(host_h2_input(c, b, n) == 0, "partial bp preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    /* Queue 4 big responses (80 KiB > H2_OUT_PAUSE = 64 KiB) so pump fills outb >= 64 KiB. */
+    n = 0;
+    for (int i = 0; i < 4; i++)
+      n += put_frame(b + n, sizeof b - n, 1, 0x05, (uint32_t)(2 * i + 1), GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "partial bp burst 1");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && pn >= 65536, "partial bp filled outb (%zu)", pn);
+    CHECK(!host_h2_want_read(c), "partial bp paused reads");
+    /* Feed 2 more complete requests while output is backpressured: they sit in inb unparsed. */
+    n = put_frame(b, sizeof b, 1, 0x05, 9, GET_BLOCK, sizeof GET_BLOCK);
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 11, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "partial bp burst 2 while paused");
+    CHECK(host_h2_in_partial(c) == 0, "partial bp complete frames not misclassified as partial");
+    /* Partial consume lowers out_live below H2_OUT_PAUSE before drive() runs: still not partial. */
+    host_h2_consume(c, 16384);
+    CHECK(host_h2_in_partial(c) == 0, "partial bp after partial flush still not partial");
+    /* Drain everything; confirm streams 9 and 11 are served cleanly. */
+    int saw9 = 0, saw11 = 0;
+    for (int step = 0; step < 32; step++) {
+      p = host_h2_pending(c, &pn);
+      if (!p || pn == 0) break;
+      if (headers_on(p, pn, 9)) saw9 = 1;
+      if (headers_on(p, pn, 11)) saw11 = 1;
+      host_h2_consume(c, pn);
+    }
+    CHECK(saw9 && saw11, "partial bp queued frames served (%d %d)", saw9, saw11);
+    CHECK(host_h2_in_partial(c) == 0, "partial bp clean at end");
+    host_h2_free(c);
+  }
+
+  /* C. host_h2_in_partial during skipped oversized frame (c->skip > 0). */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "partial skip alloc");
+  if (c) {
+    uint8_t hdr9[9];
+    uint8_t chunk[1000];
+    memset(chunk, 'z', sizeof chunk);
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "partial skip open s1");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    /* 9-byte DATA header claiming 20000 bytes (> 16384 max_frame) -> stream error + c->skip = 20000. */
+    hdr9[0] = (uint8_t)(20000 >> 16);
+    hdr9[1] = (uint8_t)(20000 >> 8);
+    hdr9[2] = (uint8_t)(20000 & 0xff);
+    hdr9[3] = 0; /* DATA */
+    hdr9[4] = 0;
+    hdr9[5] = 0; hdr9[6] = 0; hdr9[7] = 0; hdr9[8] = 1;
+    CHECK(host_h2_input(c, hdr9, 9) == 0, "partial skip oversized hdr");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && rst_code(p, pn, 1) == 6, "partial skip FRAME_SIZE_ERROR rst");
+    host_h2_consume(c, pn);
+    CHECK(host_h2_in_partial(c) == 1, "partial skip active after header");
+    /* Trickling payload keeps host_h2_in_partial == 1 until all 20000 bytes arrive. */
+    for (int i = 0; i < 19; i++) {
+      CHECK(host_h2_input(c, chunk, sizeof chunk) == 0, "partial skip chunk %d", i);
+      CHECK(host_h2_in_partial(c) == 1, "partial skip still partial %d", i);
+    }
+    CHECK(host_h2_input(c, chunk, sizeof chunk) == 0, "partial skip final chunk");
+    CHECK(host_h2_in_partial(c) == 0, "partial skip cleared when done");
+    /* Follow-up request works cleanly. */
+    n = put_frame(b, sizeof b, 1, 0x05, 3, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "partial skip followup");
+    p = host_h2_pending(c, &pn);
+    CHECK(p && headers_on(p, pn, 3), "partial skip followup served");
+    host_h2_free(c);
+  }
+
+  /* D. Aggregate control frame limit (defaultMaxControlFrames = 512). */
+  /* D1: unsolicited PING ACK flood (511 after preface SETTINGS = 512 ok; 512th -> CALM). */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "agg ping ack alloc");
+  if (c) {
+    uint8_t ping[8] = {0};
+    n = preface_settings(b, sizeof b); /* control frame #1 */
+    CHECK(host_h2_input(c, b, n) == 0, "agg ping ack preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int i = 0; i < 511; i++) {
+      n = put_frame(b, sizeof b, 6, 0x01, 0, ping, 8);
+      CHECK(host_h2_input(c, b, n) == 0, "agg ping ack %d ok", i + 1);
+    }
+    n = put_frame(b, sizeof b, 6, 0x01, 0, ping, 8);
+    CHECK(host_h2_input(c, b, n) < 0, "agg 512th ping ack rejected");
+    expect_goaway_code(c, 11, "agg ping ack ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+  /* D2: mixed control frames each strictly below per-category limit, summing past 512. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "agg mixed alloc");
+  if (c) {
+    uint8_t ping[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t prio[5] = {0, 0, 0, 0, 16};
+    uint8_t wu1[4] = {0, 0, 0, 1};
+    uint8_t rst_cancel[4] = {0, 0, 0, 8};
+    n = preface_settings(b, sizeof b); /* #1 */
+    CHECK(host_h2_input(c, b, n) == 0, "agg mixed preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int i = 0; i < 60; i++) { /* 60 SETTINGS (< 64) -> total 61 */
+      n = put_frame(b, sizeof b, 4, 0x00, 0, NULL, 0);
+      CHECK(host_h2_input(c, b, n) == 0, "agg mixed set %d", i);
+      p = host_h2_pending(c, &pn);
+      host_h2_consume(c, pn);
+    }
+    for (int i = 0; i < 60; i++) { /* 60 PING (< 64) -> total 121 */
+      n = put_frame(b, sizeof b, 6, 0x00, 0, ping, 8);
+      CHECK(host_h2_input(c, b, n) == 0, "agg mixed ping %d", i);
+      p = host_h2_pending(c, &pn);
+      host_h2_consume(c, pn);
+    }
+    for (int i = 0; i < 120; i++) { /* 120 PRIORITY (< 128) -> total 241 */
+      n = put_frame(b, sizeof b, 2, 0x00, 1, prio, 5);
+      CHECK(host_h2_input(c, b, n) == 0, "agg mixed prio %d", i);
+    }
+    for (int i = 0; i < 200; i++) { /* 200 small WU (< 256) -> total 441 */
+      n = put_frame(b, sizeof b, 8, 0x00, 0, wu1, 4);
+      CHECK(host_h2_input(c, b, n) == 0, "agg mixed wu %d", i);
+    }
+    for (int i = 0; i < 71; i++) { /* 71 peer RST (< 200) -> total 512 */
+      uint32_t sid = (uint32_t)(2 * i + 1);
+      n = put_frame(b, sizeof b, 1, 0x04, sid, POST_BLOCK, sizeof POST_BLOCK);
+      n += put_frame(b + n, sizeof b - n, 3, 0x00, sid, rst_cancel, 4);
+      CHECK(host_h2_input(c, b, n) == 0, "agg mixed rst %d", i);
+      p = host_h2_pending(c, &pn);
+      host_h2_consume(c, pn);
+    }
+    /* 513th control frame (61st PING, well under 64) triggers aggregate cap. */
+    n = put_frame(b, sizeof b, 6, 0x00, 0, ping, 8);
+    CHECK(host_h2_input(c, b, n) < 0, "agg mixed 513th rejected");
+    expect_goaway_code(c, 11, "agg mixed ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+  /* D3: repeated peer GOAWAY frames count toward aggregate control frames. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "agg goaway alloc");
+  if (c) {
+    uint8_t ga[8] = {0};
+    n = preface_settings(b, sizeof b); /* #1 */
+    CHECK(host_h2_input(c, b, n) == 0, "agg goaway preface");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int i = 0; i < 511; i++) {
+      n = put_frame(b, sizeof b, 7, 0x00, 0, ga, 8);
+      CHECK(host_h2_input(c, b, n) == 0, "agg goaway %d ok", i + 1);
+    }
+    n = put_frame(b, sizeof b, 7, 0x00, 0, ga, 8);
+    CHECK(host_h2_input(c, b, n) < 0, "agg 512th goaway rejected");
+    expect_goaway_code(c, 11, "agg goaway ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+  /* D4: large WINDOW_UPDATE on an already-closed stream counts toward control frames,
+     while large WINDOW_UPDATE on stream 0 does not. */
+  c = host_h2_new(handle, NULL, 1024, 16);
+  CHECK(c != NULL, "agg closed wu alloc");
+  if (c) {
+    uint8_t wu1024[4] = {0, 0, 4, 0};
+    n = preface_settings(b, sizeof b); /* #1 */
+    n += put_frame(b + n, sizeof b - n, 1, 0x05, 1, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "agg closed wu s1");
+    p = host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    /* Stream 1 is now closed and released. 600 large WUs on stream 0 stay allowed. */
+    for (int i = 0; i < 600; i++) {
+      n = put_frame(b, sizeof b, 8, 0x00, 0, wu1024, 4);
+      CHECK(host_h2_input(c, b, n) == 0, "agg conn large wu %d ok", i + 1);
+    }
+    for (int i = 0; i < 511; i++) {
+      n = put_frame(b, sizeof b, 8, 0x00, 1, wu1024, 4);
+      CHECK(host_h2_input(c, b, n) == 0, "agg closed wu %d ok", i + 1);
+    }
+    n = put_frame(b, sizeof b, 8, 0x00, 1, wu1024, 4);
+    CHECK(host_h2_input(c, b, n) < 0, "agg 512th closed wu rejected");
+    expect_goaway_code(c, 11, "agg closed wu ENHANCE_YOUR_CALM");
+    host_h2_free(c);
+  }
+}
+
 int main(void) {
   test_first_frame_settings();
   test_even_stream_id();
@@ -3229,6 +3903,8 @@ int main(void) {
   test_recv_window_policy();
   test_header_block_cap();
   test_header_table_cap();
+  test_dos_mitigations();
+  test_review_regressions();
   test_dyn_decode_oom();
   test_dyn_encode_oom();
   test_body_oom();

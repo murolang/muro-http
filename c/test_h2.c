@@ -1714,6 +1714,103 @@ static void test_header_block_cap(void) {
   }
 }
 
+static void test_dos_bounds(void) {
+  static const uint64_t vals[] = {
+    0, 1, 31, 32, 33, 64, 65, 128, 129, 256, 512, 1023, 1024, 65503, 65504,
+    65535, 65536, 65537, UINT64_MAX - 64, UINT64_MAX - 32, UINT64_MAX - 1, UINT64_MAX
+  };
+  size_t nv = sizeof(vals) / sizeof(vals[0]);
+  CHECK(h2_defaultMaxHeaderList() == 65536, "defaultMaxHeaderList == 65536");
+  CHECK(h2_headerFieldOverhead() == 32, "headerFieldOverhead == 32");
+  CHECK(h2_defaultMaxHeaderFields() == 128, "defaultMaxHeaderFields == 128");
+  CHECK(h2_defaultMaxContinuations() == 32, "defaultMaxContinuations == 32");
+  CHECK(h2_defaultMaxTableUpdates() == 8, "defaultMaxTableUpdates == 8");
+  CHECK(h2_defaultMaxSettingsParams() == 64, "defaultMaxSettingsParams == 64");
+  CHECK(h2_defaultMaxSettingsFrames() == 64, "defaultMaxSettingsFrames == 64");
+  CHECK(h2_defaultMaxPingFrames() == 64, "defaultMaxPingFrames == 64");
+  CHECK(h2_defaultMaxPeerResets() == 200, "defaultMaxPeerResets == 200");
+  CHECK(h2_defaultMaxServerResets() == 100, "defaultMaxServerResets == 100");
+  CHECK(h2_defaultMaxPriorityFrames() == 128, "defaultMaxPriorityFrames == 128");
+  CHECK(h2_defaultMaxEmptyFrames() == 32, "defaultMaxEmptyFrames == 32");
+  CHECK(h2_defaultMaxSmallWindowUpdates() == 256, "defaultMaxSmallWindowUpdates == 256");
+  CHECK(h2_smallWindowThreshold() == 1024, "smallWindowThreshold == 1024");
+  CHECK(h2_defaultMaxControlFrames() == 512, "defaultMaxControlFrames == 512");
+
+  /* checkBound and every *Default wrapper at exact boundary (limit vs limit+1). */
+  for (size_t i = 0; i < nv; i++) {
+    for (size_t j = 0; j < nv; j++) {
+      uint64_t count = vals[i], limit = vals[j];
+      int over = count > limit;
+      h2_Verdict v = h2_checkBound(count, limit);
+      CHECK(h2_classOf(v) == (over ? h2_muro__tag_Class_clsConn : h2_muro__tag_Class_clsOk) &&
+            h2_codeOf(v) == (over ? h2_muro__tag_ErrCode_enhanceYourCalm : h2_muro__tag_ErrCode_noError),
+            "checkBound(%llu,%llu)", (unsigned long long)count, (unsigned long long)limit);
+    }
+  }
+  CHECK(h2_classOf(h2_checkHeaderFieldsDefault(128)) == h2_muro__tag_Class_clsOk, "hdrFields 128");
+  CHECK(h2_classOf(h2_checkHeaderFieldsDefault(129)) == h2_muro__tag_Class_clsConn, "hdrFields 129");
+  CHECK(h2_classOf(h2_checkContinuationsDefault(32)) == h2_muro__tag_Class_clsOk, "cont 32");
+  CHECK(h2_classOf(h2_checkContinuationsDefault(33)) == h2_muro__tag_Class_clsConn, "cont 33");
+  CHECK(h2_codeOf(h2_checkContinuationsDefault(33)) == h2_muro__tag_ErrCode_enhanceYourCalm, "cont 33 code");
+  CHECK(h2_classOf(h2_checkTableUpdatesDefault(8)) == h2_muro__tag_Class_clsOk, "tableUpd 8");
+  CHECK(h2_classOf(h2_checkTableUpdatesDefault(9)) == h2_muro__tag_Class_clsConn, "tableUpd 9");
+  CHECK(h2_classOf(h2_checkSettingsParamsDefault(384)) == h2_muro__tag_Class_clsOk, "setParams 384");
+  CHECK(h2_classOf(h2_checkSettingsParamsDefault(390)) == h2_muro__tag_Class_clsConn, "setParams 390");
+  CHECK(h2_classOf(h2_checkSettingsParams(UINT64_MAX, UINT64_MAX)) == h2_muro__tag_Class_clsOk,
+        "setParams huge limit no overflow");
+  CHECK(h2_classOf(h2_checkSettingsParams(UINT64_MAX, 3074457345618258602ULL)) == h2_muro__tag_Class_clsConn,
+        "setParams max-safe limit boundary");
+  CHECK(h2_classOf(h2_checkSettingsParams(UINT64_MAX, 3074457345618258603ULL)) == h2_muro__tag_Class_clsOk,
+        "setParams past-max-safe limit");
+  CHECK(h2_classOf(h2_checkSettingsFramesDefault(64)) == h2_muro__tag_Class_clsOk, "setFrames 64");
+  CHECK(h2_classOf(h2_checkSettingsFramesDefault(65)) == h2_muro__tag_Class_clsConn, "setFrames 65");
+  CHECK(h2_classOf(h2_checkPingFramesDefault(64)) == h2_muro__tag_Class_clsOk, "ping 64");
+  CHECK(h2_classOf(h2_checkPingFramesDefault(65)) == h2_muro__tag_Class_clsConn, "ping 65");
+  CHECK(h2_classOf(h2_checkPeerResetsDefault(200)) == h2_muro__tag_Class_clsOk, "peerRst 200");
+  CHECK(h2_classOf(h2_checkPeerResetsDefault(201)) == h2_muro__tag_Class_clsConn, "peerRst 201");
+  CHECK(h2_classOf(h2_checkServerResetsDefault(100)) == h2_muro__tag_Class_clsOk, "srvRst 100");
+  CHECK(h2_classOf(h2_checkServerResetsDefault(101)) == h2_muro__tag_Class_clsConn, "srvRst 101");
+  CHECK(h2_classOf(h2_checkPriorityFramesDefault(128)) == h2_muro__tag_Class_clsOk, "prio 128");
+  CHECK(h2_classOf(h2_checkPriorityFramesDefault(129)) == h2_muro__tag_Class_clsConn, "prio 129");
+  CHECK(h2_classOf(h2_checkEmptyFramesDefault(32)) == h2_muro__tag_Class_clsOk, "empty 32");
+  CHECK(h2_classOf(h2_checkEmptyFramesDefault(33)) == h2_muro__tag_Class_clsConn, "empty 33");
+  CHECK(h2_isSmallWindowUpdate(0) == 0, "smallWu 0 false");
+  CHECK(h2_isSmallWindowUpdate(1) == 1, "smallWu 1 true");
+  CHECK(h2_isSmallWindowUpdate(1023) == 1, "smallWu 1023 true");
+  CHECK(h2_isSmallWindowUpdate(1024) == 0, "smallWu 1024 false");
+  CHECK(h2_isSmallWindowUpdate(UINT64_MAX) == 0, "smallWu max false");
+  CHECK(h2_classOf(h2_checkSmallWindowUpdatesDefault(256)) == h2_muro__tag_Class_clsOk, "smallWu 256");
+  CHECK(h2_classOf(h2_checkSmallWindowUpdatesDefault(257)) == h2_muro__tag_Class_clsConn, "smallWu 257");
+  CHECK(h2_classOf(h2_checkControlFramesDefault(512)) == h2_muro__tag_Class_clsOk, "ctrl 512");
+  CHECK(h2_classOf(h2_checkControlFramesDefault(513)) == h2_muro__tag_Class_clsConn, "ctrl 513");
+
+  /* checkHeaderList overflow-safe checks across boundary and extreme U64 values. */
+  for (size_t i = 0; i < nv; i += 2) {
+    for (size_t j = 0; j < nv; j += 2) {
+      for (size_t k = 0; k < nv; k += 2) {
+        for (size_t m = 0; m < nv; m += 3) {
+          uint64_t have = vals[i], nl = vals[j], vl = vals[k], limit = vals[m];
+          int over = 0;
+          if (have > limit) over = 1;
+          else if (limit - have < 32) over = 1;
+          else if (limit - have - 32 < nl) over = 1;
+          else if (limit - have - 32 - nl < vl) over = 1;
+          h2_Verdict v = h2_checkHeaderList(have, nl, vl, limit);
+          CHECK(h2_classOf(v) == (over ? h2_muro__tag_Class_clsConn : h2_muro__tag_Class_clsOk) &&
+                h2_codeOf(v) == (over ? h2_muro__tag_ErrCode_enhanceYourCalm : h2_muro__tag_ErrCode_noError),
+                "checkHeaderList(%llu,%llu,%llu,%llu)", (unsigned long long)have,
+                (unsigned long long)nl, (unsigned long long)vl, (unsigned long long)limit);
+          if (!over) {
+            CHECK(h2_hdrListNext(have, nl, vl) == have + nl + vl + 32, "hdrListNext");
+          }
+        }
+      }
+    }
+  }
+  CHECK(h2_classOf(h2_checkHeaderListDefault(0, 1, 65503)) == h2_muro__tag_Class_clsOk, "hdrListDef 65536");
+  CHECK(h2_classOf(h2_checkHeaderListDefault(0, 1, 65504)) == h2_muro__tag_Class_clsConn, "hdrListDef 65537");
+}
+
 int main(void) {
   muro_http_reset();
   test_preface();
@@ -1726,6 +1823,7 @@ int main(void) {
   test_continuation();
   test_phase();
   test_header_block_cap();
+  test_dos_bounds();
   test_stream_table();
   test_stream_sid();
   test_stream_concurrency();

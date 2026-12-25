@@ -147,6 +147,44 @@ dynamic table (§4.3). `checkHeaderBlockDefault` applies
 `hdrBlockClassDefault`, and `hdrBlockCodeDefault` are the `Nat` wrappers
 for ExUnit.
 
+### Protocol-legal DoS and uncompressed header-list bounds (§6.5.2, §10.5)
+
+```
+defaultMaxHeaderList : U64          -- 65536 (RFC 9113 §6.5.2 uncompressed sum(nl+vl+32))
+headerFieldOverhead : U64           -- 32
+defaultMaxHeaderFields : U64        -- 128
+defaultMaxContinuations : U64       -- 32
+defaultMaxTableUpdates : U64        -- 8
+defaultMaxSettingsParams : U64      -- 64 (384 payload octets per SETTINGS frame)
+defaultMaxSettingsFrames : U64      -- 64
+defaultMaxPingFrames : U64          -- 64
+defaultMaxPeerResets : U64          -- 200
+defaultMaxServerResets : U64        -- 100
+defaultMaxPriorityFrames : U64      -- 128
+defaultMaxEmptyFrames : U64         -- 32
+defaultMaxSmallWindowUpdates : U64  -- 256
+smallWindowThreshold : U64          -- 1024
+defaultMaxControlFrames : U64       -- 512
+```
+
+`checkBound count limit` returns `vOk` when `count <= limit` and
+`clsConn` with `ENHANCE_YOUR_CALM` (11) otherwise. `checkHeaderList` and
+`checkHeaderListDefault` check uncompressed header-list size
+`have + nameLen + valueLen + 32 <= limit` with guarded subtractions so
+no `U64` addition can wrap, and `hdrListNext` advances the running sum.
+`checkSettingsParams` / `checkSettingsParamsDefault` bound the number of
+6-octet parameters in one `SETTINGS` frame without multiplication
+overflow. In `c/host_h2.c`, `checkHeaderFieldsDefault`,
+`checkContinuationsDefault`, and `checkTableUpdatesDefault` are enforced
+per header block; `checkEmptyFramesDefault` bounds consecutive empty or
+ignored frames (reset on real progress); and
+`checkSettingsFramesDefault`, `checkPingFramesDefault`,
+`checkPeerResetsDefault`, `checkServerResetsDefault`,
+`checkPriorityFramesDefault`, `checkSmallWindowUpdatesDefault` (using
+`isSmallWindowUpdate`), and `checkControlFramesDefault` are enforced
+across a 10-second tumbling window (`HOST_H2_RATE_WINDOW_MS`) fed by
+`host_h2_set_now`. See [security-audit.md](security-audit.md).
+
 ## Stream states
 
 `next s e` and `fault s e` are the role-free table of RFC 9113 5.1:

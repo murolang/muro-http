@@ -501,7 +501,7 @@ rewritten first, the same way as HTTP/1.1. `HEAD`, 204, and 304 send no `DATA`. 
 
 The server's first flight is a non-ACK `SETTINGS` (header table
 `hpack_advertisedHeaderTable()` (4096), push disabled, `h2_max_streams` concurrent streams (default 100, 1 through 256, set with `--h2-max-streams`), initial window `h2sem_recvInitialWindow(max_body)` (`clamp(max_body + 16384, 65535, 2^31-1)`),
-max frame 16384, max header list `h2_defaultMaxHeaderBlock()` (65536)). After a valid preface it adds a one-time connection
+max frame 16384, max header list `h2_defaultMaxHeaderList()` (65536)). After a valid preface it adds a one-time connection
 `WINDOW_UPDATE` of `h2sem_recvConnRaise(max_body)` octets when `max_body > 49151`. Client `SETTINGS` is acked.
 `SETTINGS_HEADER_TABLE_SIZE` caps the encoder dynamic table via
 `hpack_encoderTableCap` (`min(peer, 4096)`).
@@ -894,4 +894,21 @@ are in [examples.md](examples.md).
   tests check a clean close and reopen, not crash or power-loss
   durability.
 - An authorization value longer than 16384 bytes is `auth-bad-token`.
+- Chunked body decoding (`c/host_stream.c`) bounds each chunk
+  size+extension line at `HOST_IN_MAX_CHUNK_LINE` (4096 bytes) and
+  total chunk trailers at `HOST_IN_MAX_TRAILERS` (16384 bytes),
+  returning 400 on either overflow.
+- Incomplete request heads, cleartext HTTP/2 preface probes, and
+  partial HTTP/2 frames or open `CONTINUATION` blocks are bounded by
+  a non-resetting `Slot.hdr_deadline` (`idle_ms`), and stalled socket
+  writes (`EAGAIN` with no progress) are bounded by `Slot.write_deadline`
+  (`idle_ms`).
+- `close_slot()` calls `shutdown(fd, SHUT_WR)` and performs a
+  non-blocking bounded `recv(..., MSG_DONTWAIT)` drain (up to 64 KiB
+  of already-buffered bytes) before `close(fd)` so closing error
+  responses (400/413/GOAWAY) are not aborted by a kernel TCP RST.
+- HTTP/2 per-connection flood counters (`c/host_h2.c`) roll over on a
+  10-second window (`HOST_H2_RATE_WINDOW_MS = 10000`) via
+  `host_h2_set_now` and enforce the bounds modeled in
+  `priv/muro/http2/h2.muro`. See [security-audit.md](security-audit.md).
 

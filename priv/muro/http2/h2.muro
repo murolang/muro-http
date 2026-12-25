@@ -252,6 +252,22 @@ def prefaceLen : run U64 := toU64 24
 def headerLen : run U64 := toU64 9
 def defaultMaxFrame : run U64 := toU64 16384
 def defaultMaxHeaderBlock : run U64 := toU64 65536
+def defaultMaxHeaderList : run U64 := toU64 65536
+def headerFieldOverhead : run U64 := toU64 32
+def defaultMaxHeaderFields : run U64 := toU64 128
+def defaultMaxContinuations : run U64 := toU64 32
+def defaultMaxTableUpdates : run U64 := toU64 8
+def defaultMaxSettingsParams : run U64 := toU64 64
+def defaultMaxSettingsFrames : run U64 := toU64 64
+def defaultMaxPingFrames : run U64 := toU64 64
+def defaultMaxPeerResets : run U64 := toU64 200
+def defaultMaxServerResets : run U64 := toU64 100
+def defaultMaxPriorityFrames : run U64 := toU64 128
+def defaultMaxEmptyFrames : run U64 := toU64 32
+def defaultMaxSmallWindowUpdates : run U64 := toU64 256
+def smallWindowThreshold : run U64 := toU64 1024
+def defaultMaxControlFrames : run U64 := toU64 512
+def maxSettingsParamLimit : run U64 := toU64 3074457345618258602
 def maxFrameCeil : run U64 := toU64 16777215
 def maxWindow : run U64 := toU64 2147483647
 def sidMask : run U64 := toU64 2147483647
@@ -1085,6 +1101,104 @@ def checkHeaderBlockDefault : run Π (+ have : U64) → Π (+ frag : U64) → Ve
   λ (+ have : U64) → λ (+ frag : U64) →
     checkHeaderBlock have frag defaultMaxHeaderBlock
 
+-- Generic protocol DoS bound check. count <= limit is ok; count > limit
+-- is a connection error ENHANCE_YOUR_CALM (GOAWAY 11, RFC 9113 §10.5).
+def checkBound : run Π (+ count : U64) → Π (+ limit : U64) → Verdict :=
+  λ (+ count : U64) → λ (+ limit : U64) →
+    hdrBlockPick (lti limit count)
+
+-- Uncompressed field section size cap (RFC 9113 §6.5.2, §10.5.1):
+-- each field contributes nameLen + valueLen + 32 octets. Guarded
+-- subtractions prevent U64 overflow and underflow on every input.
+def hdrListOver : run Π (+ have : U64) → Π (+ nameLen : U64) → Π (+ valueLen : U64) → Π (+ limit : U64) → WBool :=
+  λ (+ have : U64) → λ (+ nameLen : U64) → λ (+ valueLen : U64) → λ (+ limit : U64) →
+    match (lti limit have) motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse =>
+          (match (lti (subi limit have) headerFieldOverhead) motive (λ _ → WBool)
+            | wtrue => wtrue
+            | wfalse =>
+                (match (lti (subi (subi limit have) headerFieldOverhead) nameLen) motive (λ _ → WBool)
+                  | wtrue => wtrue
+                  | wfalse => lti (subi (subi (subi limit have) headerFieldOverhead) nameLen) valueLen))
+
+def hdrListNext : run Π (+ have : U64) → Π (+ nameLen : U64) → Π (+ valueLen : U64) → U64 :=
+  λ (+ have : U64) → λ (+ nameLen : U64) → λ (+ valueLen : U64) →
+    addi (addi (addi have nameLen) valueLen) headerFieldOverhead
+
+def checkHeaderList : run Π (+ have : U64) → Π (+ nameLen : U64) → Π (+ valueLen : U64) → Π (+ limit : U64) → Verdict :=
+  λ (+ have : U64) → λ (+ nameLen : U64) → λ (+ valueLen : U64) → λ (+ limit : U64) →
+    hdrBlockPick (hdrListOver have nameLen valueLen limit)
+
+def checkHeaderListDefault : run Π (+ have : U64) → Π (+ nameLen : U64) → Π (+ valueLen : U64) → Verdict :=
+  λ (+ have : U64) → λ (+ nameLen : U64) → λ (+ valueLen : U64) →
+    checkHeaderList have nameLen valueLen defaultMaxHeaderList
+
+-- Per-block field count, CONTINUATION frame count, and HPACK Dynamic
+-- Table Size Update count bounds (CVE-2016-6581, CVE-2019-9516,
+-- CVE-2024-27983, CVE-2024-27316, CVE-2024-30255).
+def checkHeaderFields : run Π (+ count : U64) → Π (+ limit : U64) → Verdict :=
+  λ (+ count : U64) → λ (+ limit : U64) → checkBound count limit
+
+def checkHeaderFieldsDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxHeaderFields
+
+def checkContinuations : run Π (+ count : U64) → Π (+ limit : U64) → Verdict :=
+  λ (+ count : U64) → λ (+ limit : U64) → checkBound count limit
+
+def checkContinuationsDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxContinuations
+
+def checkTableUpdates : run Π (+ count : U64) → Π (+ limit : U64) → Verdict :=
+  λ (+ count : U64) → λ (+ limit : U64) → checkBound count limit
+
+def checkTableUpdatesDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxTableUpdates
+
+-- Per-frame SETTINGS parameter count bound (6 octets per entry).
+def settingsParamsOver : run Π (+ len : U64) → Π (+ limit : U64) → WBool :=
+  λ (+ len : U64) → λ (+ limit : U64) →
+    match (lti maxSettingsParamLimit limit) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => lti (muli limit (toU64 6)) len
+
+def checkSettingsParams : run Π (+ len : U64) → Π (+ limit : U64) → Verdict :=
+  λ (+ len : U64) → λ (+ limit : U64) →
+    hdrBlockPick (settingsParamsOver len limit)
+
+def checkSettingsParamsDefault : run Π (+ len : U64) → Verdict :=
+  λ (+ len : U64) → checkSettingsParams len defaultMaxSettingsParams
+
+-- Per-window flood bounds for control frames, resets, empty frames,
+-- and small WINDOW_UPDATE increments (CVE-2019-9511..9515,
+-- CVE-2019-9518, CVE-2023-44487, CVE-2025-8671).
+def checkSettingsFramesDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxSettingsFrames
+
+def checkPingFramesDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxPingFrames
+
+def checkPeerResetsDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxPeerResets
+
+def checkServerResetsDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxServerResets
+
+def checkPriorityFramesDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxPriorityFrames
+
+def checkEmptyFramesDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxEmptyFrames
+
+def isSmallWindowUpdate : run Π (+ incr : U64) → WBool :=
+  λ (+ incr : U64) → wand (wnot (isNil incr)) (lti incr smallWindowThreshold)
+
+def checkSmallWindowUpdatesDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxSmallWindowUpdates
+
+def checkControlFramesDefault : run Π (+ count : U64) → Verdict :=
+  λ (+ count : U64) → checkBound count defaultMaxControlFrames
+
 -- The stream whose field block is still open after this frame, or 0.
 -- HEADERS and PUSH_PROMISE without END_HEADERS open one; CONTINUATION
 -- with END_HEADERS closes it. Call it only on a frame checkFrame took.
@@ -1220,6 +1334,72 @@ def hdrBlockClassDefault : run Π (+ have : Nat) → Π (+ frag : Nat) → Class
 def hdrBlockCodeDefault : run Π (+ have : Nat) → Π (+ frag : Nat) → ErrCode :=
   λ (+ have : Nat) → λ (+ frag : Nat) →
     codeOf (checkHeaderBlockDefault (toU64 have) (toU64 frag))
+
+def boundClass : run Π (+ count : Nat) → Π (+ limit : Nat) → Class :=
+  λ (+ count : Nat) → λ (+ limit : Nat) →
+    classOf (checkBound (toU64 count) (toU64 limit))
+
+def boundCode : run Π (+ count : Nat) → Π (+ limit : Nat) → ErrCode :=
+  λ (+ count : Nat) → λ (+ limit : Nat) →
+    codeOf (checkBound (toU64 count) (toU64 limit))
+
+def hdrListClass : run Π (+ have : Nat) → Π (+ nl : Nat) → Π (+ vl : Nat) → Π (+ limit : Nat) → Class :=
+  λ (+ have : Nat) → λ (+ nl : Nat) → λ (+ vl : Nat) → λ (+ limit : Nat) →
+    classOf (checkHeaderList (toU64 have) (toU64 nl) (toU64 vl) (toU64 limit))
+
+def hdrListCode : run Π (+ have : Nat) → Π (+ nl : Nat) → Π (+ vl : Nat) → Π (+ limit : Nat) → ErrCode :=
+  λ (+ have : Nat) → λ (+ nl : Nat) → λ (+ vl : Nat) → λ (+ limit : Nat) →
+    codeOf (checkHeaderList (toU64 have) (toU64 nl) (toU64 vl) (toU64 limit))
+
+def hdrListClassDefault : run Π (+ have : Nat) → Π (+ nl : Nat) → Π (+ vl : Nat) → Class :=
+  λ (+ have : Nat) → λ (+ nl : Nat) → λ (+ vl : Nat) →
+    classOf (checkHeaderListDefault (toU64 have) (toU64 nl) (toU64 vl))
+
+def hdrListCodeDefault : run Π (+ have : Nat) → Π (+ nl : Nat) → Π (+ vl : Nat) → ErrCode :=
+  λ (+ have : Nat) → λ (+ nl : Nat) → λ (+ vl : Nat) →
+    codeOf (checkHeaderListDefault (toU64 have) (toU64 nl) (toU64 vl))
+
+def hdrFieldsClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkHeaderFieldsDefault (toU64 count))
+
+def contClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkContinuationsDefault (toU64 count))
+
+def contCodeDefault : run Π (+ count : Nat) → ErrCode :=
+  λ (+ count : Nat) → codeOf (checkContinuationsDefault (toU64 count))
+
+def tableUpdatesClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkTableUpdatesDefault (toU64 count))
+
+def settingsParamsClassDefault : run Π (+ len : Nat) → Class :=
+  λ (+ len : Nat) → classOf (checkSettingsParamsDefault (toU64 len))
+
+def settingsFramesClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkSettingsFramesDefault (toU64 count))
+
+def pingFramesClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkPingFramesDefault (toU64 count))
+
+def peerResetsClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkPeerResetsDefault (toU64 count))
+
+def serverResetsClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkServerResetsDefault (toU64 count))
+
+def priorityFramesClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkPriorityFramesDefault (toU64 count))
+
+def emptyFramesClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkEmptyFramesDefault (toU64 count))
+
+def smallWuClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkSmallWindowUpdatesDefault (toU64 count))
+
+def controlFramesClassDefault : run Π (+ count : Nat) → Class :=
+  λ (+ count : Nat) → classOf (checkControlFramesDefault (toU64 count))
+
+def isSmallWuN : run Π (+ incr : Nat) → WBool :=
+  λ (+ incr : Nat) → isSmallWindowUpdate (toU64 incr)
 
 def nextPhaseN : run Π (+ phase : ConnPhase) → Π (+ ty : Nat) → Π (+ flags : Nat) → ConnPhase :=
   λ (+ phase : ConnPhase) → λ (+ ty : Nat) → λ (+ flags : Nat) →
@@ -3811,3 +3991,59 @@ def hdr-block-custom-over : evidence {hdrBlockClass 100 51 150 ≡ clsConn : Cla
 def hdr-block-custom-over-code : evidence {hdrBlockCode 100 51 150 ≡ enhanceYourCalm : ErrCode} := refl
 def hdr-block-zero-limit-empty : evidence {hdrBlockClass 0 0 0 ≡ clsOk : Class} := refl
 def hdr-block-zero-limit-one : evidence {hdrBlockClass 0 1 0 ≡ clsConn : Class} := refl
+
+-- Uncompressed header list size and protocol-legal DoS bounds (§6.5.2, §10.5).
+def hdr-list-empty-ok : evidence {hdrListClassDefault 0 0 0 ≡ clsOk : Class} := refl
+def hdr-list-exact-default-ok : evidence {hdrListClassDefault 0 1 65503 ≡ clsOk : Class} := refl
+def hdr-list-over-default-one : evidence {hdrListClassDefault 0 1 65504 ≡ clsConn : Class} := refl
+def hdr-list-over-default-code : evidence {hdrListCodeDefault 0 1 65504 ≡ enhanceYourCalm : ErrCode} := refl
+def hdr-list-split-exact-ok : evidence {hdrListClassDefault 65500 1 3 ≡ clsOk : Class} := refl
+def hdr-list-split-over-overhead : evidence {hdrListClassDefault 65505 0 0 ≡ clsConn : Class} := refl
+def hdr-list-custom-exact : evidence {hdrListClass 10 4 6 52 ≡ clsOk : Class} := refl
+def hdr-list-custom-over : evidence {hdrListClass 10 4 7 52 ≡ clsConn : Class} := refl
+def hdr-list-custom-over-code : evidence {hdrListCode 10 4 7 52 ≡ enhanceYourCalm : ErrCode} := refl
+
+def hdr-fields-at-default-ok : evidence {hdrFieldsClassDefault 128 ≡ clsOk : Class} := refl
+def hdr-fields-over-default : evidence {hdrFieldsClassDefault 129 ≡ clsConn : Class} := refl
+
+def cont-at-default-ok : evidence {contClassDefault 32 ≡ clsOk : Class} := refl
+def cont-over-default : evidence {contClassDefault 33 ≡ clsConn : Class} := refl
+def cont-over-default-code : evidence {contCodeDefault 33 ≡ enhanceYourCalm : ErrCode} := refl
+
+def table-updates-at-default-ok : evidence {tableUpdatesClassDefault 8 ≡ clsOk : Class} := refl
+def table-updates-over-default : evidence {tableUpdatesClassDefault 9 ≡ clsConn : Class} := refl
+
+def settings-params-at-default-ok : evidence {settingsParamsClassDefault 384 ≡ clsOk : Class} := refl
+def settings-params-over-default : evidence {settingsParamsClassDefault 390 ≡ clsConn : Class} := refl
+
+def settings-frames-at-default-ok : evidence {settingsFramesClassDefault 64 ≡ clsOk : Class} := refl
+def settings-frames-over-default : evidence {settingsFramesClassDefault 65 ≡ clsConn : Class} := refl
+
+def ping-frames-at-default-ok : evidence {pingFramesClassDefault 64 ≡ clsOk : Class} := refl
+def ping-frames-over-default : evidence {pingFramesClassDefault 65 ≡ clsConn : Class} := refl
+
+def peer-resets-at-default-ok : evidence {peerResetsClassDefault 200 ≡ clsOk : Class} := refl
+def peer-resets-over-default : evidence {peerResetsClassDefault 201 ≡ clsConn : Class} := refl
+
+def server-resets-at-default-ok : evidence {serverResetsClassDefault 100 ≡ clsOk : Class} := refl
+def server-resets-over-default : evidence {serverResetsClassDefault 101 ≡ clsConn : Class} := refl
+
+def priority-frames-at-default-ok : evidence {priorityFramesClassDefault 128 ≡ clsOk : Class} := refl
+def priority-frames-over-default : evidence {priorityFramesClassDefault 129 ≡ clsConn : Class} := refl
+
+def empty-frames-at-default-ok : evidence {emptyFramesClassDefault 32 ≡ clsOk : Class} := refl
+def empty-frames-over-default : evidence {emptyFramesClassDefault 33 ≡ clsConn : Class} := refl
+
+def small-wu-zero-false : evidence {isSmallWuN 0 ≡ wfalse : WBool} := refl
+def small-wu-one-true : evidence {isSmallWuN 1 ≡ wtrue : WBool} := refl
+def small-wu-below-threshold-true : evidence {isSmallWuN 1023 ≡ wtrue : WBool} := refl
+def small-wu-at-threshold-false : evidence {isSmallWuN 1024 ≡ wfalse : WBool} := refl
+def small-wu-at-default-ok : evidence {smallWuClassDefault 256 ≡ clsOk : Class} := refl
+def small-wu-over-default : evidence {smallWuClassDefault 257 ≡ clsConn : Class} := refl
+
+def control-frames-at-default-ok : evidence {controlFramesClassDefault 512 ≡ clsOk : Class} := refl
+def control-frames-over-default : evidence {controlFramesClassDefault 513 ≡ clsConn : Class} := refl
+
+def bound-zero-limit-ok : evidence {boundClass 0 0 ≡ clsOk : Class} := refl
+def bound-zero-limit-over : evidence {boundClass 1 0 ≡ clsConn : Class} := refl
+def bound-zero-limit-code : evidence {boundCode 1 0 ≡ enhanceYourCalm : ErrCode} := refl
