@@ -29,8 +29,9 @@ committed files, runs `mix test`, `make c-check`, and
 `make c-conformance`. The `asan` job runs `make c-sanitize` (epoll
 under ASan and UBSan) and `make c-conformance` on that sanitized
 binary. The `fuzz` job runs `make fuzz-smoke`, which builds
-`fuzz/step_fuzz` with clang, ASan, UBSan, and libFuzzer, replays the
-seed corpus, and fuzzes for 45 seconds. The macOS job runs
+`fuzz/step_fuzz`, `fuzz/response_fuzz`, and `fuzz/hpack_client_fuzz`
+with clang, ASan, UBSan, and libFuzzer, replays the seed corpora,
+and fuzzes for 45, 15, and 10 seconds. The macOS job runs
 `make c-check` with kqueue. It does not run the conformance suite,
 which starts the hello server with `--wait epoll`.
 
@@ -64,7 +65,9 @@ and `make c-sanitize`. See [h2sem.md](h2sem.md).
 `make c-check` compiles the drivers, `c/muro-httpd`, `c/muro-hello`,
 `c/muro-hello-ref`, `c/muro-stream`, `c/muro-json`, and the `-tls`
 hello and JSON servers with `-Wall -Wextra -Werror -std=c11 -O2`
-and runs them.
+and runs them. It also builds `c/test_client` and runs it against
+`c/muro-hello` and `c/muro-hello-tls` (`make c-client-check`). See
+[client.md](client.md).
 Every server except the `-ref` ones links the default HTTP/1.1
 step: `c/step_book.c` over the generated slice. The `-ref` servers
 (`c/muro-hello-ref`, `c/muro-hello-ref-tls`) link the handwritten

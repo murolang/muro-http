@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- HTTP client. `c/client.c` serializes HTTP/1.1 requests and reads
+  responses through `response.muro`, and speaks HTTP/2 with the
+  existing `h2`, `hpack`, and `h2sem` books. New books decide request
+  validity (`creq`), URLs (`url`), redirects (`redir`), `Alt-Svc`
+  (`altsvc`), proxy and `NO_PROXY` (`proxy`), TLS name checks
+  (`tlsauth`), and the HTTP/2 client preface, odd stream ids, and
+  RFC 9113 section 8.7 retry disposition (`h2client`). The C API
+  returns that disposition and the retry decision. OpenSSL
+  verification is on by default. An Elixir host is not included
+  (#110, #132).
+
 ## 0.3.6 - 2026-12-20
 
 No host API changes. The entry points that `c/host.c`
