@@ -212,6 +212,7 @@ struct HostH2 {
      only after this one has been written. */
   size_t out_off, out_len, out_cap;
   size_t skip;
+  int in_partial;
   /* Decoded strings of the block being decoded. */
   uint8_t *scr;
   size_t scr_len, scr_cap;
@@ -249,7 +250,6 @@ struct HostH2 {
   /* Per-connection DoS and rate-window counters checked against the
      bounds defined in priv/muro/http2/h2.muro. */
   uint64_t rate_window_start;
-  uint64_t rate_now_ms;
   int rate_clock_set;
   uint64_t win_settings;
   uint64_t win_pings;
@@ -399,6 +399,10 @@ static void dyn_free(H2Dyn *d) {
     free(d->ent[i].value);
   }
   memset(d, 0, sizeof *d);
+}
+
+static const uint8_t *scr_at(const HostH2 *c, size_t off) {
+  return c->scr ? c->scr + off : (const uint8_t *)"";
 }
 
 /* Append n octets to the block's string buffer at *off. 0 copied, -2
@@ -1239,9 +1243,9 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
         }
         uncomp = h2_hdrListNext(uncomp, (uint64_t)fs.nl, (uint64_t)fs.vl);
         if (rep == 1) {
-          const uint8_t *name_ptr = (idx != 0) ? np : (c->scr + fs.no);
+          const uint8_t *name_ptr = (idx != 0) ? np : scr_at(c, fs.no);
           same_table = 0;
-          if (dyn_add(&c->dec, name_ptr, fs.nl, c->scr + fs.vo, fs.vl) < 0) {
+          if (dyn_add(&c->dec, name_ptr, fs.nl, scr_at(c, fs.vo), fs.vl) < 0) {
             goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
             rc = -1;
             goto out;
@@ -1249,8 +1253,13 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
         }
       }
       if (keep) {
+        if (nt >= H2_FIELDS) {
+          goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
+          rc = -1;
+          goto out;
+        }
         tmp[nt++] = fs;
-        hs = h2sem_fieldStep(mode, hs, S(c->scr + fs.no, fs.nl), S(c->scr + fs.vo, fs.vl));
+        hs = h2sem_fieldStep(mode, hs, S(scr_at(c, fs.no), fs.nl), S(scr_at(c, fs.vo), fs.vl));
       } else {
         c->scr_len = scr_mark;
       }
@@ -2605,7 +2614,10 @@ static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const u
   if (data_n == 0 && !es) {
     c->consec_empty += 1;
     if (check_bound_verdict(c, h2_checkEmptyFramesDefault(c->consec_empty)) < 0) return -1;
-    if (note_control_frame(c) < 0) return -1;
+    /* When drop is 1 and the caller will emit RST_STREAM, emit_rst
+       already counts this frame toward win_control. Count here when
+       no RST_STREAM will be emitted (normal open stream or already reset). */
+    if ((!drop || (s && s->rst_out)) && note_control_frame(c) < 0) return -1;
   } else {
     c->consec_empty = 0;
   }
@@ -2751,11 +2763,13 @@ static int on_headers_ok(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t 
   }
   if (st > 0) {
     stream_rst(c, s, code);
+    if (c->goaway) return -1;
     s->block_drop = 1;
     return take_hdr_frag(c, s, flags, p, len, 1);
   }
   if ((created && c->peer_goaway) || s->rst_sent) {
     stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_refusedStream);
+    if (c->goaway) return -1;
     s->block_drop = 1;
     return take_hdr_frag(c, s, flags, p, len, 1);
   }
@@ -2804,6 +2818,7 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
     }
     if (s) stream_rst(c, s, (uint64_t)ecode);
     else if (sid) emit_rst(c, sid, (uint64_t)ecode);
+    if (c->goaway) return -1;
     /* The field block is still part of the HPACK context. */
     if (headers && s) {
       s->block_drop = 1;
@@ -2825,14 +2840,16 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
   }
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftGoaway) {
     c->peer_goaway = 1;
-    return 0;
+    return note_control_frame(c);
   }
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate) {
     uint64_t incr = h2_wordAt(S(p, (size_t)len), 0);
+    int counted = 0;
     if (h2_isSmallWindowUpdate(incr)) {
       c->win_small_wu += 1;
       if (check_bound_verdict(c, h2_checkSmallWindowUpdatesDefault(c->win_small_wu)) < 0) return -1;
       if (note_control_frame(c) < 0) return -1;
+      counted = 1;
     }
     if (sid == 0) {
       if (wu_apply(0, &c->send_conn, incr, &code) < 0) {
@@ -2849,16 +2866,16 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
     if (st > 0) {
       if (s) stream_rst(c, s, code);
       else emit_rst(c, sid, code);
-      return 0;
+      return c->goaway ? -1 : 0;
     }
-    if (!s) return 0;
+    if (!s) return counted ? 0 : note_control_frame(c);
     st = wu_apply(sid, &s->send_win, incr, &code);
     if (st < 0) {
       goaway(c, code);
       return -1;
     }
     if (st > 0) stream_rst(c, s, code);
-    return 0;
+    return c->goaway ? -1 : 0;
   }
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders) return on_headers_ok(c, flags, sid, p, len);
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftContinuation) return on_cont(c, flags, sid, p, len);
@@ -2875,7 +2892,7 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
       if (c->goaway) return -1;
       if (s) stream_rst(c, s, code);
       else emit_rst(c, sid, code);
-      return rc;
+      return c->goaway ? -1 : rc;
     }
     return on_data(c, s, sid, flags, p, len, 0);
   }
@@ -2939,6 +2956,7 @@ static void consume_in(HostH2 *c, size_t n) {
 
 static int process_in(HostH2 *c) {
   int guard = 0;
+  c->in_partial = 0;
   while (!c->goaway && out_live(c) < H2_OUT_PAUSE && guard++ < 100000) {
     h2_Preface pre;
     h2_Verdict v;
@@ -2952,14 +2970,21 @@ static int process_in(HostH2 *c) {
       n = c->skip < have ? c->skip : have;
       consume_in(c, n);
       c->skip -= n;
-      if (c->skip || !in_have(c)) return 0;
+      if (c->skip) {
+        c->in_partial = 1;
+        return 0;
+      }
+      if (!in_have(c)) return 0;
       continue;
     }
     have = in_have(c);
     at = in_at(c);
     if (!c->preface_ok) {
       pre = h2_checkPreface(S(at, have));
-      if (pre == h2_muro__tag_Preface_prefacePartial) return 0;
+      if (pre == h2_muro__tag_Preface_prefacePartial) {
+        c->in_partial = 1;
+        return 0;
+      }
       if (pre == h2_muro__tag_Preface_prefaceBad) {
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
         return -1;
@@ -2973,10 +2998,17 @@ static int process_in(HostH2 *c) {
       }
       continue;
     }
-    if (have < 9) return 0;
+    if (have == 0) return 0;
+    if (have < 9) {
+      c->in_partial = 1;
+      return 0;
+    }
     v = h2_checkFramePhase(S(at, have), c->our_max_frame, h2_muro__tag_Role_roleServer, c->expect, c->phase);
     cls = h2_classOf(v);
-    if (cls == h2_muro__tag_Class_clsMore) return 0;
+    if (cls == h2_muro__tag_Class_clsMore) {
+      c->in_partial = 1;
+      return 0;
+    }
     len = h2_hdrLen(S(at, have));
     ty = h2_hdrType(S(at, have));
     flags = h2_hdrFlags(S(at, have));
@@ -3004,10 +3036,13 @@ static int process_in(HostH2 *c) {
         }
         if (s) stream_rst(c, s, (uint64_t)h2_codeOf(v));
         else if (sid) emit_rst(c, sid, (uint64_t)h2_codeOf(v));
+        if (c->goaway) return -1;
         c->skip = (9 + (size_t)len) - have;
         consume_in(c, have);
+        c->in_partial = 1;
         return 0;
       }
+      c->in_partial = 1;
       return 0;
     }
     if (handle_frame(c, at, len, ty, flags, sid, cls, h2_codeOf(v)) < 0) return -1;
@@ -3178,7 +3213,6 @@ int host_h2_want_read(const HostH2 *c) {
 
 void host_h2_set_now(HostH2 *c, uint64_t now_ms) {
   if (!c) return;
-  c->rate_now_ms = now_ms;
   if (!c->rate_clock_set) {
     c->rate_clock_set = 1;
     c->rate_window_start = now_ms;
@@ -3199,7 +3233,9 @@ void host_h2_set_now(HostH2 *c, uint64_t now_ms) {
 
 int host_h2_in_partial(const HostH2 *c) {
   if (!c || c->goaway) return 0;
-  return !c->preface_ok || in_have(c) > 0 || c->expect != 0;
+  if (c->in_partial) return 1;
+  if (out_live(c) >= H2_OUT_PAUSE && in_have(c) > 0) return 0;
+  return !c->preface_ok || c->skip > 0 || c->expect != 0;
 }
 
 int host_h2_closing(const HostH2 *c) {

@@ -244,6 +244,7 @@ typedef struct Server {
 static Server *live_sv;
 static int io_depth;
 static int io_skip[8];
+static unsigned long host_timer_ticks;
 
 /* Extra fd the application asked this worker to poll. The static
    cache registers its inotify fd on the first request, which is
@@ -1364,6 +1365,8 @@ static void h2_flush(Server *sv, Slot *s) {
       return;
     }
     host_h2_consume(s->h2, wrote);
+    if (!host_h2_closing(s->h2))
+      s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
   }
 }
 
@@ -1406,8 +1409,12 @@ static int h1_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *
   Slot *s = user;
   Server *sv = s->owner;
   uint64_t at;
-  int star = answer_star(sv, req, resp);
+  int star;
   int rc;
+  /* Headers are complete once the handler runs. Disarm hdr_deadline
+     before a streamed body read can re-enter the poll loop. */
+  s->hdr_deadline = 0;
+  star = answer_star(sv, req, resp);
   if (star < 0) return -1;
   rc = star > 0 ? 0 : sv->handler(req, resp, sv->user);
   if (rc < 0 || resp->delay_ms == 0) return rc;
@@ -1615,6 +1622,7 @@ static int ws_enter(Server *sv, Slot *s, const uint8_t *buf, size_t n) {
   }
   s->ws = c;
   s->app = APP_WS;
+  s->hdr_deadline = 0;
   s->pend = NULL;
   s->pend_len = 0;
   s->pend_interim = 0;
@@ -1765,7 +1773,10 @@ static void resume_write(Server *sv, Slot *s) {
   }
   if (s->app == 2) {
     h2_flush(sv, s);
-    if (s->used) sync_watch(sv, s);
+    if (s->used) {
+      update_hdr_deadline(sv, s);
+      sync_watch(sv, s);
+    }
     return;
   }
   if (s->used && tail_owed(s)) {
@@ -1776,6 +1787,7 @@ static void resume_write(Server *sv, Slot *s) {
       if (s->used) {
         ws_consider(sv, s);
         if (s->used) flush_peer_eof(sv, s);
+        if (s->used) update_hdr_deadline(sv, s);
         if (s->used) sync_watch(sv, s);
       }
       return;
@@ -1789,6 +1801,7 @@ static void resume_write(Server *sv, Slot *s) {
     if (s->used) {
       ws_consider(sv, s);
       if (s->used) flush_peer_eof(sv, s);
+      if (s->used) update_hdr_deadline(sv, s);
       if (s->used) sync_watch(sv, s);
     }
     return;
@@ -2104,7 +2117,11 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
   idle_due = s->deadline != 0 && s->deadline <= now;
   if (!hdr_due && !idle_due) return;
   if (hdr_due && !idle_due) {
-    if (s->hold_at || fd_skipped(s->fd)) return;
+    if (s->hold_at) return;
+    if (fd_skipped(s->fd)) {
+      s->hdr_deadline = 0;
+      return;
+    }
     s->hdr_deadline = 0;
     if (s->app == 2) {
       s->deadline = 0;
@@ -2251,6 +2268,45 @@ int host_test_skipped_tick(int phase) {
   io_depth = 1;
   on_tick(&sv, &s, 2);
   rc = (s.used && s.body_idle == 1 && s.deadline == 0) ? 0 : -1;
+  io_depth = saved_depth;
+  io_skip[0] = saved_skip;
+  return rc;
+}
+
+unsigned long host_test_timer_ticks(void) { return host_timer_ticks; }
+
+/* A skipped fd inside muro_http_body_read has already finished headers.
+   slot_soonest_deadline must ignore a stale hdr_deadline (and
+   write_deadline), and on_tick must clear a stale hdr_deadline rather
+   than leaving it in the past to re-arm 1 ms timers. */
+static uint64_t slot_soonest_deadline(const Slot *s);
+
+int host_test_skipped_hdr_deadline(void) {
+  Server sv;
+  Slot s;
+  int saved_depth;
+  int saved_skip;
+  uint64_t soon;
+  int rc;
+  saved_depth = io_depth;
+  saved_skip = io_skip[0];
+  memset(&sv, 0, sizeof sv);
+  memset(&s, 0, sizeof s);
+  sv.listen_fd = -1;
+  s.used = 1;
+  s.fd = -1;
+  s.app = 1;
+  s.deadline = 5000;
+  s.hdr_deadline = 1;
+  s.write_deadline = 2;
+  muro_http_step_set_phase(&s.step, MURO_STEP_PH_DECIDE);
+  io_skip[0] = s.fd;
+  io_depth = 1;
+  soon = slot_soonest_deadline(&s);
+  on_tick(&sv, &s, 10);
+  rc = (soon == 5000 && s.used && s.hdr_deadline == 0 && s.body_idle == 0 && s.deadline == 5000)
+           ? 0
+           : -1;
   io_depth = saved_depth;
   io_skip[0] = saved_skip;
   return rc;
@@ -2493,10 +2549,14 @@ static Slot *find_slot(Server *sv, int fd) {
 
 static uint64_t slot_soonest_deadline(const Slot *s) {
   uint64_t d = 0;
+  int skipped;
   if (!s->used) return 0;
+  skipped = fd_skipped(s->fd);
   if (s->deadline != 0 && (!s->hold_at || tail_owed(s))) d = s->deadline;
-  if (s->hdr_deadline != 0 && !s->hold_at && (d == 0 || s->hdr_deadline < d)) d = s->hdr_deadline;
-  if (s->write_deadline != 0 && (!s->hold_at || tail_owed(s)) && (d == 0 || s->write_deadline < d))
+  if (s->hdr_deadline != 0 && !s->hold_at && !skipped && (d == 0 || s->hdr_deadline < d))
+    d = s->hdr_deadline;
+  if (s->write_deadline != 0 && !skipped && (!s->hold_at || tail_owed(s)) &&
+      (d == 0 || s->write_deadline < d))
     d = s->write_deadline;
   return d;
 }
@@ -3166,6 +3226,7 @@ int host_io_once(int watch_fd) {
       uint64_t now = host_poll_now_ms();
       int cap;
       int k;
+      host_timer_ticks += 1;
       sv->armed_deadline = 0;
       release_due(sv, now);
       /* Any slot added during on_tick has a fresh deadline past now. */
@@ -3231,6 +3292,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   drain_deadline_ms = 0;
   stop_wake = -1;
   io_depth = 0;
+  host_timer_ticks = 0;
   live_sv = NULL;
   watch_extra_fd = -1;
   watch_extra_fn = NULL;
@@ -3376,6 +3438,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
         uint64_t now = host_poll_now_ms();
         int cap;
         int k;
+        host_timer_ticks += 1;
         sv.armed_deadline = 0;
         release_due(&sv, now);
         /* Any slot added during on_tick has a fresh deadline past now. */

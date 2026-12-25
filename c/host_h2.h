@@ -37,8 +37,10 @@ int host_h2_input(HostH2 *c, const uint8_t *p, size_t n);
    roll over after HOST_H2_RATE_WINDOW_MS. Optional for unit tests. */
 void host_h2_set_now(HostH2 *c, uint64_t now_ms);
 
-/* 1 while the connection has an incomplete preface, buffered partial
-   frame octets, or an open CONTINUATION header block (expect != 0). */
+/* 1 while the connection has an incomplete preface, skipped oversized
+   frame awaiting payload octets, incomplete buffered frame, or an open
+   CONTINUATION header block (expect != 0). Returns 0 when complete
+   frames are paused behind output backpressure. */
 int host_h2_in_partial(const HostH2 *c);
 
 /* Peer TCP close, or the idle deadline. Queues GOAWAY NO_ERROR when
