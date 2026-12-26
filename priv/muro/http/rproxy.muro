@@ -1,0 +1,378 @@
+-- Server reverse-proxy policy.
+--
+-- priv/muro/http/proxy.muro is the client forward proxy: NO_PROXY,
+-- CONNECT for https, absolute-form for http. This book is the other
+-- direction. It decides whether an inbound request the origin parser
+-- already accepted may be forwarded to one configured upstream, which
+-- header names must be dropped, and which status an upstream failure
+-- becomes. It does not dial, listen, or write bytes. The request-target
+-- host is never a dial address. Do not call npx_choose for that.
+--
+-- No import of request.muro, creq.muro, response.muro, redir.muro, or
+-- proxy.muro. A def is a global C symbol, so the small helpers below
+-- are local copies.
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wfalse
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def isNil : run Π (+ a : U64) → WBool :=
+  λ (+ a : U64) → eqi a (toU64 0)
+
+def byteAt : run Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U8)
+      | wsome b => b
+      | wnone => toU8 0
+
+def u8In : run Π (+ b : U8) → Π (+ lo : U8) → Π (+ hi : U8) → WBool :=
+  λ (+ b : U8) → λ (+ lo : U8) → λ (+ hi : U8) → wand (lei lo b) (lei b hi)
+
+def lower : run Π (+ b : U8) → U8 :=
+  λ (+ b : U8) →
+    match (u8In b (toU8 65) (toU8 90)) motive (λ _ → U8)
+      | wtrue => addi b (toU8 32)
+      | wfalse => b
+
+def nameEqStep : run Π (s : Slice) → Π (w : Slice) → Π (+ b : U8) → Π (+ r : Slice) → Π (+ acc : U64) → U64 :=
+  λ (s : Slice) → λ (w : Slice) → λ (+ b : U8) → λ (+ r : Slice) → λ (+ acc : U64) →
+    match (isNil acc) motive (λ _ → U64)
+      | wtrue =>
+          (match (eqi (lower b) (lower (byteAt w (subi (sliceLen s) (addi (sliceLen r) (toU64 1)))))) motive (λ _ → U64)
+            | wtrue => toU64 0
+            | wfalse => toU64 1)
+      | wfalse => acc
+
+def nameEq : run Π (+ s : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ w : Slice) →
+    match (same (sliceLen s) (sliceLen w)) motive (λ _ → WBool)
+      | wtrue =>
+          isNil
+            (sliceFold U64 (toU64 0)
+              (λ (b : U8) → λ (r : Slice) → λ (acc : U64) → nameEqStep s w b r acc)
+              s)
+      | wfalse => wfalse
+
+-- Token list (RFC 9110 section 5.6.1). OWS and comma separate.
+-- ph 0 is between tokens, ph 1 is inside one. A longer token does
+-- not match a shorter word.
+
+def isOws : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (eqi b (toU8 32)) (eqi b (toU8 9))
+
+unboxed data TokSt : Type where
+  tokSt : Π (+ ph : U64) → Π (+ idx : U64) → Π (+ hit : U64) → TokSt
+
+def tokSep : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → wor (isOws b) (eqi b (toU8 44))
+
+def tokPast : run Π (+ w : Slice) → U64 :=
+  λ (+ w : Slice) → addi (sliceLen w) (toU64 1)
+
+def tokAdv : run Π (+ w : Slice) → Π (+ idx : U64) → Π (+ b : U8) → U64 :=
+  λ (+ w : Slice) → λ (+ idx : U64) → λ (+ b : U8) →
+    match (same idx (tokPast w)) motive (λ _ → U64)
+      | wtrue => idx
+      | wfalse =>
+          (match (lti idx (sliceLen w)) motive (λ _ → U64)
+            | wtrue =>
+                (match (eqi (lower b) (lower (byteAt w idx))) motive (λ _ → U64)
+                  | wtrue => addi idx (toU64 1)
+                  | wfalse => tokPast w)
+            | wfalse => tokPast w)
+
+def tokMark : run Π (+ w : Slice) → Π (+ idx : U64) → Π (+ hit : U64) → U64 :=
+  λ (+ w : Slice) → λ (+ idx : U64) → λ (+ hit : U64) →
+    match (same hit (toU64 1)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (same idx (sliceLen w)) motive (λ _ → U64)
+            | wtrue => toU64 1
+            | wfalse => toU64 0)
+
+def tokStep : run Π (+ w : Slice) → Π (+ st : TokSt) → Π (+ b : U8) → TokSt :=
+  λ (+ w : Slice) → λ (+ st : TokSt) → λ (+ b : U8) →
+    match st motive (λ _ → TokSt)
+      | tokSt ph idx hit =>
+          (match (same hit (toU64 1)) motive (λ _ → TokSt)
+            | wtrue => st
+            | wfalse =>
+                (match (tokSep b) motive (λ _ → TokSt)
+                  | wtrue =>
+                      (match (same ph (toU64 1)) motive (λ _ → TokSt)
+                        | wtrue => tokSt (toU64 0) (toU64 0) (tokMark w idx hit)
+                        | wfalse => tokSt (toU64 0) (toU64 0) hit)
+                  | wfalse =>
+                      (match (isNil ph) motive (λ _ → TokSt)
+                        | wtrue => tokSt (toU64 1) (tokAdv w (toU64 0) b) hit
+                        | wfalse => tokSt (toU64 1) (tokAdv w idx b) hit)))
+
+def tokDone : run Π (+ w : Slice) → Π (+ st : TokSt) → WBool :=
+  λ (+ w : Slice) → λ (+ st : TokSt) →
+    match st motive (λ _ → WBool)
+      | tokSt ph idx hit =>
+          (match (same ph (toU64 1)) motive (λ _ → WBool)
+            | wtrue => same (tokMark w idx hit) (toU64 1)
+            | wfalse => same hit (toU64 1))
+
+def hasToken : run Π (+ s : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ s : Slice) → λ (+ w : Slice) →
+    match (isNil (sliceLen w)) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse =>
+          (match (nameEq s w) motive (λ _ → WBool)
+            | wtrue => wtrue
+            | wfalse =>
+                tokDone w
+                  (sliceFold TokSt (tokSt (toU64 0) (toU64 0) (toU64 0))
+                    (λ (b : U8) → λ (_r : Slice) → λ (st : TokSt) → tokStep w st b)
+                    s))
+
+-- RFC 9110 section 7.6.1, plus Proxy-Connection. ASCII
+-- case-insensitive. Content-Length, Host, Date, and Alt-Svc are
+-- not in this set.
+def hopByHop : run Π (+ name : Slice) → WBool :=
+  λ (+ name : Slice) →
+    wor (nameEq name b"connection")
+      (wor (nameEq name b"keep-alive")
+        (wor (nameEq name b"proxy-connection")
+          (wor (nameEq name b"transfer-encoding")
+            (wor (nameEq name b"te")
+              (wor (nameEq name b"upgrade")
+                (wor (nameEq name b"trailer")
+                  (wor (nameEq name b"proxy-authenticate")
+                    (nameEq name b"proxy-authorization"))))))))
+
+-- True when this Connection field value nominates name as one
+-- comma-separated token. Whole token, ASCII case-insensitive:
+-- enclose does not nominate close, and x-foo does not nominate
+-- x-foobar. The host calls this once per Connection field.
+def connNames : run Π (+ value : Slice) → Π (+ name : Slice) → WBool :=
+  λ (+ value : Slice) → λ (+ name : Slice) → hasToken value name
+
+-- False for a hop-by-hop name, a Connection-nominated name, Host,
+-- and Content-Length. The host regenerates those two: upstream
+-- Host is the configured authority, and Content-Length is the
+-- body length the host holds. nominated is the disjunction of
+-- connNames over each Connection field value.
+def keepReq : run Π (+ name : Slice) → Π (+ nominated : WBool) → WBool :=
+  λ (+ name : Slice) → λ (+ nominated : WBool) →
+    match (wor (hopByHop name)
+            (wor nominated
+              (wor (nameEq name b"host")
+                (nameEq name b"content-length")))) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+-- Same hop-by-hop and Connection rule. Also false for
+-- Content-Length, Transfer-Encoding, and Date, which the response
+-- renderer writes. Alt-Svc stays.
+def keepResp : run Π (+ name : Slice) → Π (+ nominated : WBool) → WBool :=
+  λ (+ name : Slice) → λ (+ nominated : WBool) →
+    match (wor (hopByHop name)
+            (wor nominated
+              (wor (nameEq name b"content-length")
+                (wor (nameEq name b"transfer-encoding")
+                  (nameEq name b"date"))))) motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+-- Forward or reject. Not a dial decision.
+data Act : Type where
+  actForward : Act
+  actReject : Act
+
+-- 0 origin-form. 1 absolute-form http or https already accepted
+-- by the inbound parser. 2 asterisk-form, authority-form, another
+-- scheme, or anything else.
+def formOrigin : run U64 := toU64 0
+def formAbsolute : run U64 := toU64 1
+def formOther : run U64 := toU64 2
+
+def formOk : run Π (+ form : U64) → WBool :=
+  λ (+ form : U64) → wor (same form formOrigin) (same form formAbsolute)
+
+-- Methods are case-sensitive (RFC 9110 section 9). Slice 1
+-- forwards only GET and HEAD, and only with no body.
+def methodOk : run Π (+ method : Slice) → WBool :=
+  λ (+ method : Slice) → wor (sliceEq method b"GET") (sliceEq method b"HEAD")
+
+def upAct : run Π (+ form : U64) → Π (+ method : Slice) → Π (+ hasBody : WBool) → Act :=
+  λ (+ form : U64) → λ (+ method : Slice) → λ (+ hasBody : WBool) →
+    match (wand (formOk form) (wand (methodOk method) (wnot hasBody))) motive (λ _ → Act)
+      | wtrue => actForward
+      | wfalse => actReject
+
+-- Scheme word 1 is http and 2 is https, the same numbering as
+-- the client proxy route. Any other word is false.
+def schemeHttp : run U64 := toU64 1
+def schemeHttps : run U64 := toU64 2
+
+def schemeOk : run Π (+ s : U64) → WBool :=
+  λ (+ s : U64) → wor (same s schemeHttp) (same s schemeHttps)
+
+-- Cause words. 1 through 9 are the client error codes:
+-- 1 the client book rejected the request bytes -> 500
+-- 2 connect, 3 tls, 4 unverified name, 5 protocol,
+-- 7 redirect limit, 8 proxy, 9 closed -> 502
+-- 6 timeout -> 504
+-- 10 no upstream configured, or a scheme word other than
+-- http or https -> 503
+-- Any other word is 502. A received HTTP status, including a
+-- 3xx, is not a cause. The host forwards that status and does
+-- not call failStatus.
+def causeRequest : run U64 := toU64 1
+def causeConnect : run U64 := toU64 2
+def causeTls : run U64 := toU64 3
+def causeUnverified : run U64 := toU64 4
+def causeProtocol : run U64 := toU64 5
+def causeTimeout : run U64 := toU64 6
+def causeRedirect : run U64 := toU64 7
+def causeProxy : run U64 := toU64 8
+def causeClosed : run U64 := toU64 9
+def causeNoUpstream : run U64 := toU64 10
+
+def failStatus : run Π (+ cause : U64) → U64 :=
+  λ (+ cause : U64) →
+    match (same cause causeTimeout) motive (λ _ → U64)
+      | wtrue => toU64 504
+      | wfalse =>
+          (match (same cause causeNoUpstream) motive (λ _ → U64)
+            | wtrue => toU64 503
+            | wfalse =>
+                (match (same cause causeRequest) motive (λ _ → U64)
+                  | wtrue => toU64 500
+                  | wfalse => toU64 502))
+
+def hop-te : evidence {hopByHop b"Transfer-Encoding" ≡ wtrue : WBool} := refl
+
+def hop-te-lower : evidence {hopByHop b"transfer-encoding" ≡ wtrue : WBool} := refl
+
+def hop-proxy-connection : evidence {hopByHop b"Proxy-Connection" ≡ wtrue : WBool} := refl
+
+def hop-connection : evidence {hopByHop b"Connection" ≡ wtrue : WBool} := refl
+
+def hop-keep-alive : evidence {hopByHop b"Keep-Alive" ≡ wtrue : WBool} := refl
+
+def hop-upgrade : evidence {hopByHop b"Upgrade" ≡ wtrue : WBool} := refl
+
+def hop-trailer : evidence {hopByHop b"Trailer" ≡ wtrue : WBool} := refl
+
+def hop-te-short : evidence {hopByHop b"TE" ≡ wtrue : WBool} := refl
+
+def hop-proxy-auth : evidence {hopByHop b"Proxy-Authenticate" ≡ wtrue : WBool} := refl
+
+def hop-proxy-authorization : evidence {hopByHop b"Proxy-Authorization" ≡ wtrue : WBool} := refl
+
+def hop-host : evidence {hopByHop b"Host" ≡ wfalse : WBool} := refl
+
+def hop-length : evidence {hopByHop b"Content-Length" ≡ wfalse : WBool} := refl
+
+def hop-date : evidence {hopByHop b"Date" ≡ wfalse : WBool} := refl
+
+def hop-alt-svc : evidence {hopByHop b"Alt-Svc" ≡ wfalse : WBool} := refl
+
+def hop-xid : evidence {hopByHop b"X-Request-Id" ≡ wfalse : WBool} := refl
+
+def conn-enclose : evidence {connNames b"enclose" b"close" ≡ wfalse : WBool} := refl
+
+def conn-close-exact : evidence {connNames b"close" b"close" ≡ wtrue : WBool} := refl
+
+def conn-x-foo : evidence {connNames b"close, x-foo" b"x-foo" ≡ wtrue : WBool} := refl
+
+def conn-x-foobar : evidence {connNames b"close, x-foo" b"x-foobar" ≡ wfalse : WBool} := refl
+
+def conn-prefix : evidence {connNames b"x-foobar" b"x-foo" ≡ wfalse : WBool} := refl
+
+def conn-case : evidence {connNames b"Close, X-Foo" b"x-foo" ≡ wtrue : WBool} := refl
+
+def conn-tab : evidence {connNames b"close,\tx-foo" b"x-foo" ≡ wtrue : WBool} := refl
+
+def keep-req-xid : evidence {keepReq b"X-Request-Id" wfalse ≡ wtrue : WBool} := refl
+
+def keep-req-xid-named : evidence {keepReq b"X-Request-Id" wtrue ≡ wfalse : WBool} := refl
+
+def keep-req-host : evidence {keepReq b"Host" wfalse ≡ wfalse : WBool} := refl
+
+def keep-req-length : evidence {keepReq b"Content-Length" wfalse ≡ wfalse : WBool} := refl
+
+def keep-req-te : evidence {keepReq b"Transfer-Encoding" wfalse ≡ wfalse : WBool} := refl
+
+def keep-req-proxy-conn : evidence {keepReq b"Proxy-Connection" wfalse ≡ wfalse : WBool} := refl
+
+def keep-resp-date : evidence {keepResp b"Date" wfalse ≡ wfalse : WBool} := refl
+
+def keep-resp-length : evidence {keepResp b"Content-Length" wfalse ≡ wfalse : WBool} := refl
+
+def keep-resp-te : evidence {keepResp b"Transfer-Encoding" wfalse ≡ wfalse : WBool} := refl
+
+def keep-resp-alt : evidence {keepResp b"Alt-Svc" wfalse ≡ wtrue : WBool} := refl
+
+def keep-resp-xid : evidence {keepResp b"X-Request-Id" wfalse ≡ wtrue : WBool} := refl
+
+def keep-resp-named : evidence {keepResp b"X-Request-Id" wtrue ≡ wfalse : WBool} := refl
+
+def act-get-origin : evidence {upAct formOrigin b"GET" wfalse ≡ actForward : Act} := refl
+
+def act-get-abs : evidence {upAct formAbsolute b"GET" wfalse ≡ actForward : Act} := refl
+
+def act-head-origin : evidence {upAct formOrigin b"HEAD" wfalse ≡ actForward : Act} := refl
+
+def act-head-abs : evidence {upAct formAbsolute b"HEAD" wfalse ≡ actForward : Act} := refl
+
+def act-post : evidence {upAct formOrigin b"POST" wfalse ≡ actReject : Act} := refl
+
+def act-connect : evidence {upAct formOrigin b"CONNECT" wfalse ≡ actReject : Act} := refl
+
+def act-form-other : evidence {upAct formOther b"GET" wfalse ≡ actReject : Act} := refl
+
+def act-body : evidence {upAct formOrigin b"GET" wtrue ≡ actReject : Act} := refl
+
+def act-head-body : evidence {upAct formAbsolute b"HEAD" wtrue ≡ actReject : Act} := refl
+
+def act-get-lower : evidence {upAct formOrigin b"get" wfalse ≡ actReject : Act} := refl
+
+def scheme-http : evidence {schemeOk schemeHttp ≡ wtrue : WBool} := refl
+
+def scheme-https : evidence {schemeOk schemeHttps ≡ wtrue : WBool} := refl
+
+def scheme-zero : evidence {schemeOk (toU64 0) ≡ wfalse : WBool} := refl
+
+def scheme-other : evidence {schemeOk (toU64 3) ≡ wfalse : WBool} := refl
+
+def fail-timeout : evidence {failStatus causeTimeout ≡ toU64 504 : U64} := refl
+
+def fail-connect : evidence {failStatus causeConnect ≡ toU64 502 : U64} := refl
+
+def fail-tls : evidence {failStatus causeTls ≡ toU64 502 : U64} := refl
+
+def fail-unverified : evidence {failStatus causeUnverified ≡ toU64 502 : U64} := refl
+
+def fail-protocol : evidence {failStatus causeProtocol ≡ toU64 502 : U64} := refl
+
+def fail-redirect : evidence {failStatus causeRedirect ≡ toU64 502 : U64} := refl
+
+def fail-proxy : evidence {failStatus causeProxy ≡ toU64 502 : U64} := refl
+
+def fail-closed : evidence {failStatus causeClosed ≡ toU64 502 : U64} := refl
+
+def fail-no-upstream : evidence {failStatus causeNoUpstream ≡ toU64 503 : U64} := refl
+
+def fail-request : evidence {failStatus causeRequest ≡ toU64 500 : U64} := refl

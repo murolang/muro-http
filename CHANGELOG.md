@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Reverse-proxy policy book. `priv/muro/http/rproxy.muro`
+  (`rpx_`, `MuroHttp.Rproxy`) decides which accepted inbound
+  request may be forwarded (`GET` and `HEAD`, origin-form or
+  absolute-form `http` or `https`, and no body), which hop-by-hop
+  and `Connection`-nominated header names to drop, and which
+  status an upstream failure becomes (504, 503, 502, or 500). A
+  received HTTP status, including a 3xx, is not an input of that
+  map. The book does not dial, listen, or write bytes, and the
+  host is unchanged.
+
 - Arena unary gRPC. `c/muro-arena` serves
   `POST /benchmark.BenchmarkService/GetSum` with the same book as
   `c/muro-grpc`. Cleartext prior-knowledge HTTP/2 and TLS HTTP/2

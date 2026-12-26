@@ -166,6 +166,15 @@ proxy is `CONNECT`. `http` with a proxy is absolute-form to the
 proxy. Userinfo is not copied into either target. The proxy URL must
 be `http`.
 
+`proxy.muro` is only that client forward proxy. It answers how this
+process reaches an origin. `rproxy.muro` is the server reverse-proxy
+policy: whether an accepted inbound request may be forwarded, which
+header names to drop, and which status an upstream failure becomes.
+The request-target, including an absolute-form host and the `Host`
+field, is not a dial address. `npx_choose` must not be reused as an
+upstream selector. That would turn the client-supplied target into
+an open proxy. See [reverse-proxy.md](reverse-proxy.md).
+
 `altsvc.muro` parses at most 2048 bytes and 8 alternatives. `clear`
 is a distinct result. Over the limit is an error and the list is not
 truncated. `ma` defaults to 86400. The host copies the first
