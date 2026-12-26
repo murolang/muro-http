@@ -156,6 +156,11 @@ c/altsvc.o: c/generated/altsvc.c c/shim.h
 c/proxy.o: c/generated/proxy.c c/shim.h
 	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/proxy.c
 
+# rproxy.muro emits c/generated/rproxy.c. Not part of HOST_COMMON.
+# The driver links this object and c/shim.o only.
+c/rproxy.o: c/generated/rproxy.c c/shim.h
+	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/rproxy.c
+
 c/tlsauth.o: c/generated/tlsauth.c c/shim.h
 	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/tlsauth.c
 
@@ -265,6 +270,11 @@ c/test_classify: c/test_classify.o c/request.o c/shim.o
 # links c/render.o to verify interop with server-rendered responses.
 c/test_response: c/test_response.o c/response.o c/render.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_response.o c/response.o c/render.o c/shim.o
+
+# Reverse-proxy policy (priv/muro/http/rproxy.muro). Decisions only.
+# Do not link c/request.o: both books emit global helpers.
+c/test_rproxy: c/test_rproxy.o c/rproxy.o c/shim.o
+	$(CC) $(LDFLAGS) -o $@ c/test_rproxy.o c/rproxy.o c/shim.o
 
 c-response-check: c/test_response
 	if grep -nE "\\<(read|write|accept|accept4|kqueue|kevent|epoll_wait|epoll_ctl|poll|ppoll|fork|sendmsg|recvmsg|socket|connect|listen|bind|close|send|recv|clock_gettime|gmtime|gettimeofday|malloc|realloc|calloc)[[:space:]]*\\([^0-9]" c/generated/response.c; then \
@@ -664,9 +674,13 @@ c-sanitize-security-audit:
 	$(MAKE) clean
 	$(MAKE) c-security-audit CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
-c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_response c/test_client c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/muro-arena c/muro-grpc c/muro-grpc-tls c/test_grpc c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_gzip c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/test_delay_host c/test_delay_host_ref c/test_router
+c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_response c/test_rproxy c/test_client c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/muro-arena c/muro-grpc c/muro-grpc-tls c/test_grpc c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_gzip c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/test_delay_host c/test_delay_host_ref c/test_router
 	./c/test_classify
 	$(MAKE) c-response-check
+	if grep -nE "\\<(read|write|accept|accept4|kqueue|kevent|epoll_wait|epoll_ctl|poll|ppoll|fork|sendmsg|recvmsg|socket|connect|listen|bind|close|send|recv|clock_gettime|gmtime|gettimeofday|malloc|realloc|calloc)[[:space:]]*\\([^0-9]" c/generated/rproxy.c; then \
+	  echo "c/generated/rproxy.c calls the OS or allocates" >&2; exit 1; \
+	fi
+	./c/test_rproxy
 	$(MAKE) c-client-check
 	./c/test_h2
 	./c/test_h2c_decide
@@ -750,7 +764,7 @@ c-gzip-libdeflate:
 clean:
 	rm -f c/muro-hello-book c/muro-hello-book-tls
 	rm -rf fuzz/obj
-	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_response c/test_client c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/muro-arena c/muro-grpc c/muro-grpc-tls c/test_grpc c/test_delay_host c/test_delay_host_ref c/test_router bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref fuzz/response_fuzz fuzz/hpack_client_fuzz
+	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_response c/test_rproxy c/test_client c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/muro-arena c/muro-grpc c/muro-grpc-tls c/test_grpc c/test_delay_host c/test_delay_host_ref c/test_router bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref fuzz/response_fuzz fuzz/hpack_client_fuzz
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects stay under fuzz/obj/, not c/,

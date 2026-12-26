@@ -52,6 +52,12 @@ and `h2sem` books as the server. `c/client.c` links OpenSSL.
 `MuroHttp.Client` (`lib/muro_http/client.ex`) is the Elixir host for
 those books. It performs `:gen_tcp` and `:ssl` and speaks HTTP/1.1
 and HTTP/2. See [client.md](client.md).
+`rproxy.muro` emits `c/generated/rproxy.c` with prefix `rpx_`.
+It is the server reverse-proxy policy: which accepted request may
+be forwarded, which header names to drop, and which status an
+upstream failure becomes. The host does not link that object.
+`c/test_rproxy` links it with `c/shim.o` only. See
+[reverse-proxy.md](reverse-proxy.md).
 `examples/adapter/mem.c` is the socket-free backend. The step
 calls the books. It does not replace them.
 `priv/muro/http/step.muro` is a checked slice of that step, emitted

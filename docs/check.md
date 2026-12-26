@@ -80,6 +80,10 @@ hello and JSON servers with `-Wall -Wextra -Werror -std=c11 -O2`
 and runs them. It also builds `c/test_client` and runs it against
 `c/muro-hello` and `c/muro-hello-tls` (`make c-client-check`). See
 [client.md](client.md).
+It builds `c/test_rproxy` from `c/rproxy.o` and `c/shim.o` only,
+rejects an OS or allocator call in `c/generated/rproxy.c`, and
+checks the reverse-proxy tags with `muro_http_allocs() == 0`. See
+[reverse-proxy.md](reverse-proxy.md).
 Every server except the `-ref` ones links the default HTTP/1.1
 step: `c/step_book.c` over the generated slice. The `-ref` servers
 (`c/muro-hello-ref`, `c/muro-hello-ref-tls`) link the handwritten
