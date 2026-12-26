@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Elixir client host. `MuroHttp.Client` speaks HTTP/1.1 and HTTP/2
+  on `:gen_tcp` and `:ssl`, driven by the emitted client books.
+  `exchange/2` returns the RFC 9113 section 8.7 disposition and the
+  retry tag. `retry_allowed?/2` applies the caller idempotent flag.
+  Redirects, header bounds, proxy selection, and TLS name checks
+  stay in the books. Loopback tests cover `GOAWAY` and
+  `REFUSED_STREAM` classification, and cross-origin redirect
+  credential stripping (#133).
+
 - HTTP client. `c/client.c` serializes HTTP/1.1 requests and reads
   responses through `response.muro`, and speaks HTTP/2 with the
   existing `h2`, `hpack`, and `h2sem` books. New books decide request
@@ -10,8 +19,7 @@
   (`tlsauth`), and the HTTP/2 client preface, odd stream ids, and
   RFC 9113 section 8.7 retry disposition (`h2client`). The C API
   returns that disposition and the retry decision. OpenSSL
-  verification is on by default. An Elixir host is not included
-  (#110, #132).
+  verification is on by default (#110, #132).
 
 - HTTP/2 flow control and truncated bodies. The client tracks send
   and receive windows through `h2sem`, sends a connection and a

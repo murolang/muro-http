@@ -85,10 +85,10 @@ response when the client accepts it. `--gzip-min-bytes` (default
 a libdeflate level when the binary is built with libdeflate, and a
 zlib level otherwise. Details are in [docs/host.md](docs/host.md).
 
-The C client is `c/client.c`. It calls the same HTTP/1.1 and HTTP/2
-books as the servers, plus the client policy books (request shape,
-redirects, proxy, TLS names, and HTTP/2 retry disposition). See
-[docs/client.md](docs/client.md).
+The C client is `c/client.c`. `MuroHttp.Client` is the Elixir host.
+Both call the same HTTP/1.1 and HTTP/2 books as the servers, plus the
+client policy books (request shape, redirects, proxy, TLS names, and
+HTTP/2 retry disposition). See [docs/client.md](docs/client.md).
 
 `make` also builds `c/muro-httpd`, the challenge example (`GET /health`,
 `GET /feed`, `POST /posts`, `POST /posts/:id/like`, SQLite, JWT),
