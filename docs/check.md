@@ -84,6 +84,10 @@ It builds `c/test_rproxy` from `c/rproxy.o` and `c/shim.o` only,
 rejects an OS or allocator call in `c/generated/rproxy.c`, and
 checks the reverse-proxy tags with `muro_http_allocs() == 0`. See
 [reverse-proxy.md](reverse-proxy.md).
+It builds `c/test_h3` from `c/h3.o` and `c/shim.o` only,
+rejects an OS or allocator call in `c/generated/h3.c`, and
+checks the frame-header values with `muro_http_allocs() == 0`. See
+[http3.md](http3.md).
 Every server except the `-ref` ones links the default HTTP/1.1
 step: `c/step_book.c` over the generated slice. The `-ref` servers
 (`c/muro-hello-ref`, `c/muro-hello-ref-tls`) link the handwritten

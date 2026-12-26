@@ -60,6 +60,11 @@ be forwarded, which header names to drop, and which status an
 upstream failure becomes. The host does not link that object.
 `c/test_rproxy` links it with `c/shim.o` only. See
 [reverse-proxy.md](reverse-proxy.md).
+`h3.muro` emits `c/generated/h3.c` with prefix `h3_`.
+It decodes a QUIC variable-length integer and one HTTP/3 frame
+header. It is not an HTTP/3 endpoint. The host does not link that
+object. `c/test_h3` links it with `c/shim.o` only. See
+[http3.md](http3.md).
 `examples/adapter/mem.c` is the socket-free backend. The step
 calls the books. It does not replace them.
 `priv/muro/http/step.muro` is a checked slice of that step, emitted

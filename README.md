@@ -534,6 +534,7 @@ and the wait. The backend contract is
 | [docs/http-core.md](docs/http-core.md) | Request classifier, connection step, session stepper |
 | [docs/routing.md](docs/routing.md) | Router, middleware pipeline, query, form, and JSON request API |
 | [docs/http2.md](docs/http2.md) | HTTP/2 framing and stream-state book (RFC 9113) |
+| [docs/http3.md](docs/http3.md) | HTTP/3 frame-header book: QUIC integers and one frame header (RFC 9000, RFC 9114). Not an endpoint |
 | [docs/hpack.md](docs/hpack.md) | HPACK header compression book (RFC 7541) |
 | [docs/h2sem.md](docs/h2sem.md) | HTTP/2 flow-control windows and field-semantics book (RFC 9113) |
 | [docs/websocket.md](docs/websocket.md) | WebSocket framing, UTF-8, Close, and upgrade books (RFC 6455), and the C WebSocket host and echo server (`c/muro-ws-echo`) |
@@ -551,6 +552,7 @@ and the wait. The backend contract is
 ```
 priv/muro/http/     muro books
 priv/muro/http2/    HTTP/2 books: framing and stream states, HPACK, flow control and fields
+priv/muro/http3/    HTTP/3 frame header book
 c/muro_http.h       reusable C server API
 c/host.c            socket adapter
 c/step_book.c       default one-connection HTTP/1.1 step (over the generated slice)

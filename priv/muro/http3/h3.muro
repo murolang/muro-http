@@ -1,0 +1,271 @@
+-- HTTP/3 frame header (RFC 9114 section 7.1).
+--
+-- This book decodes a QUIC variable-length integer (RFC 9000
+-- section 16) and one HTTP/3 frame header: a variable-length type
+-- followed by a variable-length length. The top two bits of the
+-- first byte select a width of 1, 2, 4, or 8 bytes. The remaining
+-- bits are the value, in network byte order. A prefix that selects
+-- more bytes than the slice holds is rejected. The value and the
+-- number of bytes consumed are returned. Bytes after one integer,
+-- and bytes after the two integers of a frame header, stay put.
+-- Those bytes are a frame payload or the next header. The payload
+-- does not have to be present for the header to decode.
+--
+-- RFC 9000 section 16 accepts a longer encoding of a small value.
+-- The byte 0x25 and the bytes 0x40 0x25 are both 37. This book
+-- does the same. It does not interpret a frame type, and it does
+-- not check that a payload matches the length.
+--
+-- No socket, no TLS, no QPACK, and no request semantics. This is
+-- the frame-header layer only. It is not an HTTP/3 endpoint.
+-- `--backend c` emits c/generated/h3.c with c_prefix h3_.
+
+-- ok 0 rejected, 1 decoded. value is the integer. n is the width
+-- in bytes (0 when rejected).
+unboxed data Vi : Type where
+  vi : Π (+ ok : U64) → Π (+ value : U64) → Π (+ n : U64) → Vi
+
+-- ok 0 rejected, 1 decoded. ty and len are the header fields.
+-- n is the header width in bytes (0 when rejected).
+unboxed data Fh : Type where
+  fh : Π (+ ok : U64) → Π (+ ty : U64) → Π (+ len : U64) → Π (+ n : U64) → Fh
+
+-- Arithmetic goes through typed binders so a constructor field,
+-- which carries no width, is not an operand of addi. A shift
+-- amount is a Nat, and the C backend allocates that Nat, so the
+-- widths below are products.
+
+def isNil : run Π (+ n : U64) → WBool :=
+  λ (+ n : U64) → eqi n (toU64 0)
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def addw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → addi a b
+
+def subw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → subi a b
+
+def mulw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → muli a b
+
+def orw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → ori a b
+
+def andw : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → andi a b
+
+def quot : run Π (+ x : U64) → Π (+ k : U64) → U64 :=
+  λ (+ x : U64) → λ (+ k : U64) →
+    match (divi x k) motive (λ _ → U64)
+      | wsome q => q
+      | wnone => toU64 0
+
+def oct : run Π (+ s : Slice) → Π (+ i : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U64)
+      | wsome b => asU64 b
+      | wnone => toU64 0
+
+-- Top two bits: 0, 1, 2, or 3. That is the base-2 log of the width.
+def pfx : run Π (+ b : U64) → U64 :=
+  λ (+ b : U64) → quot b (toU64 64)
+
+def widthOf : run Π (+ p : U64) → U64 :=
+  λ (+ p : U64) →
+    match (same p (toU64 0)) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse =>
+          (match (same p (toU64 1)) motive (λ _ → U64)
+            | wtrue => toU64 2
+            | wfalse =>
+                (match (same p (toU64 2)) motive (λ _ → U64)
+                  | wtrue => toU64 4
+                  | wfalse => toU64 8))
+
+-- Bytes from i to the end. 0 when i is past the end, so a short
+-- slice is not a negative remainder.
+def remain : run Π (+ len : U64) → Π (+ i : U64) → U64 :=
+  λ (+ len : U64) → λ (+ i : U64) →
+    match (lti len i) motive (λ _ → U64)
+      | wtrue => toU64 0
+      | wfalse => subw len i
+
+def enough : run Π (+ len : U64) → Π (+ i : U64) → Π (+ n : U64) → WBool :=
+  λ (+ len : U64) → λ (+ i : U64) → λ (+ n : U64) →
+    lei n (remain len i)
+
+-- Low 6 bits of the first byte. The top two bits are the width.
+def low6 : run Π (+ b : U64) → U64 :=
+  λ (+ b : U64) → andw b (toU64 63)
+
+def be2 : run Π (+ a : U64) → Π (+ b : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) →
+    orw (mulw (low6 a) (toU64 256)) b
+
+def be4 : run Π (+ a : U64) → Π (+ b : U64) → Π (+ c : U64) → Π (+ d : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → λ (+ c : U64) → λ (+ d : U64) →
+    orw (mulw (low6 a) (toU64 16777216))
+      (orw (mulw b (toU64 65536))
+        (orw (mulw c (toU64 256)) d))
+
+-- 62 bits. The first byte keeps 6 of them. Each product fits in a
+-- U64: 63 * 2^56 is below 2^62, and the later bytes sit in the
+-- bits under that.
+def be8 : run Π (+ a : U64) → Π (+ b : U64) → Π (+ c : U64) → Π (+ d : U64) → Π (+ e : U64) → Π (+ f : U64) → Π (+ g : U64) → Π (+ h : U64) → U64 :=
+  λ (+ a : U64) → λ (+ b : U64) → λ (+ c : U64) → λ (+ d : U64) → λ (+ e : U64) → λ (+ f : U64) → λ (+ g : U64) → λ (+ h : U64) →
+    orw (mulw (low6 a) (toU64 72057594037927936))
+      (orw (mulw b (toU64 281474976710656))
+        (orw (mulw c (toU64 1099511627776))
+          (orw (mulw d (toU64 4294967296))
+            (orw (mulw e (toU64 16777216))
+              (orw (mulw f (toU64 65536))
+                (orw (mulw g (toU64 256)) h))))))
+
+def valAt : run Π (+ s : Slice) → Π (+ i : U64) → Π (+ p : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ i : U64) → λ (+ p : U64) →
+    match (same p (toU64 0)) motive (λ _ → U64)
+      | wtrue => low6 (oct s i)
+      | wfalse =>
+          (match (same p (toU64 1)) motive (λ _ → U64)
+            | wtrue => be2 (oct s i) (oct s (addw i (toU64 1)))
+            | wfalse =>
+                (match (same p (toU64 2)) motive (λ _ → U64)
+                  | wtrue =>
+                      be4 (oct s i) (oct s (addw i (toU64 1))) (oct s (addw i (toU64 2))) (oct s (addw i (toU64 3)))
+                  | wfalse =>
+                      be8 (oct s i) (oct s (addw i (toU64 1))) (oct s (addw i (toU64 2))) (oct s (addw i (toU64 3)))
+                        (oct s (addw i (toU64 4))) (oct s (addw i (toU64 5))) (oct s (addw i (toU64 6))) (oct s (addw i (toU64 7)))))
+
+-- One integer whose first byte is at i. ok is 0 when i is past
+-- the end or the selected width runs past the end. value and n
+-- are 0 in that case.
+def varintAt : run Π (+ s : Slice) → Π (+ i : U64) → Vi :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (lti i (sliceLen s)) motive (λ _ → Vi)
+      | wtrue =>
+          (match (enough (sliceLen s) i (widthOf (pfx (oct s i)))) motive (λ _ → Vi)
+            | wtrue => vi (toU64 1) (valAt s i (pfx (oct s i))) (widthOf (pfx (oct s i)))
+            | wfalse => vi (toU64 0) (toU64 0) (toU64 0))
+      | wfalse => vi (toU64 0) (toU64 0) (toU64 0)
+
+def varint : run Π (+ s : Slice) → Vi :=
+  λ (+ s : Slice) → varintAt s (toU64 0)
+
+def viOk : run Π (+ v : Vi) → U64 :=
+  λ (+ v : Vi) →
+    match v motive (λ _ → U64)
+      | vi ok value n => ok
+
+def viValue : run Π (+ v : Vi) → U64 :=
+  λ (+ v : Vi) →
+    match v motive (λ _ → U64)
+      | vi ok value n => value
+
+def viN : run Π (+ v : Vi) → U64 :=
+  λ (+ v : Vi) →
+    match v motive (λ _ → U64)
+      | vi ok value n => n
+
+-- Type, then length, from the start of s. A truncated type or a
+-- truncated length rejects the header. n is the sum of the two
+-- widths. The length is the payload size. It is not a demand that
+-- those payload bytes already be in s.
+def frameFrom : run Π (+ s : Slice) → Π (+ t : Vi) → Fh :=
+  λ (+ s : Slice) → λ (+ t : Vi) →
+    match t motive (λ _ → Fh)
+      | vi ok ty n =>
+          (match (isNil ok) motive (λ _ → Fh)
+            | wtrue => fh (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+            | wfalse =>
+                (match (varintAt s n) motive (λ _ → Fh)
+                  | vi ok2 len n2 =>
+                      (match (isNil ok2) motive (λ _ → Fh)
+                        | wtrue => fh (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+                        | wfalse => fh (toU64 1) ty len (addw n n2))))
+
+def frameHeader : run Π (+ s : Slice) → Fh :=
+  λ (+ s : Slice) → frameFrom s (varint s)
+
+def fhOk : run Π (+ h : Fh) → U64 :=
+  λ (+ h : Fh) →
+    match h motive (λ _ → U64)
+      | fh ok ty len n => ok
+
+def fhType : run Π (+ h : Fh) → U64 :=
+  λ (+ h : Fh) →
+    match h motive (λ _ → U64)
+      | fh ok ty len n => ty
+
+def fhLen : run Π (+ h : Fh) → U64 :=
+  λ (+ h : Fh) →
+    match h motive (λ _ → U64)
+      | fh ok ty len n => len
+
+def fhN : run Π (+ h : Fh) → U64 :=
+  λ (+ h : Fh) →
+    match h motive (λ _ → U64)
+      | fh ok ty len n => n
+
+-- RFC 9000 section 16 examples, one width each.
+
+def vi-1 : evidence {varint b"\x25" ≡ vi (toU64 1) (toU64 37) (toU64 1) : Vi} := refl
+
+def vi-2 : evidence {varint b"\x7b\xbd" ≡ vi (toU64 1) (toU64 15293) (toU64 2) : Vi} := refl
+
+def vi-4 : evidence {varint b"\x9d\x7f\x3e\x7d" ≡ vi (toU64 1) (toU64 494878333) (toU64 4) : Vi} := refl
+
+def vi-8 : evidence {varint b"\xc2\x19\x7c\x5e\xff\x14\xe8\x8c" ≡ vi (toU64 1) (toU64 151288809941952652) (toU64 8) : Vi} := refl
+
+-- The same 37 in two bytes. The prefix selects the width.
+def vi-2-of-37 : evidence {varint b"\x40\x25" ≡ vi (toU64 1) (toU64 37) (toU64 2) : Vi} := refl
+
+-- A byte after the integer is not consumed.
+def vi-1-rest : evidence {varint b"\x25\xff" ≡ vi (toU64 1) (toU64 37) (toU64 1) : Vi} := refl
+
+-- Usable-bit maxima: 6, 14, 30, and 62 bits.
+def vi-max-1 : evidence {varint b"\x3f" ≡ vi (toU64 1) (toU64 63) (toU64 1) : Vi} := refl
+
+def vi-max-2 : evidence {varint b"\x7f\xff" ≡ vi (toU64 1) (toU64 16383) (toU64 2) : Vi} := refl
+
+def vi-max-4 : evidence {varint b"\xbf\xff\xff\xff" ≡ vi (toU64 1) (toU64 1073741823) (toU64 4) : Vi} := refl
+
+def vi-max-8 : evidence {varint b"\xff\xff\xff\xff\xff\xff\xff\xff" ≡ vi (toU64 1) (toU64 4611686018427387903) (toU64 8) : Vi} := refl
+
+def vi-zero : evidence {varint b"\x00" ≡ vi (toU64 1) (toU64 0) (toU64 1) : Vi} := refl
+
+def vi-empty : evidence {varint b"" ≡ vi (toU64 0) (toU64 0) (toU64 0) : Vi} := refl
+
+-- One byte short of each multi-byte width.
+def vi-trunc-2 : evidence {varint b"\x7b" ≡ vi (toU64 0) (toU64 0) (toU64 0) : Vi} := refl
+
+def vi-trunc-4 : evidence {varint b"\x9d\x7f\x3e" ≡ vi (toU64 0) (toU64 0) (toU64 0) : Vi} := refl
+
+def vi-trunc-8 : evidence {varint b"\xc2\x19\x7c\x5e\xff\x14\xe8" ≡ vi (toU64 0) (toU64 0) (toU64 0) : Vi} := refl
+
+-- Short type and short length. The length is 4 and the payload is
+-- not in the slice. n is the header, not the payload.
+def fh-short : evidence {frameHeader b"\x00\x04" ≡ fh (toU64 1) (toU64 0) (toU64 4) (toU64 2) : Fh} := refl
+
+-- Payload bytes after a short header stay outside n.
+def fh-payload : evidence {frameHeader b"\x00\x04\x61\x62\x63\x64" ≡ fh (toU64 1) (toU64 0) (toU64 4) (toU64 2) : Fh} := refl
+
+def fh-zero : evidence {frameHeader b"\x00\x00" ≡ fh (toU64 1) (toU64 0) (toU64 0) (toU64 2) : Fh} := refl
+
+-- Type from the 1-byte example, length from the 2-byte example.
+def fh-rfc : evidence {frameHeader b"\x25\x7b\xbd" ≡ fh (toU64 1) (toU64 37) (toU64 15293) (toU64 3) : Fh} := refl
+
+-- 8-byte type, 1-byte length.
+def fh-long-type : evidence {frameHeader b"\xc2\x19\x7c\x5e\xff\x14\xe8\x8c\x00" ≡ fh (toU64 1) (toU64 151288809941952652) (toU64 0) (toU64 9) : Fh} := refl
+
+def fh-empty : evidence {frameHeader b"" ≡ fh (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Fh} := refl
+
+-- The type's 2-byte prefix has no second byte.
+def fh-trunc-type : evidence {frameHeader b"\x40" ≡ fh (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Fh} := refl
+
+-- Type 0 is one byte. The length's 2-byte prefix has no second byte.
+def fh-trunc-len : evidence {frameHeader b"\x00\x40" ≡ fh (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Fh} := refl
+
+-- A 2-byte type of 0, then no length byte.
+def fh-trunc-after-type : evidence {frameHeader b"\x40\x00" ≡ fh (toU64 0) (toU64 0) (toU64 0) (toU64 0) : Fh} := refl
