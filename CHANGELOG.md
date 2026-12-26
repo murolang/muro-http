@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- HTTP/3 frame header book. `priv/muro/http3/h3.muro`
+  (`h3_`, `MuroHttp.H3`) decodes a QUIC variable-length integer
+  (RFC 9000 section 16) and one HTTP/3 frame header (RFC 9114
+  section 7.1). A prefix that selects more bytes than the slice
+  holds is rejected. The book does not read a socket, speak TLS,
+  decode QPACK, or interpret a request. It is not an HTTP/3
+  endpoint, and the host is unchanged.
+
 - Reverse-proxy policy book. `priv/muro/http/rproxy.muro`
   (`rpx_`, `MuroHttp.Rproxy`) decides which accepted inbound
   request may be forwarded (`GET` and `HEAD`, origin-form or
