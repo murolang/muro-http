@@ -8,12 +8,17 @@
    globally by MURO_HTTP_WORKERS / --workers and per listener by
    MURO_HTTP_WORKERS_{H1,TLS,H2C,H2} / --workers-{h1,tls,h2c,h2}.
    Every route is registered on the router. No middleware is
-   registered. A request still enters muro_http_router_serve.
+   registered. A request that is not unary gRPC still enters
+   muro_http_router_serve. POST /benchmark.BenchmarkService/GetSum,
+   and any other path whose content type the gRPC book accepts, is
+   answered by that book before the router.
    GET /delay/{ms} defers its response with MuroHttpResponse.delay_ms,
    which the host honours on HTTP/1.1 only. */
 
 #include "json_arena.h"
 #include "static_serve.h"
+#include "grpc_reply.h"
+#include "grpc.h"
 #include "host_tls.h"
 #include "muro_http.h"
 
@@ -73,6 +78,19 @@ static unsigned g_sum_at;
 
 static char *g_spec;
 static size_t g_spec_cap;
+
+/* Reply frame and trailer bytes for unary GetSum. The HTTP/2 host
+   copies both into the stream before it returns to the poll loop,
+   and HTTP/1.1 copies the body into the response buffer the same
+   way, so one slot would do for that copy. HTTP/2 can still have
+   several responses in flight, and a handler that re-enters the
+   poll loop (a streamed body) can run another call before the outer
+   copy. The ring is the same bound as the sum text above and as the
+   host's maximum concurrent streams. Workers are processes, so it
+   is not shared across them. */
+static uint8_t g_grpc_body[SUM_SLOTS][16];
+static char g_grpc_trail[SUM_SLOTS][96];
+static unsigned g_grpc_at;
 
 typedef struct EchoSlot {
   uint8_t *buf;
@@ -146,6 +164,21 @@ static void usage(FILE *out) {
         "GET /pipeline, POST /echo, GET /json/{count}?m=, GET and HEAD\n"
         "/static/<name>, /spec, and /spec/headers. This is the binary an\n"
         "HttpArena entry runs.\n"
+        "\n"
+        "POST /benchmark.BenchmarkService/GetSum is unary gRPC.\n"
+        "application/grpc, or application/grpc+ and a subtype, with\n"
+        "te: trailers and one SumRequest frame, answers 200, a SumReply\n"
+        "frame of a+b (32-bit wrap), and on HTTP/2 a trailer block\n"
+        "grpc-status: 0. A gRPC content type on any other path uses\n"
+        "that book: an unknown path is grpc-status 12. GetSum with a\n"
+        "non-gRPC type is 415. A gRPC type with a method other than\n"
+        "POST is 405. A missing te is 400. On HTTP/2 a te other than\n"
+        "trailers is RST_STREAM PROTOCOL_ERROR before the book runs.\n"
+        "On HTTP/1.1 that value is 400. The 415, 405, and 400 answers\n"
+        "are plain HTTP. Other gRPC faults are HTTP 200 with an empty\n"
+        "body and a trailer block. HTTP/1.1 does not send that block.\n"
+        "The plaintext shared port and the prior-knowledge port answer\n"
+        "the call over h2c. The TLS h2 port answers it over HTTP/2.\n"
         "\n"
         "GET /delay/{ms} answers 200 with ms as text/plain after ms\n"
         "milliseconds. ms is decimal digits, at most 600000; /delay/0\n"
@@ -568,6 +601,25 @@ static int build_router(void) {
   return 0;
 }
 
+/* GetSum is always the gRPC book, so a non-gRPC type on that path
+   is 415 rather than the router's 404. Any other path whose
+   content type the book accepts is a gRPC call too. */
+static int grpc_request(const MuroHttpRequest *req) {
+  MuroHttpSlice ctype;
+  muro__slice path = muro__slice_of(req->path.p, req->path.n);
+  if (grpc_isGetSum(path)) return 1;
+  ctype.p = NULL;
+  ctype.n = 0;
+  muro_http_header_find(req, "content-type", &ctype);
+  return grpc_isGrpcType(muro__slice_of(ctype.p, ctype.n)) ? 1 : 0;
+}
+
+static int grpc_on(const MuroHttpRequest *req, MuroHttpResponse *resp) {
+  unsigned slot = g_grpc_at++ % SUM_SLOTS;
+  return grpc_reply_fill(req, resp, g_grpc_body[slot], sizeof g_grpc_body[slot], g_grpc_trail[slot],
+                         sizeof g_grpc_trail[slot]);
+}
+
 static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   (void)user;
   /* Absolute-form is already path and query. A target that still
@@ -575,6 +627,7 @@ static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user
      before this handler. */
   if (!req->target.p || req->target.n == 0 || req->target.p[0] != '/')
     return reply(resp, 400, "Bad Request", TEXT, "bad request\n");
+  if (grpc_request(req)) return grpc_on(req, resp);
   return muro_http_router_serve(req, resp, g_router);
 }
 

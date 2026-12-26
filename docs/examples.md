@@ -223,6 +223,20 @@ and a `POST` adds an integer body), `GET /pipeline`, `POST /echo`,
 `/baseline2` stays strict. 8080 stays a shared listener, so an
 HTTP/1.1 client on that port is unchanged.
 
+`POST /benchmark.BenchmarkService/GetSum` is unary gRPC, the same
+book and reply mapping as [the gRPC example](#the-grpc-example).
+`application/grpc` or `application/grpc+` with a subtype, `te:
+trailers`, and one `SumRequest` frame answer 200, a `SumReply` of
+`a+b` (32-bit wrap), and on HTTP/2 a trailer block `grpc-status:
+0`. A gRPC content type on any other path uses that book, so an
+unknown path is `grpc-status: 12`. GetSum with a non-gRPC type is
+HTTP 415. A gRPC type with a method other than POST is 405. A
+missing `te` is 400. On HTTP/2 a `te` other than `trailers` is
+`RST_STREAM` `PROTOCOL_ERROR` before the book runs. On HTTP/1.1
+that value is 400. HTTP/1.1 sends the status and body and does
+not send the trailer block. The call is served over h2c on 8080
+and 8082, and over TLS HTTP/2 on 8443.
+
 Flags are `--base-port` (N through N+3), `--port-h1`, `--port-tls`,
 `--port-h2c`, `--port-h2`, `--workers-h1`, `--workers-tls`,
 `--workers-h2c`, `--workers-h2`, `--cert`, `--key`, `--dataset`, and
@@ -649,6 +663,8 @@ drives both binaries.
 ## The gRPC example
 
 `examples/grpc/grpc.c` is the unary GetSum server (`c/muro-grpc`).
+`examples/grpc/grpc_reply.c` maps the book's verdict onto the
+response. `c/muro-arena` calls that same function.
 `POST /benchmark.BenchmarkService/GetSum` with `content-type:
 application/grpc` (or `application/grpc+` and a subtype) and
 `te: trailers` answers HTTP 200, one length-prefixed `SumReply`,

@@ -25,8 +25,9 @@ does not call the dispatcher.
 `grpc.muro` emits `c/generated/grpc.c` with prefix `grpc_`. It
 decides unary gRPC framing, the content-type and `te` checks, the
 status map, and the `SumRequest` and `SumReply` int32 codec. The
-host does not link that object. `examples/grpc/grpc.c` calls it
-and sets `MuroHttpResponse.trailers`. `c/host_h2.c` writes the
+host does not link that object. `examples/grpc/grpc_reply.c`
+calls it and sets `MuroHttpResponse.trailers`. `c/muro-grpc` and
+`c/muro-arena` both use that reply. `c/host_h2.c` writes the
 trailer `HEADERS` block. See [grpc.md](grpc.md).
 
 `h2.muro` also emits `clearOpen`: what a cleartext listener does
