@@ -541,16 +541,25 @@ c/muro-json-tls: c/json_tls.o c/json_arena.o c/host_tls.o $(HOST)
 c/muro-hello-tls: c/hello_tls.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
-# gRPC unary GetSum. The book is not linked into HOST. The example
-# and the arena entry call it, and host_h2 writes the trailer
-# HEADERS block.
+# gRPC unary calls. The book is not linked into HOST. The example
+# and the arena entry call it. GetSum lives in examples/grpc/getsum.c.
+# host_h2 writes the trailer HEADERS block.
 c/grpc.o: c/generated/grpc.c c/shim.h
 	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/grpc.c
 
 c/test_grpc: c/test_grpc.o c/grpc.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_grpc.o c/grpc.o c/shim.o
 
-c/grpc_reply.o: examples/grpc/grpc_reply.c examples/grpc/grpc_reply.h c/muro_http.h c/generated/grpc.h
+c/getsum.o: examples/grpc/getsum.c examples/grpc/getsum.h
+	$(CC) $(ALL_CFLAGS) -I examples/grpc -c -o $@ examples/grpc/getsum.c
+
+c/test_getsum.o: c/test_getsum.c examples/grpc/getsum.h c/generated/grpc.h
+	$(CC) $(ALL_CFLAGS) -I examples/grpc -c -o $@ c/test_getsum.c
+
+c/test_getsum: c/test_getsum.o c/getsum.o c/grpc.o c/shim.o
+	$(CC) $(LDFLAGS) -o $@ c/test_getsum.o c/getsum.o c/grpc.o c/shim.o
+
+c/grpc_reply.o: examples/grpc/grpc_reply.c examples/grpc/grpc_reply.h examples/grpc/getsum.h c/muro_http.h c/generated/grpc.h
 	$(CC) $(ALL_CFLAGS) -I examples/grpc -c -o $@ examples/grpc/grpc_reply.c
 
 c/grpc_main.o: examples/grpc/grpc.c examples/grpc/grpc_reply.h c/muro_http.h c/generated/grpc.h
@@ -559,14 +568,15 @@ c/grpc_main.o: examples/grpc/grpc.c examples/grpc/grpc_reply.h c/muro_http.h c/g
 c/grpc_tls.o: examples/grpc/grpc.c examples/grpc/grpc_reply.h c/host_tls.h c/muro_http.h c/generated/grpc.h
 	$(CC) $(ALL_CFLAGS) -I examples/grpc -DMURO_HTTP_TLS -c -o $@ examples/grpc/grpc.c
 
-c/muro-grpc: c/grpc_main.o c/grpc_reply.o c/grpc.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/grpc_main.o c/grpc_reply.o c/grpc.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
+c/muro-grpc: c/grpc_main.o c/grpc_reply.o c/getsum.o c/grpc.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/grpc_main.o c/grpc_reply.o c/getsum.o c/grpc.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
-c/muro-grpc-tls: c/grpc_tls.o c/grpc_reply.o c/grpc.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/grpc_tls.o c/grpc_reply.o c/grpc.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
+c/muro-grpc-tls: c/grpc_tls.o c/grpc_reply.o c/getsum.o c/grpc.o c/host_tls.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/grpc_tls.o c/grpc_reply.o c/getsum.o c/grpc.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
-c-grpc-check: c/test_grpc c/muro-grpc c/muro-grpc-tls
+c-grpc-check: c/test_grpc c/test_getsum c/muro-grpc c/muro-grpc-tls
 	./c/test_grpc
+	./c/test_getsum
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_grpc.py c/muro-grpc-tls c/muro-grpc
 
 c/muro-hello-ref-tls: c/hello_tls.o c/host_tls.o $(REF_HOST)
@@ -608,7 +618,7 @@ c/muro-static: c/static.o c/static_serve.o c/static_http.o c/static_cache.o $(HO
 c/muro-static-tls: c/static_tls.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/static_tls.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
-c/arena.o: examples/arena/arena.c examples/json/json_arena.h examples/static/static_serve.h examples/grpc/grpc_reply.h c/host_tls.h c/muro_http.h c/generated/grpc.h
+c/arena.o: examples/arena/arena.c examples/json/json_arena.h examples/static/static_serve.h examples/grpc/grpc_reply.h examples/grpc/getsum.h c/host_tls.h c/muro_http.h c/generated/grpc.h
 	$(CC) $(ALL_CFLAGS) -I examples/json -I examples/static -I examples/grpc -DMURO_HTTP_TLS -c -o $@ examples/arena/arena.c
 
 # Optional POST /json handler. This repository does not ship
@@ -623,8 +633,8 @@ else
 ARENA_JSON_POST :=
 endif
 
-c/muro-arena: c/arena.o $(ARENA_JSON_POST) c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/grpc_reply.o c/grpc.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/arena.o $(ARENA_JSON_POST) c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/grpc_reply.o c/grpc.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
+c/muro-arena: c/arena.o $(ARENA_JSON_POST) c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/grpc_reply.o c/getsum.o c/grpc.o c/host_tls.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/arena.o $(ARENA_JSON_POST) c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/grpc_reply.o c/getsum.o c/grpc.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-count-ref-tls: c/count_tls.o c/host_tls.o $(REF_HOST)
 	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
@@ -674,7 +684,7 @@ c-sanitize-security-audit:
 	$(MAKE) clean
 	$(MAKE) c-security-audit CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
-c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_response c/test_rproxy c/test_client c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/muro-arena c/muro-grpc c/muro-grpc-tls c/test_grpc c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_gzip c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/test_delay_host c/test_delay_host_ref c/test_router
+c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_response c/test_rproxy c/test_client c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/muro-arena c/muro-grpc c/muro-grpc-tls c/test_grpc c/test_getsum c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_gzip c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/test_delay_host c/test_delay_host_ref c/test_router
 	./c/test_classify
 	$(MAKE) c-response-check
 	if grep -nE "\\<(read|write|accept|accept4|kqueue|kevent|epoll_wait|epoll_ctl|poll|ppoll|fork|sendmsg|recvmsg|socket|connect|listen|bind|close|send|recv|clock_gettime|gmtime|gettimeofday|malloc|realloc|calloc)[[:space:]]*\\([^0-9]" c/generated/rproxy.c; then \
@@ -691,6 +701,7 @@ c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/tes
 	./c/test_h2sem
 	./c/test_h2_host
 	./c/test_grpc
+	./c/test_getsum
 	./c/test_conn
 	./c/test_scan_cache
 	./c/test_sess
@@ -764,7 +775,7 @@ c-gzip-libdeflate:
 clean:
 	rm -f c/muro-hello-book c/muro-hello-book-tls
 	rm -rf fuzz/obj
-	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_response c/test_rproxy c/test_client c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/muro-arena c/muro-grpc c/muro-grpc-tls c/test_grpc c/test_delay_host c/test_delay_host_ref c/test_router bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref fuzz/response_fuzz fuzz/hpack_client_fuzz
+	rm -f c/*.o c/*.d bench/loadgen.d c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/muro-static c/muro-static-tls c/test_classify c/test_response c/test_rproxy c/test_client c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_timer c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static c/test_static_cache c/test_pull_end c/test_pull_end_ref c/muro-arena c/muro-grpc c/muro-grpc-tls c/test_grpc c/test_getsum c/test_delay_host c/test_delay_host_ref c/test_router bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref fuzz/response_fuzz fuzz/hpack_client_fuzz
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects stay under fuzz/obj/, not c/,

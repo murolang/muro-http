@@ -683,6 +683,8 @@ def test_faults(port, sock_of, https):
         ("method", call_bytes(1, None, ctype=b"application/grpc", te=b"trailers", method=b"GET", https=https), 405, b"method\n", None, None, ["headers", "data"]),
         ("te", call_bytes(1, ARENA_REQ, te=None, https=https), 400, b"bad\n", None, None, ["headers", "data"]),
         ("path", call_bytes(1, ARENA_REQ, path=b"/nope", https=https), 200, b"", 12, b"unimplemented", ["headers", "trailers"]),
+        ("path-trunc", call_bytes(1, bytes([0, 0, 0, 0, 4, 0x08, 0x01]), path=b"/nope", https=https), 200, b"", 12, b"unimplemented", ["headers", "trailers"]),
+        ("path-flag", call_bytes(1, bytes([0x02, 0, 0, 0, 0]), path=b"/other.Service/Method", https=https), 200, b"", 12, b"unimplemented", ["headers", "trailers"]),
         ("compressed", call_bytes(1, bytes([0x01, 0, 0, 0, 0]), https=https), 200, b"", 12, b"compressed", ["headers", "trailers"]),
         ("bad-flag", call_bytes(1, bytes([0x02, 0, 0, 0, 0]), https=https), 200, b"", 13, b"bad-flag", ["headers", "trailers"]),
         ("trunc", call_bytes(1, bytes([0, 0, 0, 0, 4, 0x08, 0x01]), https=https), 200, b"", 13, b"truncated", ["headers", "trailers"]),

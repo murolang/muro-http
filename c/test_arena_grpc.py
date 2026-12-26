@@ -159,6 +159,8 @@ def test_faults(port, tls, https):
         ("get-bare-sum", test_grpc.call_bytes(1, None, ctype=None, te=None, method=b"GET", https=https), 415, b"unsupported\n", None, None),
         ("te", test_grpc.call_bytes(1, ARENA_REQ, te=None, https=https), 400, b"bad\n", None, None),
         ("path", test_grpc.call_bytes(1, ARENA_REQ, path=b"/nope", https=https), 200, b"", 12, b"unimplemented"),
+        ("path-trunc", test_grpc.call_bytes(1, bytes([0, 0, 0, 0, 4, 0x08, 0x01]), path=b"/nope", https=https), 200, b"", 12, b"unimplemented"),
+        ("path-flag", test_grpc.call_bytes(1, bytes([0x02, 0, 0, 0, 0]), path=b"/other.Service/Method", https=https), 200, b"", 12, b"unimplemented"),
         ("compressed", test_grpc.call_bytes(1, bytes([0x01, 0, 0, 0, 0]), https=https), 200, b"", 12, b"compressed"),
         ("bad-flag", test_grpc.call_bytes(1, bytes([0x02, 0, 0, 0, 0]), https=https), 200, b"", 13, b"bad-flag"),
         ("trunc", test_grpc.call_bytes(1, bytes([0, 0, 0, 0, 4, 0x08, 0x01]), https=https), 200, b"", 13, b"truncated"),

@@ -76,6 +76,7 @@ c/muro-arena
 c/muro-grpc
 c/muro-grpc-tls
 c/test_grpc
+c/test_getsum
 c/test_pull_end
 c/test_pull_end_ref
 c/test_delay_host

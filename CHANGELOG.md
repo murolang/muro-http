@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- General unary gRPC book. `priv/muro/grpc/grpc.muro` checks
+  `POST`, `application/grpc` and `application/grpc+`, `te: trailers`,
+  and the length-prefixed frame, and it frames a reply payload.
+  It does not name a service. `examples/grpc/getsum.c` matches
+  `POST /benchmark.BenchmarkService/GetSum` and codes `SumRequest`
+  and `SumReply`. `c/muro-grpc` and `c/muro-arena` call that codec.
+  Wire status codes are unchanged.
+
 - Reverse-proxy policy book. `priv/muro/http/rproxy.muro`
   (`rpx_`, `MuroHttp.Rproxy`) decides which accepted inbound
   request may be forwarded (`GET` and `HEAD`, origin-form or
@@ -68,8 +76,9 @@
 
 - Unary gRPC over HTTP/2. `priv/muro/grpc/grpc.muro` checks the
   length-prefixed frame, `application/grpc` and `application/grpc+`
-  content types, `te: trailers`, the status map, and the int32
-  codec for `SumRequest` and `SumReply`. `MuroHttpResponse.trailers`
+  content types, `te: trailers`, and the status map, and
+  `examples/grpc/getsum.c` codes the int32 `SumRequest` and
+  `SumReply`. `MuroHttpResponse.trailers`
   is a second HTTP/2 `HEADERS` block with `END_STREAM` after `DATA`.
   `examples/grpc` serves `POST /benchmark.BenchmarkService/GetSum`
   on cleartext prior-knowledge HTTP/2 and on TLS with ALPN `h2`
