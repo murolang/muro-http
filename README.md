@@ -133,7 +133,7 @@ the retry class.
 
 ### C servers
 
-`make` builds these servers:
+`make all` builds these servers:
 
 - `c/muro-hello`, the hello server in the quick start
 - `c/muro-httpd`, the challenge example (`GET /health`, `GET /feed`, `POST /posts`, `POST /posts/:id/like`, SQLite, JWT)
@@ -142,8 +142,8 @@ the retry class.
 - `c/muro-static`, which serves files under `/static/<name>`, and `c/muro-static-tls`
 - `c/muro-grpc`, unary GetSum over HTTP/2, and `c/muro-grpc-tls`
 
-`make c/muro-arena` builds the HttpArena binary. It is not part of
-the default `make` target. `make c-ws-check` builds `c/muro-ws-echo`,
+`make c/muro-arena` builds the HttpArena binary. It is not a
+prerequisite of `all`. `make c-ws-check` builds `c/muro-ws-echo`,
 the WebSocket echo server. The programs are documented in
 [docs/examples.md](docs/examples.md) and
 [docs/websocket.md](docs/websocket.md). HTTPS, worker flags, and gzip
@@ -182,8 +182,10 @@ the book default, and `timeout_ms` of `0` selects 5000.
 (`:method`, `:url`, optional `:headers` as `{name, value}` pairs,
 optional `:body`). It returns `{:ok, response}` when an HTTP response
 was read, including a 3xx that was not followed, and
-`{:error, response}` otherwise. `disposition` and `retry` are the
-`MuroHttp.H2Client` tags in both cases (RFC 9113 section 8.7). The
+`{:error, response}` otherwise. When the redirect limit stops the
+client after at least one follow, the 3xx it stopped on is
+`{:error, response}` too, not `{:ok, response}`. `disposition` and `retry`
+are the `MuroHttp.H2Client` tags in both cases (RFC 9113 section 8.7). The
 exchange does not read an idempotent flag. Pass `retry` to
 `retry_allowed?/2`.
 
@@ -392,8 +394,9 @@ runs h2spec, the default suite and then `--strict`, on both `-tls`
 servers (146/146 default, 147/147 strict) and on both plain hello
 servers (145/146 default, 146/147 strict). The cleartext miss is
 h2spec 3.5.2. The 24 December 2026 HttpArena h2spec 146/146 is the
-entry's TLS listener and its prior-knowledge-only listener (port
-8082 of `c/muro-arena`), not these shared cleartext hello servers.
+entry's TLS listener (port 8443 of `c/muro-arena`) and its
+prior-knowledge-only listener (port 8082), not these shared
+cleartext hello servers.
 It needs h2spec on `PATH`
 (or `H2SPEC`). The TLS runs also need the openssl CLI.
 Book type-checking,

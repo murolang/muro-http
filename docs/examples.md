@@ -203,7 +203,8 @@ statuses, the dataset path, and HTTP/1.1 over TLS.
 
 `c/muro-arena` is the one binary an HttpArena entry builds with
 `make c/muro-arena` and runs. The 24 December 2026 conformance
-scores and composite ranks for that entry are in the README. Each
+scores and composite ranks for that entry are in
+[HTTP Arena, 24 December 2026](../README.md#http-arena-24-december-2026). Each
 port is its own `muro_http_serve` process group.
 
 - 8080: plaintext HTTP/1.1 and HTTP/2 prior knowledge, gzip on
