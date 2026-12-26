@@ -166,9 +166,10 @@ runs `c/test_client` against
 host. It speaks HTTP/1.1 and HTTP/2. There is no extra binary. Call
 it from a Mix application that depends on `muro_http`.
 
-HTTP/1.1 does not send `Connection`. A response framed by
+HTTP/1.1 does not send `Connection`. A response fully framed by
 `Content-Length` or chunked encoding returns to a pool of at most 8
-idle connections when the peer did not ask to close. The pool key is
+idle connections when the response book's keep decision is keep.
+A close-delimited body is not reused. The pool key is
 scheme, host, and port, and a proxied request keeps the proxy in that
 key. The CA file and directory are part of the key. Cleartext stays
 HTTP/1.1 unless `http2_prior: true`, which writes the HTTP/2

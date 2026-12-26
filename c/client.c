@@ -377,6 +377,10 @@ static int wait_fd_fd(Io *io, int fd, int wr) {
 
 /* Idle HTTP/1.1 sockets. The key is scheme, host, port, the proxy
    authority when the request is proxied, and the CA file and directory.
+   Each string is length-prefixed, so a '|' inside a host or a path
+   cannot alias another tuple. A missing CA and an empty string are
+   different keys: the handshake loads default verify paths only when
+   both pointers are NULL. A key that does not fit is not pooled.
    Plain and TLS never share a socket, a redirect to another origin does
    not take this one, and a different trust store runs its own handshake.
    Newest is last. The oldest is dropped when the pool is full. */
@@ -458,18 +462,54 @@ static void fold_copy(char *d, size_t cap, const char *s) {
   d[i] = 0;
 }
 
+static int key_add_u(char *dst, size_t cap, size_t *n, unsigned long long v) {
+  int k;
+  if (*n >= cap) return -1;
+  k = snprintf(dst + *n, cap - *n, "%llu:", v);
+  if (k < 0 || (size_t)k >= cap - *n) return -1;
+  *n += (size_t)k;
+  return 0;
+}
+
+/* <len>:<bytes>: so the next field cannot be absorbed into this one. */
+static int key_add_mem(char *dst, size_t cap, size_t *n, const char *s, size_t len) {
+  int k;
+  if (*n >= cap) return -1;
+  k = snprintf(dst + *n, cap - *n, "%zu:", len);
+  if (k < 0 || (size_t)k >= cap - *n) return -1;
+  *n += (size_t)k;
+  if (cap - *n < 2 || len > cap - *n - 2) return -1;
+  if (len) memcpy(dst + *n, s, len);
+  *n += len;
+  dst[(*n)++] = ':';
+  dst[*n] = 0;
+  return 0;
+}
+
+/* Presence bit, then the bytes. NULL is absent. "" is present and empty. */
+static int key_add_opt(char *dst, size_t cap, size_t *n, const char *s) {
+  if (key_add_u(dst, cap, n, s ? 1ull : 0ull) < 0) return -1;
+  return key_add_mem(dst, cap, n, s ? s : "", s ? strlen(s) : 0);
+}
+
 static int pool_key(char *dst, size_t cap, uint64_t sch, const char *host, uint64_t port,
                     const char *phost, uint64_t pport, int proxied, const char *ca_file,
                     const char *ca_path) {
   char h[512], p[512];
-  int n;
+  size_t n = 0;
   fold_copy(h, sizeof h, host);
   fold_copy(p, sizeof p, proxied ? phost : "");
-  if (!ca_file) ca_file = "";
-  if (!ca_path) ca_path = "";
-  n = snprintf(dst, cap, "%llu|%s|%llu|%s|%llu|%s|%s", (unsigned long long)sch, h,
-               (unsigned long long)port, p, proxied ? (unsigned long long)pport : 0ull, ca_file, ca_path);
-  return (n < 0 || (size_t)n >= cap) ? -1 : 0;
+  if (cap == 0) return -1;
+  dst[0] = 0;
+  if (key_add_u(dst, cap, &n, sch) < 0) return -1;
+  if (key_add_mem(dst, cap, &n, h, strlen(h)) < 0) return -1;
+  if (key_add_u(dst, cap, &n, port) < 0) return -1;
+  if (key_add_u(dst, cap, &n, proxied ? 1ull : 0ull) < 0) return -1;
+  if (key_add_mem(dst, cap, &n, p, strlen(p)) < 0) return -1;
+  if (key_add_u(dst, cap, &n, proxied ? pport : 0ull) < 0) return -1;
+  if (key_add_opt(dst, cap, &n, ca_file) < 0) return -1;
+  if (key_add_opt(dst, cap, &n, ca_path) < 0) return -1;
+  return 0;
 }
 
 /* 1 when io now owns a live idle socket for key. Stale slots are closed

@@ -423,6 +423,7 @@ defmodule MuroHttp.Client do
           {result, conn} =
             exchange_on(
               conn,
+              from_pool,
               cfg,
               resp,
               route,
@@ -573,6 +574,7 @@ defmodule MuroHttp.Client do
 
   defp exchange_on(
          conn,
+         from_pool,
          cfg,
          resp,
          route,
@@ -586,7 +588,16 @@ defmodule MuroHttp.Client do
          headers,
          body
        ) do
-    case maybe_connect_tunnel(conn, route, host, v6, port) do
+    # A socket checked out of the pool already finished CONNECT and TLS.
+    # A retry after that socket fails opens a fresh one and runs both.
+    tunnel =
+      if from_pool do
+        {:ok, conn}
+      else
+        maybe_connect_tunnel(conn, route, host, v6, port)
+      end
+
+    case tunnel do
       {:error, resp} ->
         {{:error, resp}, conn}
 

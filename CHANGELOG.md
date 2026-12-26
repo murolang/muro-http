@@ -10,10 +10,13 @@
   so plain and TLS sockets stay apart and a redirect to another
   origin does not reuse the previous socket. The CA file and CA
   directory are part of the key, so a different trust store does not
-  reuse a socket. An idle socket the peer
-  has closed is dropped and the request opens a new one. A
-  close-delimited body, `Connection: close`, a protocol error, or a
-  failed read is not reused. HTTP/2 connections are not pooled (#142).
+  reuse a socket. In C, a missing CA and an empty CA string are
+  different keys, and each field is length-prefixed so a separator
+  inside a host or a path cannot alias another endpoint. An idle
+  socket the peer has closed is dropped and the request opens a new
+  one. A close-delimited body, `Connection: close`, a protocol error,
+  or a failed read is not reused. HTTP/2 connections are not pooled
+  (#142).
 
 - Elixir client host. `MuroHttp.Client` speaks HTTP/1.1 and HTTP/2
   on `:gen_tcp` and `:ssl`, driven by the emitted client books.

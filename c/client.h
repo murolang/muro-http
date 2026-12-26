@@ -82,7 +82,8 @@ void muro_client_config_init(MuroClientConfig *cfg);
 /* Idle HTTP/1.1 connections the host may reuse. An http socket and an
    https socket do not share a slot. A proxied connection is keyed with
    its proxy as well as the origin. The CA file and CA directory are
-   part of the key, so a different trust store does not reuse a socket. */
+   part of the key, so a different trust store does not reuse a socket.
+   A missing CA and an empty string do not share a socket. */
 #define MURO_CLIENT_POOL_MAX 8
 
 /* 0 when an HTTP response was read (any status). A transport or policy

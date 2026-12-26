@@ -57,7 +57,10 @@ The pool key is the origin scheme, host, and port, plus the proxy
 authority when the request uses a proxy, and the CA file and CA
 directory. An `http` socket and an `https` socket do not share a
 slot. A different trust store does not share a socket either, so
-that request still runs its own handshake. The host keeps at most 8 idle
+that request still runs its own handshake. In the C host a missing
+CA and an empty string are different keys, because the handshake
+loads the default verify paths only when both pointers are missing.
+The host keeps at most 8 idle
 connections and drops the oldest when the pool is full. Before reuse
 it checks that the peer has not already closed the idle socket or
 sent unexpected bytes. A stale socket is discarded. The request opens
@@ -234,8 +237,10 @@ fuzzer.
 `MuroHttp.Client` owns the socket while a request is in flight
 (`active: false`). After a reusable HTTP/1.1 response the socket
 moves to `MuroHttp.Client.Pool` until the next request for that
-origin. The pool key matches the C host: scheme, host, port, the
-proxy authority when a proxy is used, and the CA file and directory.
+origin. The pool key is scheme, host, port, the proxy authority when
+a proxy is used, and the CA file and directory. An empty CA string
+is the same as a missing one on this host, because both use the
+default CA store. The C host keeps those two apart.
 The host keeps at most 8 idle sockets. The process calls
 `MuroHttp.Creq`, `MuroHttp.Url`, `MuroHttp.Redir`,
 `MuroHttp.Altsvc`, `MuroHttp.Proxy`, `MuroHttp.TlsAuth`,
