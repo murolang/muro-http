@@ -11,13 +11,14 @@
    registered. A request that is not unary gRPC still enters
    muro_http_router_serve. POST /benchmark.BenchmarkService/GetSum,
    and any other path whose content type the gRPC book accepts, is
-   answered by that book before the router.
+   answered by the gRPC example before the router.
    GET /delay/{ms} defers its response with MuroHttpResponse.delay_ms,
    which the host honours on HTTP/1.1 only. */
 
 #include "json_arena.h"
 #include "static_serve.h"
 #include "grpc_reply.h"
+#include "getsum.h"
 #include "grpc.h"
 #include "host_tls.h"
 #include "muro_http.h"
@@ -170,7 +171,7 @@ static void usage(FILE *out) {
         "te: trailers and one SumRequest frame, answers 200, a SumReply\n"
         "frame of a+b (32-bit wrap), and on HTTP/2 a trailer block\n"
         "grpc-status: 0. A gRPC content type on any other path uses\n"
-        "that book: an unknown path is grpc-status 12. GetSum with a\n"
+        "that example: an unknown path is grpc-status 12. GetSum with a\n"
         "non-gRPC type is 415. A gRPC type with a method other than\n"
         "POST is 405. A missing te is 400. On HTTP/2 a te other than\n"
         "trailers is RST_STREAM PROTOCOL_ERROR before the book runs.\n"
@@ -601,13 +602,12 @@ static int build_router(void) {
   return 0;
 }
 
-/* GetSum is always the gRPC book, so a non-gRPC type on that path
-   is 415 rather than the router's 404. Any other path whose
+/* GetSum is always the gRPC example, so a non-gRPC type on that
+   path is 415 rather than the router's 404. Any other path whose
    content type the book accepts is a gRPC call too. */
 static int grpc_request(const MuroHttpRequest *req) {
   MuroHttpSlice ctype;
-  muro__slice path = muro__slice_of(req->path.p, req->path.n);
-  if (grpc_isGetSum(path)) return 1;
+  if (getsum_path(req->path.p, req->path.n)) return 1;
   ctype.p = NULL;
   ctype.n = 0;
   muro_http_header_find(req, "content-type", &ctype);
