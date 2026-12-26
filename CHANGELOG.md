@@ -8,7 +8,7 @@
   answer with the `SumReply` frame and a `grpc-status` trailer
   block. A gRPC content type on any other path uses that book.
   GetSum with a non-gRPC type is HTTP 415. HTTP/1.1 sends the
-  status and body and does not send the trailer block.
+  status and body and does not send the trailer block (#143).
 
 - HTTP/1.1 client keep-alive. The C and Elixir hosts no longer send
   `Connection: close`. A response framed by `Content-Length` or
