@@ -58,7 +58,11 @@ content type, `te`, trailers, and the int32 codec, including a
 negative value. `c/test_grpc.py` sends the same calls over
 cleartext prior-knowledge HTTP/2 and over TLS with ALPN `h2`.
 It is part of `make c-check` and `make c-sanitize`. See
-[grpc.md](grpc.md).
+[grpc.md](grpc.md). `c/test_arena_grpc.py` drives the same call
+on `c/muro-arena` (h2c on the shared and prior-knowledge ports,
+TLS HTTP/2, HTTP/1.1 without trailers, and the other arena
+routes on the same connections). `make c-check` runs it after
+`c/test_arena.py`.
 
 `make c-h2sem-check` builds and runs `c/test_h2sem` on
 `c/generated/h2sem.c`, the emit of `priv/muro/http2/h2sem.muro`. It

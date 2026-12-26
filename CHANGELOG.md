@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Arena unary gRPC. `c/muro-arena` serves
+  `POST /benchmark.BenchmarkService/GetSum` with the same book as
+  `c/muro-grpc`. Cleartext prior-knowledge HTTP/2 and TLS HTTP/2
+  answer with the `SumReply` frame and a `grpc-status` trailer
+  block. A gRPC content type on any other path uses that book.
+  GetSum with a non-gRPC type is HTTP 415. HTTP/1.1 sends the
+  status and body and does not send the trailer block.
+
 - HTTP/1.1 client keep-alive. The C and Elixir hosts no longer send
   `Connection: close`. A response framed by `Content-Length` or
   chunked encoding returns to a pool of at most 8 idle connections

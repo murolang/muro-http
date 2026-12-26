@@ -63,3 +63,41 @@ The TLS binary offers ALPN `h2` when a certificate is set. The
 default connection cap is 4096. `--max-connections` overrides it.
 `make c-grpc-check` runs the book driver and the wire tests, and
 `make c-check` runs them too.
+
+## Arena entry
+
+`c/muro-arena` answers the same GetSum call. The reply mapping
+lives in `examples/grpc/grpc_reply.c`, which both binaries call.
+A request is a gRPC call when the path is
+`/benchmark.BenchmarkService/GetSum`, or when the content type is
+one this book accepts. Every other request stays on the arena
+router, so `/baseline11`, `/echo`, and the other routes are
+unchanged.
+
+GetSum is always that book. A non-gRPC content type on that path
+is HTTP 415 with body `unsupported\n`, not the router's 404. A
+gRPC content type on any other path is the book as well: with
+`POST` and `te: trailers`, an unknown path is HTTP 200 and
+`grpc-status: 12`. A gRPC type with a method other than `POST` is
+405. A missing `te` is 400. On HTTP/2 a `te` value other than
+`trailers` is rejected by the HTTP/2 field check before this book
+runs, as `RST_STREAM` `PROTOCOL_ERROR`. On HTTP/1.1 that value
+reaches the book and is 400.
+
+The unary profiles use HTTP/2. The shared plaintext port and the
+prior-knowledge port answer over h2c. The TLS port answers when
+ALPN selects `h2`. HTTP/1.1 does not send
+`MuroHttpResponse.trailers`. On that protocol the status,
+`content-type`, and body are still written, and `grpc-status` is
+not on the wire. A successful body is the `SumReply` frame. A
+gRPC fault body is empty.
+
+The reply frame and the trailer bytes are a 256-slot ring in the
+arena process, one slot per call. The host copies those bytes
+into the stream before it runs the next handler, so one slot
+would do for that copy. A streamed body can re-enter the poll
+loop and run another call before the outer copy, and HTTP/2 can
+have that many streams in flight. Workers are processes, so the
+ring is not shared. The standalone example keeps one static
+buffer per process: its handler does not re-enter, and the host
+copies before the next call.

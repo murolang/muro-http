@@ -532,24 +532,28 @@ c/muro-hello-tls: c/hello_tls.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 # gRPC unary GetSum. The book is not linked into HOST. The example
-# calls it, and host_h2 writes the trailer HEADERS block.
+# and the arena entry call it, and host_h2 writes the trailer
+# HEADERS block.
 c/grpc.o: c/generated/grpc.c c/shim.h
 	$(CC) $(ALL_CFLAGS) -c -o $@ c/generated/grpc.c
 
 c/test_grpc: c/test_grpc.o c/grpc.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_grpc.o c/grpc.o c/shim.o
 
-c/grpc_main.o: examples/grpc/grpc.c c/muro_http.h c/generated/grpc.h
-	$(CC) $(ALL_CFLAGS) -c -o $@ examples/grpc/grpc.c
+c/grpc_reply.o: examples/grpc/grpc_reply.c examples/grpc/grpc_reply.h c/muro_http.h c/generated/grpc.h
+	$(CC) $(ALL_CFLAGS) -I examples/grpc -c -o $@ examples/grpc/grpc_reply.c
 
-c/grpc_tls.o: examples/grpc/grpc.c c/host_tls.h c/muro_http.h c/generated/grpc.h
-	$(CC) $(ALL_CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/grpc/grpc.c
+c/grpc_main.o: examples/grpc/grpc.c examples/grpc/grpc_reply.h c/muro_http.h c/generated/grpc.h
+	$(CC) $(ALL_CFLAGS) -I examples/grpc -c -o $@ examples/grpc/grpc.c
 
-c/muro-grpc: c/grpc_main.o c/grpc.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/grpc_main.o c/grpc.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
+c/grpc_tls.o: examples/grpc/grpc.c examples/grpc/grpc_reply.h c/host_tls.h c/muro_http.h c/generated/grpc.h
+	$(CC) $(ALL_CFLAGS) -I examples/grpc -DMURO_HTTP_TLS -c -o $@ examples/grpc/grpc.c
 
-c/muro-grpc-tls: c/grpc_tls.o c/grpc.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/grpc_tls.o c/grpc.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
+c/muro-grpc: c/grpc_main.o c/grpc_reply.o c/grpc.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/grpc_main.o c/grpc_reply.o c/grpc.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
+
+c/muro-grpc-tls: c/grpc_tls.o c/grpc_reply.o c/grpc.o c/host_tls.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/grpc_tls.o c/grpc_reply.o c/grpc.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c-grpc-check: c/test_grpc c/muro-grpc c/muro-grpc-tls
 	./c/test_grpc
@@ -594,8 +598,8 @@ c/muro-static: c/static.o c/static_serve.o c/static_http.o c/static_cache.o $(HO
 c/muro-static-tls: c/static_tls.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/static_tls.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
-c/arena.o: examples/arena/arena.c examples/json/json_arena.h examples/static/static_serve.h c/host_tls.h c/muro_http.h
-	$(CC) $(ALL_CFLAGS) -I examples/json -I examples/static -DMURO_HTTP_TLS -c -o $@ examples/arena/arena.c
+c/arena.o: examples/arena/arena.c examples/json/json_arena.h examples/static/static_serve.h examples/grpc/grpc_reply.h c/host_tls.h c/muro_http.h c/generated/grpc.h
+	$(CC) $(ALL_CFLAGS) -I examples/json -I examples/static -I examples/grpc -DMURO_HTTP_TLS -c -o $@ examples/arena/arena.c
 
 # Optional POST /json handler. This repository does not ship
 # examples/json/json_post.c. An HttpArena entry copies it in before
@@ -609,8 +613,8 @@ else
 ARENA_JSON_POST :=
 endif
 
-c/muro-arena: c/arena.o $(ARENA_JSON_POST) c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/arena.o $(ARENA_JSON_POST) c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
+c/muro-arena: c/arena.o $(ARENA_JSON_POST) c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/grpc_reply.o c/grpc.o c/host_tls.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/arena.o $(ARENA_JSON_POST) c/json_arena.o c/static_serve.o c/static_http.o c/static_cache.o c/grpc_reply.o c/grpc.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
 
 c/muro-count-ref-tls: c/count_tls.o c/host_tls.o $(REF_HOST)
 	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS) $(LIBDEFLATE_LIBS)
@@ -716,6 +720,7 @@ c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/tes
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_json_arena.py c/muro-json c/muro-json-tls examples/json/dataset.json
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_ws_host.py c/muro-json c/muro-hello examples/json/dataset.json
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_arena.py c/muro-arena examples/json/dataset.json
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_arena_grpc.py c/muro-arena examples/json/dataset.json
 	sh c/test_h2c_curl.sh c/muro-json examples/json/dataset.json
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_delay.py c/muro-json examples/json/dataset.json
 	$(MAKE) c-ws-check

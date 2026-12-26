@@ -142,8 +142,9 @@ the retry class.
 - `c/muro-static`, which serves files under `/static/<name>`, and `c/muro-static-tls`
 - `c/muro-grpc`, unary GetSum over HTTP/2, and `c/muro-grpc-tls`
 
-`make c/muro-arena` builds the HttpArena binary. It is not a
-prerequisite of `all`. `make c-ws-check` builds `c/muro-ws-echo`,
+`make c/muro-arena` builds the HttpArena binary, including unary
+GetSum on the HTTP/2 listeners. It is not a prerequisite of `all`.
+`make c-ws-check` builds `c/muro-ws-echo`,
 the WebSocket echo server. The programs are documented in
 [docs/examples.md](docs/examples.md) and
 [docs/websocket.md](docs/websocket.md). HTTPS, worker flags, and gzip
