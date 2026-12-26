@@ -13,7 +13,7 @@
   reuse a socket. An idle socket the peer
   has closed is dropped and the request opens a new one. A
   close-delimited body, `Connection: close`, a protocol error, or a
-  failed read is not reused. HTTP/2 connections are not pooled.
+  failed read is not reused. HTTP/2 connections are not pooled (#142).
 
 - Elixir client host. `MuroHttp.Client` speaks HTTP/1.1 and HTTP/2
   on `:gen_tcp` and `:ssl`, driven by the emitted client books.
