@@ -220,7 +220,9 @@ socket error onto a retry class.
 selects the book default, and `timeout_ms` `0` selects 5000.
 `exchange/2` returns `{:ok, response}` when an HTTP response was
 read, including a 3xx that was not followed. Any other result is
-`{:error, response}`. `disposition` and `retry` are the `h2client`
+`{:error, response}`, including the 3xx returned when the redirect
+limit stops the client after at least one follow. `disposition` and
+`retry` are the `h2client`
 tags in both cases. `retry_allowed?/2` calls `retryAllows`. The
 exchange does not read the caller idempotent flag.
 
