@@ -42,9 +42,35 @@ obs-text. A caller-supplied `Host`, `Content-Length`,
 emit a second copy of a framing header. A body is framed with
 `Content-Length`. The digits come from `clWidth` and `clDigit`.
 
-The host writes `Connection: close` and uses one connection per
-response. `response.muro` selects the body: `Content-Length`,
-chunked, close-delimited, or no body for HEAD, 1xx, 204, and 304.
+The host does not send `Connection`. A caller-supplied `Connection`
+header is rejected by `creq.muro`, so keep-alive is a host decision.
+HTTP/1.1 persistence is the default. `response.muro` selects the
+body: `Content-Length`, chunked, close-delimited, or no body for
+HEAD, 1xx, 204, and 304. It also decides whether the socket may be
+reused (`headKeep`). A response fully framed by `Content-Length` or
+chunked encoding is returned to the idle pool when that decision is
+keep. A close-delimited body, `Connection: close`, status 101, a 2xx
+to CONNECT, a protocol error, or a truncated or failed read is not
+reused. The host closes that socket.
+
+The pool key is the origin scheme, host, and port, plus the proxy
+authority when the request uses a proxy, and the CA file and CA
+directory. An `http` socket and an `https` socket do not share a
+slot. A different trust store does not share a socket either, so
+that request still runs its own handshake. In the C host a missing
+CA and an empty string are different keys, because the handshake
+loads the default verify paths only when both pointers are missing.
+The host keeps at most 8 idle
+connections and drops the oldest when the pool is full. Before reuse
+it checks that the peer has not already closed the idle socket or
+sent unexpected bytes. A stale socket is discarded. The request opens
+a new connection, so one stale idle socket does not fail the request
+when that connection succeeds. A redirect to a different origin uses
+that origin's socket. Cleartext `http2_prior` does not take or return
+a pooled HTTP/1.1 socket. HTTP/2 connections are not pooled.
+`muro_client_pool_flush` drops idle sockets. A request in progress
+is not affected.
+
 Informational 1xx responses other than 101 are discarded and the
 next head is read. Line and header caps are the response book
 defaults (8192 and 16384). The host stops a body at 8 MiB. A socket
@@ -208,13 +234,20 @@ fuzzer.
 
 ## Elixir host
 
-`MuroHttp.Client` owns one socket for the exchange (`active: false`)
-and calls `MuroHttp.Creq`, `MuroHttp.Url`, `MuroHttp.Redir`,
+`MuroHttp.Client` owns the socket while a request is in flight
+(`active: false`). After a reusable HTTP/1.1 response the socket
+moves to `MuroHttp.Client.Pool` until the next request for that
+origin. The pool key is scheme, host, port, the proxy authority when
+a proxy is used, and the CA file and directory. An empty CA string
+is the same as a missing one on this host, because both use the
+default CA store. The C host keeps those two apart.
+The host keeps at most 8 idle sockets. The process calls
+`MuroHttp.Creq`, `MuroHttp.Url`, `MuroHttp.Redir`,
 `MuroHttp.Altsvc`, `MuroHttp.Proxy`, `MuroHttp.TlsAuth`,
 `MuroHttp.H2Client`, `MuroHttp.Response`, `MuroHttp.H2`,
 `MuroHttp.Hpack`, and `MuroHttp.H2sem`. Certificate bytes go through
 `TlsAuth` for the name decision. The process does not map a raw
-socket error onto a retry class.
+socket error onto a retry class. HTTP/2 connections are not pooled.
 
 `config/1` matches `muro_client_config_init`: `max_redirects` `-1`
 selects the book default, and `timeout_ms` `0` selects 5000.

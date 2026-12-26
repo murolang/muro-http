@@ -14,6 +14,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -24,6 +25,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1198,6 +1200,775 @@ static void h2_peer_tests(void) {
   }
 }
 
+enum { PK_KEEP = 1, PK_CLOSE = 2, PK_DELIM = 3, PK_HOLD = 4, PK_MIRROR = 5 };
+
+typedef struct {
+  pid_t pid;
+  int port;
+  int ev;
+  int cmd;
+  int acc, closed, bad, idle, dropped, plain;
+} PSrv;
+
+static void ev_byte(int fd, char b) {
+  ssize_t w;
+  if (fd < 0) return;
+  do {
+    w = write(fd, &b, 1);
+  } while (w < 0 && errno == EINTR);
+}
+
+static int hdr_closes(const char *req) {
+  return strstr(req, "Connection: close") != NULL || strstr(req, "connection: close") != NULL;
+}
+
+static int pool_read(int fd, char *buf, size_t cap, size_t *outn) {
+  size_t n = 0;
+  struct timeval tv;
+  tv.tv_sec = 30;
+  tv.tv_usec = 0;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  while (n + 1 < cap) {
+    char *end;
+    ssize_t r = recv(fd, buf + n, cap - 1 - n, 0);
+    long cl = -1;
+    size_t head;
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    n += (size_t)r;
+    buf[n] = 0;
+    end = strstr(buf, "\r\n\r\n");
+    if (!end) continue;
+    head = (size_t)(end - buf) + 4;
+    if (strstr(buf, "Content-Length:")) {
+      const char *p = strstr(buf, "Content-Length:");
+      if (p) cl = strtol(p + 15, NULL, 10);
+    }
+    if (cl < 0 || n >= head + (size_t)cl || n + 1 >= cap) break;
+  }
+  buf[n] = 0;
+  *outn = n;
+  return n ? 0 : -1;
+}
+
+static void reply_keep(int fd, const char *status, const char *extra, const char *body) {
+  char hdr[1024];
+  size_t bl = body ? strlen(body) : 0;
+  int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 %s\r\n%sContent-Length: %zu\r\n\r\n", status, extra ? extra : "",
+                   bl);
+  if (n > 0) sendn(fd, hdr, (size_t)n);
+  if (bl) sendn(fd, body, bl);
+}
+
+static void close_except(int a, int b, int c, int d) {
+  int fd, max = (int)sysconf(_SC_OPEN_MAX);
+  if (max < 32 || max > 4096) max = 4096;
+  for (fd = 3; fd < max; fd++) {
+    if (fd == a || fd == b || fd == c || fd == d) continue;
+    close(fd);
+  }
+}
+
+static void serve_pool_conn(int c, int mode, int self, const char *loc, int ev, int cmd) {
+  char req[8192];
+  size_t n = 0;
+  if (mode == PK_HOLD) {
+    if (pool_read(c, req, sizeof req, &n) < 0) {
+      ev_byte(ev, 'C');
+      close(c);
+      return;
+    }
+    if (hdr_closes(req)) ev_byte(ev, 'X');
+    reply_keep(c, "200 OK", "", "held");
+    ev_byte(ev, 'I');
+    {
+      char b = 0;
+      while (read(cmd, &b, 1) < 0 && errno == EINTR) {
+      }
+    }
+    {
+      struct linger lg;
+      lg.l_onoff = 1;
+      lg.l_linger = 0;
+      setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    }
+    close(c);
+    ev_byte(ev, 'D');
+    return;
+  }
+  for (;;) {
+    const char *body;
+    n = 0;
+    if (pool_read(c, req, sizeof req, &n) < 0) {
+      ev_byte(ev, 'C');
+      close(c);
+      return;
+    }
+    if (hdr_closes(req)) ev_byte(ev, 'X');
+    if (mode == PK_MIRROR) {
+      if (strncmp(req, "GET http://", 11) != 0) ev_byte(ev, 'O');
+      reply_keep(c, "200 OK", "", "via-proxy\n");
+      continue;
+    }
+    if (mode == PK_CLOSE) {
+      send_str(c, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbye");
+      close(c);
+      return;
+    }
+    if (mode == PK_DELIM) {
+      send_str(c, "HTTP/1.1 200 OK\r\n\r\nbye");
+      close(c);
+      return;
+    }
+    if (strstr(req, " /chunk ")) {
+      send_str(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+      continue;
+    }
+    if (strstr(req, " /page ")) {
+      char extra[160];
+      snprintf(extra, sizeof extra, "Location: http://127.0.0.1:%d/next\r\n", self);
+      reply_keep(c, "302 Found", extra, "");
+      continue;
+    }
+    if (strstr(req, " /next ")) {
+      reply_keep(c, "200 OK", "", "landed");
+      continue;
+    }
+    if (strstr(req, " /go ") && loc) {
+      char extra[320];
+      snprintf(extra, sizeof extra, "Location: %s\r\n", loc);
+      reply_keep(c, "302 Found", extra, "");
+      continue;
+    }
+    body = "here";
+    if (strstr(req, " /one ")) body = "one";
+    else if (strstr(req, " /two ")) body = "two";
+    else if (!strstr(req, " /plain ")) body = "no";
+    reply_keep(c, body[0] == 'n' && body[1] == 'o' && body[2] == 0 ? "404 Not Found" : "200 OK", "", body);
+  }
+}
+
+static void note_byte(PSrv *s, char b) {
+  if (b == 'A') s->acc++;
+  else if (b == 'C') s->closed++;
+  else if (b == 'X') s->bad++;
+  else if (b == 'I') s->idle++;
+  else if (b == 'D') s->dropped++;
+  else if (b == 'O') s->plain++;
+}
+
+static void collect(PSrv *s, int ms) {
+  struct pollfd p;
+  char buf[128];
+  if (!s || s->ev < 0) return;
+  p.fd = s->ev;
+  p.events = POLLIN;
+  if (poll(&p, 1, ms) <= 0) return;
+  for (;;) {
+    ssize_t n = read(s->ev, buf, sizeof buf);
+    int i;
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return;
+    for (i = 0; i < (int)n; i++) note_byte(s, buf[i]);
+    p.events = POLLIN;
+    if (poll(&p, 1, 0) <= 0) return;
+  }
+}
+
+static void wait_ge(PSrv *s, int *field, int want, int ms) {
+  int left = ms;
+  while (*field < want && left > 0) {
+    int slice = left > 20 ? 20 : left;
+    collect(s, slice);
+    left -= slice;
+  }
+}
+
+static int start_pool(int mode, const char *loc, PSrv *s) {
+  int pp[2], ev[2], cmd[2];
+  int lfd, self = 0;
+  pid_t pid;
+  memset(s, 0, sizeof *s);
+  s->pid = -1;
+  s->ev = -1;
+  s->cmd = -1;
+  if (pipe(pp) < 0) return -1;
+  if (pipe(ev) < 0) {
+    close(pp[0]);
+    close(pp[1]);
+    return -1;
+  }
+  if (pipe(cmd) < 0) {
+    close(pp[0]);
+    close(pp[1]);
+    close(ev[0]);
+    close(ev[1]);
+    return -1;
+  }
+  lfd = listen_local(&self);
+  if (lfd < 0) {
+    close(pp[0]);
+    close(pp[1]);
+    close(ev[0]);
+    close(ev[1]);
+    close(cmd[0]);
+    close(cmd[1]);
+    return -1;
+  }
+  pid = fork();
+  if (pid < 0) {
+    close(lfd);
+    close(pp[0]);
+    close(pp[1]);
+    close(ev[0]);
+    close(ev[1]);
+    close(cmd[0]);
+    close(cmd[1]);
+    return -1;
+  }
+  if (pid == 0) {
+    char line[64];
+    int n;
+    signal(SIGPIPE, SIG_IGN);
+    close(pp[0]);
+    close(ev[0]);
+    close(cmd[1]);
+    close_except(lfd, pp[1], ev[1], cmd[0]);
+    n = snprintf(line, sizeof line, "listening 127.0.0.1 %d\n", self);
+    if (n > 0) {
+      ssize_t w = write(pp[1], line, (size_t)n);
+      (void)w;
+    }
+    close(pp[1]);
+    for (;;) {
+      int c = accept(lfd, NULL, NULL);
+      if (c < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      ev_byte(ev[1], 'A');
+      serve_pool_conn(c, mode, self, loc, ev[1], cmd[0]);
+    }
+    _exit(0);
+  }
+  close(lfd);
+  close(pp[1]);
+  close(ev[1]);
+  close(cmd[0]);
+  s->port = read_port_line(pp[0]);
+  close(pp[0]);
+  if (s->port < 0) {
+    close(ev[0]);
+    close(cmd[1]);
+    stop_pid(pid);
+    return -1;
+  }
+  {
+    int fl = fcntl(ev[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(ev[0], F_SETFL, fl | O_NONBLOCK);
+  }
+  s->pid = pid;
+  s->ev = ev[0];
+  s->cmd = cmd[1];
+  return 0;
+}
+
+static void stop_psrv(PSrv *s) {
+  if (!s) return;
+  if (s->pid > 0) stop_pid(s->pid);
+  if (s->ev >= 0) close(s->ev);
+  if (s->cmd >= 0) close(s->cmd);
+  s->pid = -1;
+  s->ev = -1;
+  s->cmd = -1;
+}
+
+static int pool_get(MuroClientConfig *cfg, int port, const char *path, MuroClientResponse *out) {
+  char url[128];
+  snprintf(url, sizeof url, "http://127.0.0.1:%d%s", port, path);
+  return xchg(cfg, "GET", url, NULL, 0, NULL, 0, out);
+}
+
+static void pool_tests(void) {
+  MuroClientConfig cfg;
+  MuroClientResponse out;
+  PSrv keep, closed, delim, chunk, same, origin, other, hold;
+  PSrv many[MURO_CLIENT_POOL_MAX + 1];
+  char loc[128];
+  int i;
+  cfg_init(&cfg);
+  muro_client_pool_flush();
+  memset(&keep, 0, sizeof keep);
+  keep.pid = keep.ev = keep.cmd = -1;
+  closed = delim = chunk = same = origin = other = hold = keep;
+
+  if (start_pool(PK_KEEP, NULL, &keep) < 0) {
+    expect(0, "pool keep start");
+  } else {
+    expect_i("reuse one", pool_get(&cfg, keep.port, "/one", &out), 0);
+    expect(body_is(&out, "one"), "reuse one body");
+    expect_i("reuse proto", out.proto, 1);
+    muro_client_response_free(&out);
+    expect_i("reuse two", pool_get(&cfg, keep.port, "/two", &out), 0);
+    expect(body_is(&out, "two"), "reuse two body");
+    muro_client_response_free(&out);
+    collect(&keep, 200);
+    expect_i("reuse accepts", keep.acc, 1);
+    expect_i("reuse no close header", keep.bad, 0);
+    expect_i("reuse still open", keep.closed, 0);
+    stop_psrv(&keep);
+  }
+
+  muro_client_pool_flush();
+  if (start_pool(PK_CLOSE, NULL, &closed) < 0) {
+    expect(0, "pool close start");
+  } else {
+    expect_i("peer close 1", pool_get(&cfg, closed.port, "/one", &out), 0);
+    expect(body_is(&out, "bye"), "peer close body");
+    muro_client_response_free(&out);
+    expect_i("peer close 2", pool_get(&cfg, closed.port, "/two", &out), 0);
+    expect(body_is(&out, "bye"), "peer close body 2");
+    muro_client_response_free(&out);
+    collect(&closed, 200);
+    expect_i("peer close accepts", closed.acc, 2);
+    stop_psrv(&closed);
+  }
+
+  muro_client_pool_flush();
+  if (start_pool(PK_DELIM, NULL, &delim) < 0) {
+    expect(0, "pool delim start");
+  } else {
+    expect_i("delim 1", pool_get(&cfg, delim.port, "/one", &out), 0);
+    expect(body_is(&out, "bye"), "delim body");
+    muro_client_response_free(&out);
+    expect_i("delim 2", pool_get(&cfg, delim.port, "/two", &out), 0);
+    expect(body_is(&out, "bye"), "delim body 2");
+    muro_client_response_free(&out);
+    collect(&delim, 200);
+    expect_i("delim accepts", delim.acc, 2);
+    stop_psrv(&delim);
+  }
+
+  muro_client_pool_flush();
+  if (start_pool(PK_KEEP, NULL, &chunk) < 0) {
+    expect(0, "pool chunk start");
+  } else {
+    expect_i("chunk reuse 1", pool_get(&cfg, chunk.port, "/chunk", &out), 0);
+    expect(body_is(&out, "hello"), "chunk reuse body");
+    muro_client_response_free(&out);
+    expect_i("chunk reuse 2", pool_get(&cfg, chunk.port, "/chunk", &out), 0);
+    expect(body_is(&out, "hello"), "chunk reuse body 2");
+    muro_client_response_free(&out);
+    collect(&chunk, 200);
+    expect_i("chunk accepts", chunk.acc, 1);
+    expect_i("chunk no close header", chunk.bad, 0);
+    stop_psrv(&chunk);
+  }
+
+  muro_client_pool_flush();
+  if (start_pool(PK_KEEP, NULL, &same) < 0) {
+    expect(0, "pool same start");
+  } else {
+    expect_i("same origin", pool_get(&cfg, same.port, "/page", &out), 0);
+    expect(body_is(&out, "landed"), "same origin body");
+    expect_i("same origin status", out.status, 200);
+    muro_client_response_free(&out);
+    collect(&same, 200);
+    expect_i("same origin accepts", same.acc, 1);
+    stop_psrv(&same);
+  }
+
+  muro_client_pool_flush();
+  if (start_pool(PK_KEEP, NULL, &other) < 0) {
+    expect(0, "pool other start");
+  } else {
+    snprintf(loc, sizeof loc, "http://127.0.0.1:%d/plain", other.port);
+    if (start_pool(PK_KEEP, loc, &origin) < 0) {
+      expect(0, "pool origin start");
+    } else {
+      expect_i("cross origin", pool_get(&cfg, origin.port, "/go", &out), 0);
+      expect(body_is(&out, "here"), "cross origin body");
+      muro_client_response_free(&out);
+      expect_i("cross again origin", pool_get(&cfg, origin.port, "/plain", &out), 0);
+      expect(body_is(&out, "here"), "cross again origin body");
+      muro_client_response_free(&out);
+      expect_i("cross again other", pool_get(&cfg, other.port, "/plain", &out), 0);
+      expect(body_is(&out, "here"), "cross again other body");
+      muro_client_response_free(&out);
+      collect(&origin, 200);
+      collect(&other, 200);
+      expect_i("cross origin accepts", origin.acc, 1);
+      expect_i("cross other accepts", other.acc, 1);
+      stop_psrv(&origin);
+    }
+    stop_psrv(&other);
+  }
+
+  muro_client_pool_flush();
+  if (start_pool(PK_HOLD, NULL, &hold) < 0) {
+    expect(0, "pool hold start");
+  } else {
+    expect_i("stale first", pool_get(&cfg, hold.port, "/plain", &out), 0);
+    expect(body_is(&out, "held"), "stale first body");
+    muro_client_response_free(&out);
+    wait_ge(&hold, &hold.idle, 1, 1000);
+    expect_i("stale idle", hold.idle, 1);
+    ev_byte(hold.cmd, 'D');
+    wait_ge(&hold, &hold.dropped, 1, 1000);
+    expect_i("stale dropped", hold.dropped, 1);
+    usleep(50000);
+    expect_i("stale second", pool_get(&cfg, hold.port, "/plain", &out), 0);
+    expect(body_is(&out, "held"), "stale second body");
+    muro_client_response_free(&out);
+    collect(&hold, 200);
+    expect_i("stale accepts", hold.acc, 2);
+    stop_psrv(&hold);
+  }
+
+  muro_client_pool_flush();
+  for (i = 0; i < MURO_CLIENT_POOL_MAX + 1; i++) {
+    if (start_pool(PK_KEEP, NULL, &many[i]) < 0) {
+      expect(0, "pool bound start");
+      many[i].pid = -1;
+    }
+  }
+  for (i = 0; i < MURO_CLIENT_POOL_MAX + 1; i++) {
+    if (many[i].pid <= 0) continue;
+    expect_i("bound get", pool_get(&cfg, many[i].port, "/plain", &out), 0);
+    expect(body_is(&out, "here"), "bound body");
+    muro_client_response_free(&out);
+  }
+  wait_ge(&many[0], &many[0].closed, 1, 1000);
+  expect_i("bound evicted", many[0].closed, 1);
+  for (i = 1; i < MURO_CLIENT_POOL_MAX + 1; i++) {
+    if (many[i].pid <= 0) continue;
+    collect(&many[i], 50);
+    expect_i("bound kept", many[i].closed, 0);
+  }
+  if (many[0].pid > 0) {
+    expect_i("bound replaced", pool_get(&cfg, many[0].port, "/plain", &out), 0);
+    expect(body_is(&out, "here"), "bound replaced body");
+    muro_client_response_free(&out);
+    collect(&many[0], 200);
+    expect_i("bound replaced accepts", many[0].acc, 2);
+  }
+  for (i = 0; i < MURO_CLIENT_POOL_MAX + 1; i++) stop_psrv(&many[i]);
+  muro_client_pool_flush();
+  {
+    PSrv mirror;
+    char purl[64], aurl[64], durl[160];
+    if (start_pool(PK_MIRROR, NULL, &mirror) < 0) {
+      expect(0, "alias proxy start");
+    } else {
+      snprintf(purl, sizeof purl, "http://127.0.0.1:%d", mirror.port);
+      snprintf(aurl, sizeof aurl, "http://127.0.0.1:9/");
+      snprintf(durl, sizeof durl, "http://127.0.0.1|9|127.0.0.1:%d/", mirror.port);
+      cfg.proxy = purl;
+      cfg.no_proxy = NULL;
+      expect_i("alias via 1", xchg(&cfg, "GET", aurl, NULL, 0, NULL, 0, &out), 0);
+      expect(body_is(&out, "via-proxy\n"), "alias via body");
+      muro_client_response_free(&out);
+      expect_i("alias via 2", xchg(&cfg, "GET", aurl, NULL, 0, NULL, 0, &out), 0);
+      expect(body_is(&out, "via-proxy\n"), "alias via body 2");
+      muro_client_response_free(&out);
+      collect(&mirror, 200);
+      expect_i("alias proxy accepts", mirror.acc, 1);
+      expect_i("alias no origin form", mirror.plain, 0);
+      cfg.proxy = NULL;
+      expect_i("alias direct", xchg(&cfg, "GET", durl, NULL, 0, NULL, 0, &out), MURO_CLIENT_ERR_CONNECT);
+      muro_client_response_free(&out);
+      collect(&mirror, 200);
+      expect_i("alias accepts stay", mirror.acc, 1);
+      expect_i("alias origin form stay", mirror.plain, 0);
+      stop_psrv(&mirror);
+    }
+    cfg.proxy = NULL;
+    cfg.no_proxy = NULL;
+  }
+  muro_client_pool_flush();
+}
+
+typedef struct {
+  pid_t pid;
+  int port;
+  int ev;
+  int acc, connects;
+} TSrv;
+
+static void serve_tunnel(int c, int ev) {
+  char req[8192], host[256];
+  char *sp, *col;
+  size_t n = 0, hn;
+  int port, up;
+  ev_byte(ev, 'A');
+  if (read_http(c, req, sizeof req, &n) < 0) return;
+  if (strncmp(req, "CONNECT ", 8) != 0) return;
+  ev_byte(ev, 'K');
+  sp = strchr(req + 8, ' ');
+  if (!sp) return;
+  hn = (size_t)(sp - (req + 8));
+  if (hn == 0 || hn >= sizeof host) return;
+  memcpy(host, req + 8, hn);
+  host[hn] = 0;
+  col = strrchr(host, ':');
+  if (!col || col == host) return;
+  port = atoi(col + 1);
+  *col = 0;
+  if (port <= 0) return;
+  up = tcp_to(host, port);
+  if (up < 0) return;
+  if (send_str(c, "HTTP/1.1 200 Connection Established\r\n\r\n") < 0) {
+    close(up);
+    return;
+  }
+  relay(c, up);
+  close(up);
+}
+
+static void tunnel_loop(int lfd, int ev, int pp, int self) {
+  char line[64];
+  int n = snprintf(line, sizeof line, "listening 127.0.0.1 %d\n", self);
+  if (n > 0) {
+    ssize_t w = write(pp, line, (size_t)n);
+    (void)w;
+  }
+  close(pp);
+  for (;;) {
+    int c = accept(lfd, NULL, NULL);
+    pid_t kid;
+    if (c < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    kid = fork();
+    if (kid < 0) {
+      close(c);
+      continue;
+    }
+    if (kid == 0) {
+      close(lfd);
+      serve_tunnel(c, ev);
+      close(c);
+      _exit(0);
+    }
+    close(c);
+  }
+  _exit(0);
+}
+
+static void stop_group(pid_t pid) {
+  int st = 0, i;
+  if (pid <= 0) return;
+  kill(-pid, SIGTERM);
+  kill(pid, SIGTERM);
+  for (i = 0; i < 50; i++) {
+    if (waitpid(pid, &st, WNOHANG) == pid) return;
+    usleep(20000);
+  }
+  kill(-pid, SIGKILL);
+  kill(pid, SIGKILL);
+  waitpid(pid, &st, 0);
+}
+
+static void note_tun(TSrv *s, char b) {
+  if (b == 'A') s->acc++;
+  else if (b == 'K') s->connects++;
+}
+
+static void collect_tun(TSrv *s, int ms) {
+  struct pollfd p;
+  char buf[128];
+  if (!s || s->ev < 0) return;
+  p.fd = s->ev;
+  p.events = POLLIN;
+  if (poll(&p, 1, ms) <= 0) return;
+  for (;;) {
+    ssize_t n = read(s->ev, buf, sizeof buf);
+    int i;
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return;
+    for (i = 0; i < (int)n; i++) note_tun(s, buf[i]);
+    p.events = POLLIN;
+    if (poll(&p, 1, 0) <= 0) return;
+  }
+}
+
+static void stop_tsrv(TSrv *s) {
+  if (!s) return;
+  if (s->pid > 0) stop_group(s->pid);
+  if (s->ev >= 0) close(s->ev);
+  s->pid = -1;
+  s->ev = -1;
+}
+
+static int start_tunnel(TSrv *s) {
+  int pp[2], ev[2];
+  int lfd, self = 0;
+  pid_t pid;
+  memset(s, 0, sizeof *s);
+  s->pid = -1;
+  s->ev = -1;
+  s->port = -1;
+  if (pipe(pp) < 0) return -1;
+  if (pipe(ev) < 0) {
+    close(pp[0]);
+    close(pp[1]);
+    return -1;
+  }
+  lfd = listen_local(&self);
+  if (lfd < 0) {
+    close(pp[0]);
+    close(pp[1]);
+    close(ev[0]);
+    close(ev[1]);
+    return -1;
+  }
+  pid = fork();
+  if (pid < 0) {
+    close(lfd);
+    close(pp[0]);
+    close(pp[1]);
+    close(ev[0]);
+    close(ev[1]);
+    return -1;
+  }
+  if (pid == 0) {
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
+    if (setpgid(0, 0) < 0) _exit(1);
+    close(pp[0]);
+    close(ev[0]);
+    close_except(lfd, pp[1], ev[1], -1);
+    tunnel_loop(lfd, ev[1], pp[1], self);
+    _exit(0);
+  }
+  setpgid(pid, pid);
+  close(lfd);
+  close(pp[1]);
+  close(ev[1]);
+  s->port = read_port_line(pp[0]);
+  close(pp[0]);
+  if (s->port < 0) {
+    close(ev[0]);
+    stop_group(pid);
+    return -1;
+  }
+  {
+    int fl = fcntl(ev[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(ev[0], F_SETFL, fl | O_NONBLOCK);
+  }
+  s->pid = pid;
+  s->ev = ev[0];
+  return 0;
+}
+
+/* Two proxied HTTPS requests must share one CONNECT. A missing CA and
+   an empty CA string must not share a pooled socket, and a '|' on the
+   boundary of the CA fields must not either. */
+static void pool_proxy_key_tests(const char *hello_tls, const char *dir, const char *ca,
+                                 const char *cert, const char *key) {
+  MuroClientConfig cfg;
+  MuroClientResponse out;
+  TSrv proxy;
+  pid_t tp;
+  int tp_port = 0;
+  char url[256], purl[64], cmd[768], cwd[4096];
+  char hashed[512], linkp[576], piped[512], plain[512], dirc[512], dirbc[512];
+  cfg_init(&cfg);
+  cfg.alpn_http11_only = 1;
+  cfg.ca_file = ca;
+  cfg.ca_path = NULL;
+  muro_client_pool_flush();
+  tp = start_hello(hello_tls, &tp_port, cert, key, NULL);
+  expect(tp > 0 && tp_port > 0, "pool tls origin");
+  if (tp <= 0 || tp_port <= 0) return;
+  snprintf(url, sizeof url, "https://127.0.0.1:%d/", tp_port);
+
+  if (start_tunnel(&proxy) < 0) {
+    expect(0, "tunnel proxy start");
+  } else {
+    snprintf(purl, sizeof purl, "http://127.0.0.1:%d", proxy.port);
+    cfg.proxy = purl;
+    expect_i("tunnel 1", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), 0);
+    expect(body_is(&out, "hello\n"), "tunnel 1 body");
+    expect_i("tunnel 1 proto", out.proto, 1);
+    expect(out.verified == 1, "tunnel 1 verified");
+    muro_client_response_free(&out);
+    expect_i("tunnel 2", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), 0);
+    expect(body_is(&out, "hello\n"), "tunnel 2 body");
+    expect_i("tunnel 2 proto", out.proto, 1);
+    muro_client_response_free(&out);
+    collect_tun(&proxy, 200);
+    expect_i("tunnel connects", proxy.connects, 1);
+    expect_i("tunnel accepts", proxy.acc, 1);
+    cfg.proxy = NULL;
+    muro_client_pool_flush();
+    stop_tsrv(&proxy);
+  }
+
+  muro_client_pool_flush();
+  cfg.ca_file = ca;
+  cfg.ca_path = NULL;
+  expect_i("ca file keep", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), 0);
+  expect(body_is(&out, "hello\n"), "ca file keep body");
+  expect_i("ca file keep proto", out.proto, 1);
+  muro_client_response_free(&out);
+  cfg.ca_path = "";
+  expect_i("ca path empty", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), MURO_CLIENT_ERR_TLS);
+  muro_client_response_free(&out);
+
+  join3(hashed, sizeof hashed, dir, "hashed");
+  join3(linkp, sizeof linkp, hashed, "ca.pem");
+  if (mkdir(hashed, 0700) != 0 || symlink(ca, linkp) != 0) {
+    expect(0, "hashed ca dir");
+  } else {
+    snprintf(cmd, sizeof cmd, "openssl rehash '%s' >/dev/null 2>&1", hashed);
+    if (system(cmd) != 0) {
+      expect(0, "rehash");
+    } else {
+      muro_client_pool_flush();
+      cfg.ca_file = NULL;
+      cfg.ca_path = hashed;
+      expect_i("ca dir keep", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), 0);
+      expect(body_is(&out, "hello\n"), "ca dir keep body");
+      muro_client_response_free(&out);
+      cfg.ca_file = "";
+      expect_i("ca file empty", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), MURO_CLIENT_ERR_TLS);
+      muro_client_response_free(&out);
+    }
+  }
+
+  join3(piped, sizeof piped, dir, "a|b");
+  join3(plain, sizeof plain, dir, "a");
+  join3(dirc, sizeof dirc, dir, "c");
+  join3(dirbc, sizeof dirbc, dir, "b|c");
+  if (symlink(ca, piped) != 0 || putf(plain, "not a certificate\n") != 0 || mkdir(dirc, 0700) != 0 ||
+      mkdir(dirbc, 0700) != 0) {
+    expect(0, "ca pipe files");
+  } else if (!getcwd(cwd, sizeof cwd) || chdir(dir) != 0) {
+    expect(0, "chdir ca pipe");
+  } else {
+    muro_client_pool_flush();
+    cfg.ca_file = "a|b";
+    cfg.ca_path = "c";
+    expect_i("ca pipe keep", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), 0);
+    expect(body_is(&out, "hello\n"), "ca pipe keep body");
+    muro_client_response_free(&out);
+    cfg.ca_file = "a";
+    cfg.ca_path = "b|c";
+    expect_i("ca pipe other", xchg(&cfg, "GET", url, NULL, 0, NULL, 0, &out), MURO_CLIENT_ERR_TLS);
+    muro_client_response_free(&out);
+    if (chdir(cwd) != 0) expect(0, "chdir back");
+  }
+
+  cfg.ca_file = NULL;
+  cfg.ca_path = NULL;
+  cfg.proxy = NULL;
+  cfg.alpn_http11_only = 0;
+  muro_client_pool_flush();
+  stop_pid(tp);
+}
+
 static void live(const char *hello, const char *hello_tls) {
   MuroClientConfig cfg;
   MuroClientResponse out;
@@ -1449,6 +2220,7 @@ static void live(const char *hello, const char *hello_tls) {
         stop_pid(tp);
       }
     }
+    pool_proxy_key_tests(hello_tls, dir, ca, ip_pem, ip_key);
   }
   if (have_dir) {
     snprintf(url, sizeof url, "rm -rf '%s'", dir);
@@ -1464,6 +2236,7 @@ int main(int argc, char **argv) {
   }
   signal(SIGPIPE, SIG_IGN);
   books();
+  pool_tests();
   live(argv[1], argv[2]);
   h2_peer_tests();
   test_refused(argv[1]);
