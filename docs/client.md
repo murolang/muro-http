@@ -7,9 +7,9 @@ policy: what bytes a request may contain, how a redirect is followed,
 which proxy is used, which certificate name is acceptable, and
 whether an HTTP/2 stream is safe to retry.
 
-`c/client.c` is the C host. It performs I/O and calls OpenSSL. It
-does not invent those rules. An Elixir host is tracked in #133 and
-is not implemented here. The plan for it is at the end of this page.
+`c/client.c` is the C host. It performs I/O and calls OpenSSL.
+`MuroHttp.Client` is the BEAM host. It performs sockets and `:ssl`.
+Neither host invents those rules.
 
 ## Books
 
@@ -206,19 +206,34 @@ for 10 seconds. `make fuzz-smoke` includes that run.
 `make fuzz-response-smoke` is the existing client response parser
 fuzzer.
 
+## Elixir host
+
+`MuroHttp.Client` owns one socket for the exchange (`active: false`)
+and calls `MuroHttp.Creq`, `MuroHttp.Url`, `MuroHttp.Redir`,
+`MuroHttp.Altsvc`, `MuroHttp.Proxy`, `MuroHttp.TlsAuth`,
+`MuroHttp.H2Client`, `MuroHttp.Response`, `MuroHttp.H2`,
+`MuroHttp.Hpack`, and `MuroHttp.H2sem`. Certificate bytes go through
+`TlsAuth` for the name decision. The process does not map a raw
+socket error onto a retry class.
+
+`config/1` matches `muro_client_config_init`: `max_redirects` `-1`
+selects the book default, and `timeout_ms` `0` selects 5000.
+`exchange/2` returns `{:ok, response}` when an HTTP response was
+read, including a 3xx that was not followed. Any other result is
+`{:error, response}`. `disposition` and `retry` are the `h2client`
+tags in both cases. `retry_allowed?/2` calls `retryAllows`. The
+exchange does not read the caller idempotent flag.
+
+TLS uses `:ssl` with peer verification, TLS 1.2 or later, and ALPN
+`h2` and `http/1.1` (or only `http/1.1` when `alpn_http11_only` is
+set). The OTP hostname check is not used. The host reads DNS SANs,
+IP SANs, and the CN, and calls `TlsAuth.verify`. `maySend` false
+means the host writes no HTTP bytes. Cleartext `http2_prior` writes
+the connection preface. An empty ALPN result on TLS is HTTP/1.1.
+
 ## Other hosts
 
 A host owns the socket and the platform TLS stack. It calls these
 books and does not reimplement them. `maySend` false means the host
 writes no request bytes. `dispositionOf` and `retryOf` are what the
 caller sees.
-
-#133 is a BEAM host and is not part of this change. The intended
-shape is a process that owns the socket and `:ssl` (or another BEAM
-TLS stack), offers ALPN `h2` and `http/1.1`, and calls the emitted
-modules `MuroHttp.Creq`, `MuroHttp.Url`, `MuroHttp.Redir`,
-`MuroHttp.Altsvc`, `MuroHttp.Proxy`, `MuroHttp.TlsAuth`,
-`MuroHttp.H2Client`, `MuroHttp.Response`, `MuroHttp.H2`,
-`MuroHttp.Hpack`, and `MuroHttp.H2sem`. Certificate bytes still go
-through `TlsAuth` for the name decision. The process does not map a
-raw socket error onto a retry class.
