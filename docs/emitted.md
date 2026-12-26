@@ -23,10 +23,12 @@ that emits a keyed family. The C backend omits it, and `c/host.c`
 does not call the dispatcher.
 
 `grpc.muro` emits `c/generated/grpc.c` with prefix `grpc_`. It
-decides unary gRPC framing, the content-type and `te` checks, the
-status map, and the `SumRequest` and `SumReply` int32 codec. The
-host does not link that object. `examples/grpc/grpc_reply.c`
-calls it and sets `MuroHttpResponse.trailers`. `c/muro-grpc` and
+decides unary gRPC framing, the content-type and `te` checks, and
+the status map. It does not name a service. The host does not link
+that object. `examples/grpc/getsum.c` matches
+`benchmark.BenchmarkService/GetSum` and codes `SumRequest` and
+`SumReply`. `examples/grpc/grpc_reply.c` calls the book and that
+codec, and sets `MuroHttpResponse.trailers`. `c/muro-grpc` and
 `c/muro-arena` both use that reply. `c/host_h2.c` writes the
 trailer `HEADERS` block. See [grpc.md](grpc.md).
 

@@ -1,10 +1,15 @@
 /* Verdict to MuroHttpResponse for unary GetSum.
-   priv/muro/grpc/grpc.muro decides the frame, the content-type, te,
-   the path, and the int32 sum. This file copies those answers onto
-   the response. The host writes DATA, then HEADERS with END_STREAM
-   when trailers is set. HTTP/1.1 leaves that block unsent. */
+   priv/muro/grpc/grpc.muro checks the content type, the method, te,
+   and the length-prefixed frame, and it writes the 5-byte reply
+   header. examples/grpc/getsum.c matches the path and codes the
+   int32 sum. The host writes DATA, then HEADERS with END_STREAM
+   when trailers is set. HTTP/1.1 leaves that block unsent.
+
+   An unknown path is grpc-status 12 before the frame is unwrapped,
+   so a bad frame on that path stays 12. */
 
 #include "grpc_reply.h"
+#include "getsum.h"
 #include "grpc.h"
 
 #include <string.h>
@@ -73,27 +78,9 @@ static void grpc_headers(MuroHttpResponse *resp) {
   resp->headers_len = strlen(CTYPE);
 }
 
-int grpc_reply_fill(const MuroHttpRequest *req, MuroHttpResponse *resp, uint8_t *body,
-                    size_t body_cap, char *trail, size_t trail_cap) {
-  MuroHttpSlice ctype;
-  MuroHttpSlice te;
-  grpc_Verdict v;
-  grpc_CallFault fault;
-  grpc_ReplyForm form;
-  int status;
-  ctype.p = NULL;
-  ctype.n = 0;
-  te.p = NULL;
-  te.n = 0;
-  resp->trailers = NULL;
-  resp->trailers_len = 0;
-  muro_http_header_find(req, "content-type", &ctype);
-  muro_http_header_find(req, "te", &te);
-  v = grpc_judge(sl(req->method.p, req->method.n), sl(req->path.p, req->path.n), sl(ctype.p, ctype.n),
-                 sl(te.p, te.n), sl(req->body.p, req->body.n));
-  fault = grpc_faultOfWord(grpc_verdictFault(v));
-  form = grpc_formOf(fault);
-  status = (int)grpc_verdictHttp(v);
+static int apply_fault(MuroHttpResponse *resp, grpc_CallFault fault, char *trail, size_t trail_cap) {
+  grpc_ReplyForm form = grpc_formOf(fault);
+  int status = (int)grpc_httpOf(fault);
   set_reason(resp, status);
   if (form == grpc_muro__tag_ReplyForm_formHttp) {
     const char *text = "bad\n";
@@ -106,25 +93,9 @@ int grpc_reply_fill(const MuroHttpRequest *req, MuroHttpResponse *resp, uint8_t 
     return 0;
   }
   grpc_headers(resp);
-  if (form == grpc_muro__tag_ReplyForm_formMessage) {
-    uint64_t sum = grpc_add32(grpc_verdictA(v), grpc_verdictB(v));
-    uint64_t n = grpc_replyFrameLen(sum);
-    uint64_t i;
-    size_t tn;
-    if (!body || n > body_cap) n = body ? body_cap : 0;
-    for (i = 0; i < n; i++) body[i] = (uint8_t)grpc_replyByte(sum, i);
-    resp->body = body;
-    resp->body_len = (size_t)n;
-    tn = write_trailers(trail, trail_cap, 0, NULL);
-    if (tn) {
-      resp->trailers = trail;
-      resp->trailers_len = tn;
-    }
-    return 0;
-  }
   {
     const char *msg = note_text(grpc_noteOf(fault));
-    unsigned code = (unsigned)grpc_verdictGrpc(v);
+    unsigned code = (unsigned)grpc_grpcOf(fault);
     size_t tn = write_trailers(trail, trail_cap, code, msg);
     resp->body = NULL;
     resp->body_len = 0;
@@ -132,6 +103,74 @@ int grpc_reply_fill(const MuroHttpRequest *req, MuroHttpResponse *resp, uint8_t 
       resp->trailers = trail;
       resp->trailers_len = tn;
     }
+  }
+  return 0;
+}
+
+/* Flag 0 and a 4-byte length, then the SumReply payload. A short
+   buffer keeps the leading bytes, the same as a truncated frame. */
+static size_t write_frame(uint8_t *dst, size_t cap, uint32_t sum) {
+  uint8_t tmp[16];
+  size_t plen;
+  size_t total;
+  size_t i;
+  if (!dst || cap == 0) return 0;
+  plen = getsum_payload_len(sum);
+  if (plen < 2 || plen > 11) return 0;
+  if (getsum_payload_put(sum, tmp + 5, sizeof tmp - 5) != plen) return 0;
+  for (i = 0; i < 5; i++) tmp[i] = (uint8_t)grpc_frameHeadByte(plen, i);
+  total = 5 + plen;
+  if (total > cap) total = cap;
+  memcpy(dst, tmp, total);
+  return total;
+}
+
+int grpc_reply_fill(const MuroHttpRequest *req, MuroHttpResponse *resp, uint8_t *body,
+                    size_t body_cap, char *trail, size_t trail_cap) {
+  MuroHttpSlice ctype;
+  MuroHttpSlice te;
+  grpc_CallFault hf;
+  grpc_Verdict v;
+  grpc_CallFault fault;
+  uint64_t off;
+  uint64_t len;
+  uint32_t a;
+  uint32_t b;
+  uint32_t sum;
+  size_t n;
+  size_t tn;
+  ctype.p = NULL;
+  ctype.n = 0;
+  te.p = NULL;
+  te.n = 0;
+  resp->trailers = NULL;
+  resp->trailers_len = 0;
+  muro_http_header_find(req, "content-type", &ctype);
+  muro_http_header_find(req, "te", &te);
+  hf = grpc_headerFault(sl(req->method.p, req->method.n), sl(ctype.p, ctype.n), sl(te.p, te.n));
+  if (hf != grpc_muro__tag_CallFault_callOk) return apply_fault(resp, hf, trail, trail_cap);
+  /* Path before the frame, so an unknown method stays status 12
+     even when the body would be status 13 or 8. */
+  if (!getsum_path(req->path.p, req->path.n))
+    return apply_fault(resp, grpc_muro__tag_CallFault_callPath, trail, trail_cap);
+  v = grpc_unwrap(sl(req->body.p, req->body.n));
+  fault = grpc_faultOfWord(grpc_verdictFault(v));
+  if (fault != grpc_muro__tag_CallFault_callOk) return apply_fault(resp, fault, trail, trail_cap);
+  off = grpc_verdictOff(v);
+  len = grpc_verdictLen(v);
+  if (off > req->body.n || len > req->body.n - off ||
+      getsum_decode(req->body.p + (size_t)off, (size_t)len, &a, &b) != 0)
+    return apply_fault(resp, grpc_muro__tag_CallFault_callProto, trail, trail_cap);
+  sum = getsum_add32(a, b);
+  grpc_headers(resp);
+  set_reason(resp, 200);
+  n = write_frame(body, body_cap, sum);
+  resp->body = n ? body : NULL;
+  resp->body_len = n;
+  tn = write_trailers(trail, trail_cap, 0, NULL);
+  if (tn) {
+    resp->trailers = trail;
+    resp->trailers_len = tn;
   }
   return 0;
 }

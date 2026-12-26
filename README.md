@@ -537,7 +537,7 @@ and the wait. The backend contract is
 | [docs/hpack.md](docs/hpack.md) | HPACK header compression book (RFC 7541) |
 | [docs/h2sem.md](docs/h2sem.md) | HTTP/2 flow-control windows and field-semantics book (RFC 9113) |
 | [docs/websocket.md](docs/websocket.md) | WebSocket framing, UTF-8, Close, and upgrade books (RFC 6455), and the C WebSocket host and echo server (`c/muro-ws-echo`) |
-| [docs/grpc.md](docs/grpc.md) | Unary gRPC over HTTP/2: framing, status map, SumRequest codec, and the GetSum example |
+| [docs/grpc.md](docs/grpc.md) | Unary gRPC over HTTP/2: framing, status map, and the GetSum example |
 | [docs/host.md](docs/host.md) | C server loop, reply order, writing a backend, limits |
 | [docs/client.md](docs/client.md) | C and Elixir HTTP clients: HTTP/1.1 and HTTP/2, redirects, proxy, TLS names, retry |
 | [docs/examples.md](docs/examples.md) | Hello, stream, JSON, challenge, static, arena, and gRPC servers |

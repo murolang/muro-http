@@ -1,7 +1,8 @@
 /* Unary gRPC GetSum on the HTTP/2 host.
    POST /benchmark.BenchmarkService/GetSum.
-   grpc_reply_fill calls the book in priv/muro/grpc/grpc.muro and
-   copies the verdict onto MuroHttpResponse. The host writes DATA,
+   grpc_reply_fill calls the book in priv/muro/grpc/grpc.muro for
+   the unary frame and examples/grpc/getsum.c for the sum. It
+   copies the answer onto MuroHttpResponse. The host writes DATA,
    then HEADERS with END_STREAM when trailers is set.
 
    Pointers stored on resp must outlive this function. The host

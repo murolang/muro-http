@@ -224,11 +224,11 @@ and a `POST` adds an integer body), `GET /pipeline`, `POST /echo`,
 HTTP/1.1 client on that port is unchanged.
 
 `POST /benchmark.BenchmarkService/GetSum` is unary gRPC, the same
-book and reply mapping as [the gRPC example](#the-grpc-example).
+book, codec, and reply mapping as [the gRPC example](#the-grpc-example).
 `application/grpc` or `application/grpc+` with a subtype, `te:
 trailers`, and one `SumRequest` frame answer 200, a `SumReply` of
 `a+b` (32-bit wrap), and on HTTP/2 a trailer block `grpc-status:
-0`. A gRPC content type on any other path uses that book, so an
+0`. A gRPC content type on any other path uses that example, so an
 unknown path is `grpc-status: 12`. GetSum with a non-gRPC type is
 HTTP 415. A gRPC type with a method other than POST is 405. A
 missing `te` is 400. On HTTP/2 a `te` other than `trailers` is
@@ -663,13 +663,15 @@ drives both binaries.
 ## The gRPC example
 
 `examples/grpc/grpc.c` is the unary GetSum server (`c/muro-grpc`).
-`examples/grpc/grpc_reply.c` maps the book's verdict onto the
-response. `c/muro-arena` calls that same function.
+`examples/grpc/getsum.c` matches the path and codes `SumRequest`
+and `SumReply`. `examples/grpc/grpc_reply.c` asks the gRPC book to
+unwrap the frame, calls that codec, and frames the reply.
+`c/muro-arena` calls that same function.
 `POST /benchmark.BenchmarkService/GetSum` with `content-type:
 application/grpc` (or `application/grpc+` and a subtype) and
 `te: trailers` answers HTTP 200, one length-prefixed `SumReply`,
-and trailers `grpc-status: 0`. The sum is the book's `add32` of
-the two int32 fields. An unknown path is gRPC status 12. A bad
+and trailers `grpc-status: 0`. The sum is `getsum_add32` of the
+two int32 fields. An unknown path is gRPC status 12. A bad
 content type is HTTP 415, a non-POST on a gRPC type is 405, and a
 missing `te` is 400. The book and the wire tests are in
 [grpc.md](grpc.md).

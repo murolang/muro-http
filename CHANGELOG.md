@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- General unary gRPC book. `priv/muro/grpc/grpc.muro` checks
+  `POST`, `application/grpc` and `application/grpc+`, `te: trailers`,
+  and the length-prefixed frame, and it frames a reply payload.
+  It does not name a service. `examples/grpc/getsum.c` matches
+  `POST /benchmark.BenchmarkService/GetSum` and codes `SumRequest`
+  and `SumReply`. `c/muro-grpc` and `c/muro-arena` call that codec.
+  Wire status codes are unchanged.
+
 - Arena unary gRPC. `c/muro-arena` serves
   `POST /benchmark.BenchmarkService/GetSum` with the same book as
   `c/muro-grpc`. Cleartext prior-knowledge HTTP/2 and TLS HTTP/2
