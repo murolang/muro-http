@@ -12,15 +12,19 @@ defmodule MuroHttp.Client do
   does not read that flag and does not map a socket error onto a
   retry class.
 
-  The calling process owns the socket for the exchange (`active:
-  false`). HTTP/1.1 sends `Connection: close` and uses one connection
-  per response. Cleartext HTTP/2 is selected with `http2_prior`.
-  TLS offers ALPN `h2` and `http/1.1`.
+  The calling process owns the socket while a request is in flight
+  (`active: false`). HTTP/1.1 does not send `Connection`. A response
+  framed by `Content-Length` or chunked encoding returns to an idle
+  pool of at most 8 connections when the response book says to keep
+  the socket. The pool key is scheme, host, and port, plus the proxy
+  when one is used, and the CA file and directory. Cleartext HTTP/2
+  is selected with `http2_prior` and is not pooled. TLS offers ALPN
+  `h2` and `http/1.1`.
   """
 
   import Bitwise
 
-  alias MuroHttp.Client.{Conn, Hpack}
+  alias MuroHttp.Client.{Conn, Hpack, Pool}
   alias MuroHttp.Response, as: Resp
   alias MuroHttp.{Altsvc, Creq, H2, H2Client, H2sem, Proxy, Redir, TlsAuth, Url}
 
@@ -331,30 +335,90 @@ defmodule MuroHttp.Client do
          body,
          deadline
        ) do
-    conn_result =
-      if route == :rtDirect do
-        case Conn.connect(host, port, deadline) do
-          {:ok, conn} -> {:ok, conn}
-          {:error, err} -> {:error, err, "connect", :connect}
+    proxied = route != :rtDirect
+
+    proxy =
+      if proxied do
+        case host_of(cfg.proxy) do
+          {:ok, phost, pport, 1, _pv6} -> {:ok, phost, pport}
+          _ -> :error
         end
       else
-        case host_of(cfg.proxy) do
-          {:ok, phost, pport, 1, _pv6} ->
-            case Conn.connect(phost, pport, deadline) do
-              {:ok, conn} -> {:ok, conn}
-              {:error, err} -> {:error, err, "proxy connect", :proxy}
-            end
-
-          _ ->
-            {:error, :proxy, "proxy url", :proxy}
-        end
+        {:ok, nil, 0}
       end
 
-    case conn_result do
-      {:error, err, msg, _fallback} ->
+    case proxy do
+      :error ->
+        {:error, fail_out(resp, :proxy, "proxy url", false, 0, 0, false, 0, false, false)}
+
+      {:ok, phost, pport} ->
+        # Cleartext prior-knowledge HTTP/2 must not take an HTTP/1.1 socket.
+        allow_pool = not (cfg.http2_prior == true and sch == 1)
+        key = pool_key(sch, host, port, phost, pport, cfg)
+
+        run_conn(
+          cfg,
+          resp,
+          route,
+          method,
+          host,
+          port,
+          sch,
+          v6,
+          auth,
+          target,
+          headers,
+          body,
+          deadline,
+          key,
+          allow_pool,
+          phost,
+          pport,
+          true
+        )
+    end
+  end
+
+  defp run_conn(
+         cfg,
+         resp,
+         route,
+         method,
+         host,
+         port,
+         sch,
+         v6,
+         auth,
+         target,
+         headers,
+         body,
+         deadline,
+         key,
+         allow_pool,
+         phost,
+         pport,
+         take_pool
+       ) do
+    {conn, from_pool, open_err} =
+      cond do
+        take_pool and allow_pool ->
+          case Pool.checkout(key) do
+            {:ok, conn} ->
+              {Conn.adopt(conn, deadline), true, nil}
+
+            :empty ->
+              open_fresh(route, host, port, deadline, phost, pport)
+          end
+
+        true ->
+          open_fresh(route, host, port, deadline, phost, pport)
+      end
+
+    case open_err do
+      {err, msg, _fallback} ->
         {:error, fail_out(resp, err, msg, false, 0, 0, false, 0, false, false)}
 
-      {:ok, conn} ->
+      nil ->
         try do
           {result, conn} =
             exchange_on(
@@ -373,14 +437,138 @@ defmodule MuroHttp.Client do
               body
             )
 
-          Conn.close(conn)
-          result
+          maybe_retry(
+            result,
+            conn,
+            from_pool,
+            cfg,
+            resp,
+            route,
+            method,
+            host,
+            port,
+            sch,
+            v6,
+            auth,
+            target,
+            headers,
+            body,
+            deadline,
+            key,
+            allow_pool,
+            phost,
+            pport
+          )
         catch
           kind, reason ->
             Conn.close(conn)
             :erlang.raise(kind, reason, __STACKTRACE__)
         end
     end
+  end
+
+  defp maybe_retry(
+         {:error, bad} = result,
+         conn,
+         true,
+         cfg,
+         resp,
+         route,
+         method,
+         host,
+         port,
+         sch,
+         v6,
+         auth,
+         target,
+         headers,
+         body,
+         deadline,
+         key,
+         allow_pool,
+         phost,
+         pport
+       ) do
+    if bad.disposition == :dispUnprocessed and bad.error in [:closed, :timeout, :tls] do
+      Conn.close(conn)
+
+      run_conn(
+        cfg,
+        resp,
+        route,
+        method,
+        host,
+        port,
+        sch,
+        v6,
+        auth,
+        target,
+        headers,
+        body,
+        deadline,
+        key,
+        allow_pool,
+        phost,
+        pport,
+        false
+      )
+    else
+      release(conn, key, allow_pool)
+      result
+    end
+  end
+
+  defp maybe_retry(
+         result,
+         conn,
+         _from_pool,
+         _cfg,
+         _resp,
+         _route,
+         _method,
+         _host,
+         _port,
+         _sch,
+         _v6,
+         _auth,
+         _target,
+         _headers,
+         _body,
+         _deadline,
+         key,
+         allow_pool,
+         _phost,
+         _pport
+       ) do
+    release(conn, key, allow_pool)
+    result
+  end
+
+  defp release(conn, key, allow_pool) do
+    if allow_pool and conn.reuse, do: Pool.checkin(key, conn), else: Conn.close(conn)
+  end
+
+  defp open_fresh(:rtDirect, host, port, deadline, _phost, _pport) do
+    case Conn.connect(host, port, deadline) do
+      {:ok, conn} -> {conn, false, nil}
+      {:error, err} -> {nil, false, {err, "connect", :connect}}
+    end
+  end
+
+  defp open_fresh(_route, _host, _port, deadline, phost, pport) do
+    case Conn.connect(phost, pport, deadline) do
+      {:ok, conn} -> {conn, false, nil}
+      {:error, err} -> {nil, false, {err, "proxy connect", :proxy}}
+    end
+  end
+
+  defp pool_key(sch, host, port, nil, _pport, cfg) do
+    {:h1, sch, String.downcase(host), port, :direct, cfg.ca_file || "", cfg.ca_path || ""}
+  end
+
+  defp pool_key(sch, host, port, phost, pport, cfg) do
+    {:h1, sch, String.downcase(host), port, {String.downcase(phost), pport}, cfg.ca_file || "",
+     cfg.ca_path || ""}
   end
 
   defp exchange_on(
@@ -476,6 +664,27 @@ defmodule MuroHttp.Client do
   end
 
   defp request_target(_route, _sch, _auth, target), do: {:ok, target, :tkOrigin}
+
+  # A pooled TLS socket already finished the handshake and the name check.
+  defp maybe_tls(%Conn{mod: :ssl} = conn, _cfg, resp, _host, 2) do
+    if TlsAuth.maySend(:skHttps, true) do
+      {:ok, conn, %{resp | verified: true}}
+    else
+      {:error, conn,
+       fail_out(
+         %{resp | verified: false},
+         :unverified,
+         "tls",
+         false,
+         0,
+         0,
+         false,
+         0,
+         false,
+         false
+       )}
+    end
+  end
 
   defp maybe_tls(conn, cfg, resp, host, 2) do
     case tls_opts(cfg, host) do
@@ -607,7 +816,9 @@ defmodule MuroHttp.Client do
                 {:request, conn, sent}
 
               pieces ->
-                pieces = pieces ++ ["Connection: close\r\n\r\n", body]
+                # HTTP/1.1 persistence is the default. creq rejects a caller
+                # Connection header, so the host does not emit one.
+                pieces = pieces ++ ["\r\n", body]
                 write_pieces(conn, sent, pieces)
             end
         end
@@ -740,6 +951,7 @@ defmodule MuroHttp.Client do
 
       resp ->
         resp = take_alts(resp, Resp.findHeader(buf, "alt-svc"))
+        conn = Conn.arm_reuse(conn, Resp.headKeep(hr) == :kKeep)
         read_body(conn, buf, hr, resp, sent)
     end
   end
@@ -767,7 +979,7 @@ defmodule MuroHttp.Client do
           {:error, conn, fail_out(resp, :protocol, "pushback", sent, 0, 0, false, 0, false, true)}
         else
           conn = Conn.pushback(conn, binary_part(buf, end_at, byte_size(buf) - end_at))
-          {:ok, conn, done_h1(resp, sent)}
+          {:ok, Conn.commit_reuse(conn), done_h1(resp, sent)}
         end
 
       mode == :bmLength ->
@@ -821,7 +1033,7 @@ defmodule MuroHttp.Client do
 
   defp fill_length(conn, have, cl, resp, sent) do
     if byte_size(have) >= cl do
-      {:ok, conn, done_h1(%{resp | body: have}, sent)}
+      {:ok, Conn.commit_reuse(conn), done_h1(%{resp | body: have}, sent)}
     else
       case Conn.read_some(conn) do
         {:ok, conn, bin} ->
@@ -961,7 +1173,7 @@ defmodule MuroHttp.Client do
         conn
       end
 
-    {:ok, conn, done_h1(resp, sent)}
+    {:ok, Conn.commit_reuse(conn), done_h1(resp, sent)}
   end
 
   defp read_close_body(conn, buf, end_at, resp, sent) do
@@ -982,7 +1194,7 @@ defmodule MuroHttp.Client do
   defp close_loop(conn, resp, sent) do
     case Conn.read_some(conn) do
       :eof ->
-        {:ok, conn, done_h1(resp, sent)}
+        {:ok, Conn.commit_reuse(conn), done_h1(resp, sent)}
 
       {:error, conn, err} ->
         {:error, conn, fail_out(resp, err, "reading body", sent, 0, 0, false, 0, false, true)}

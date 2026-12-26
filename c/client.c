@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -34,6 +35,7 @@
 #define CL_HDR (16384 + 1)
 #define CL_BODY (8u * 1024u * 1024u)
 #define CL_HDRS 64
+#define CL_POOL_KEY 4096
 
 typedef struct {
   int fd;
@@ -272,6 +274,33 @@ static int set_nb(int fd) {
   return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
+static int set_cloexec(int fd) {
+  int fl = fcntl(fd, F_GETFD, 0);
+  if (fl < 0) return -1;
+  return fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
+static int io_buffered(const Io *io) { return io && io->push && io->push_off < io->push_n; }
+
+/* 1 when the idle socket has already been closed or has unexpected
+   bytes. 0 when a zero-wait poll sees nothing. */
+static int io_stale(Io *io) {
+  struct pollfd p;
+  int r, err = 0;
+  socklen_t el = sizeof err;
+  if (!io || io->fd < 0) return 1;
+  if (io_buffered(io)) return 1;
+  if (getsockopt(io->fd, SOL_SOCKET, SO_ERROR, &err, &el) < 0 || err) return 1;
+  if (io->ssl && SSL_pending(io->ssl) > 0) return 1;
+  p.fd = io->fd;
+  p.events = POLLIN;
+  p.revents = 0;
+  r = poll(&p, 1, 0);
+  if (r < 0) return errno == EINTR ? io_stale(io) : 1;
+  if (r == 0) return 0;
+  return 1;
+}
+
 static int tcp_connect(Io *io, const char *host, uint64_t port) {
   char portbuf[16];
   struct addrinfo hints, *res = NULL, *ai;
@@ -290,7 +319,7 @@ static int tcp_connect(Io *io, const char *host, uint64_t port) {
     int so = 1;
     if (fd < 0) continue;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &so, sizeof so);
-    if (set_nb(fd) < 0) {
+    if (set_nb(fd) < 0 || set_cloexec(fd) < 0) {
       close(fd);
       continue;
     }
@@ -344,6 +373,167 @@ static int wait_fd_fd(Io *io, int fd, int wr) {
     return -1;
   }
   return 0;
+}
+
+/* Idle HTTP/1.1 sockets. The key is scheme, host, port, the proxy
+   authority when the request is proxied, and the CA file and directory.
+   Plain and TLS never share a socket, a redirect to another origin does
+   not take this one, and a different trust store runs its own handshake.
+   Newest is last. The oldest is dropped when the pool is full. */
+typedef struct {
+  int fd;
+  SSL *ssl;
+  SSL_CTX *ctx;
+  uint8_t *push;
+  size_t push_n, push_cap, push_off;
+  char key[CL_POOL_KEY];
+} PoolSlot;
+
+static PoolSlot g_pool[MURO_CLIENT_POOL_MAX];
+static int g_pool_n;
+static atomic_flag g_pool_flag = ATOMIC_FLAG_INIT;
+
+static void pool_lock(void) {
+  while (atomic_flag_test_and_set_explicit(&g_pool_flag, memory_order_acquire)) {
+  }
+}
+
+static void pool_unlock(void) { atomic_flag_clear_explicit(&g_pool_flag, memory_order_release); }
+
+static void slot_close(PoolSlot *s) {
+  Io io;
+  if (!s) return;
+  io_init(&io, 0);
+  io.fd = s->fd;
+  io.ssl = s->ssl;
+  io.ctx = s->ctx;
+  io.push = s->push;
+  io.push_n = s->push_n;
+  io.push_cap = s->push_cap;
+  io.push_off = s->push_off;
+  io_close(&io);
+  memset(s, 0, sizeof *s);
+  s->fd = -1;
+}
+
+static void io_install(Io *io, PoolSlot *s) {
+  io->fd = s->fd;
+  io->ssl = s->ssl;
+  io->ctx = s->ctx;
+  io->push = s->push;
+  io->push_n = s->push_n;
+  io->push_cap = s->push_cap;
+  io->push_off = s->push_off;
+  s->fd = -1;
+  s->ssl = NULL;
+  s->ctx = NULL;
+  s->push = NULL;
+  s->push_n = s->push_cap = s->push_off = 0;
+}
+
+static void io_detach(Io *io, PoolSlot *s) {
+  memset(s, 0, sizeof *s);
+  s->fd = io->fd;
+  s->ssl = io->ssl;
+  s->ctx = io->ctx;
+  s->push = io->push;
+  s->push_n = io->push_n;
+  s->push_cap = io->push_cap;
+  s->push_off = io->push_off;
+  io->fd = -1;
+  io->ssl = NULL;
+  io->ctx = NULL;
+  io->push = NULL;
+  io->push_n = io->push_cap = io->push_off = 0;
+}
+
+static void fold_copy(char *d, size_t cap, const char *s) {
+  size_t i = 0;
+  if (!s) s = "";
+  for (; s[i] && i + 1 < cap; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+    d[i] = (char)c;
+  }
+  d[i] = 0;
+}
+
+static int pool_key(char *dst, size_t cap, uint64_t sch, const char *host, uint64_t port,
+                    const char *phost, uint64_t pport, int proxied, const char *ca_file,
+                    const char *ca_path) {
+  char h[512], p[512];
+  int n;
+  fold_copy(h, sizeof h, host);
+  fold_copy(p, sizeof p, proxied ? phost : "");
+  if (!ca_file) ca_file = "";
+  if (!ca_path) ca_path = "";
+  n = snprintf(dst, cap, "%llu|%s|%llu|%s|%llu|%s|%s", (unsigned long long)sch, h,
+               (unsigned long long)port, p, proxied ? (unsigned long long)pport : 0ull, ca_file, ca_path);
+  return (n < 0 || (size_t)n >= cap) ? -1 : 0;
+}
+
+/* 1 when io now owns a live idle socket for key. Stale slots are closed
+   and skipped so one dead idle socket does not fail the caller. */
+static int pool_take(const char *key, Io *io) {
+  int64_t deadline = io->deadline;
+  for (;;) {
+    PoolSlot slot;
+    int found = 0, i;
+    memset(&slot, 0, sizeof slot);
+    slot.fd = -1;
+    pool_lock();
+    for (i = g_pool_n - 1; i >= 0; i--) {
+      if (strcmp(g_pool[i].key, key) != 0) continue;
+      slot = g_pool[i];
+      if (i + 1 < g_pool_n)
+        memmove(&g_pool[i], &g_pool[i + 1], (size_t)(g_pool_n - i - 1) * sizeof(PoolSlot));
+      g_pool_n--;
+      found = 1;
+      break;
+    }
+    pool_unlock();
+    if (!found) return 0;
+    io_install(io, &slot);
+    if (!io_stale(io)) return 1;
+    io_close(io);
+    io_init(io, deadline);
+  }
+}
+
+static void pool_store(const char *key, Io *io) {
+  PoolSlot slot, evict;
+  int evicting = 0;
+  memset(&evict, 0, sizeof evict);
+  evict.fd = -1;
+  if (!key || !io || io->fd < 0 || io_buffered(io) || io_stale(io)) {
+    io_close(io);
+    return;
+  }
+  memset(&slot, 0, sizeof slot);
+  /* io_detach clears the slot, so the key is copied after it. */
+  io_detach(io, &slot);
+  snprintf(slot.key, sizeof slot.key, "%s", key);
+  pool_lock();
+  if (g_pool_n >= MURO_CLIENT_POOL_MAX) {
+    evict = g_pool[0];
+    memmove(&g_pool[0], &g_pool[1], (size_t)(g_pool_n - 1) * sizeof(PoolSlot));
+    g_pool_n--;
+    evicting = 1;
+  }
+  g_pool[g_pool_n++] = slot;
+  pool_unlock();
+  if (evicting) slot_close(&evict);
+}
+
+void muro_client_pool_flush(void) {
+  PoolSlot old[MURO_CLIENT_POOL_MAX];
+  int n, i;
+  pool_lock();
+  n = g_pool_n;
+  if (n) memcpy(old, g_pool, (size_t)n * sizeof(PoolSlot));
+  g_pool_n = 0;
+  pool_unlock();
+  for (i = 0; i < n; i++) slot_close(&old[i]);
 }
 
 static void set_disp(MuroClientResponse *out, int sent, uint64_t last_id, uint64_t sid, int has_go,
@@ -648,10 +838,11 @@ static int append_body(uint8_t **body, size_t *blen, size_t *bcap, const uint8_t
   return 0;
 }
 
-static int read_h1(Io *io, int rk, MuroClientResponse *out, int sent) {
+static int read_h1(Io *io, int rk, MuroClientResponse *out, int sent, int *keep) {
   uint8_t *buf = NULL;
   size_t n = 0, cap = 0;
   int infos = 0;
+  if (keep) *keep = 0;
   resp_HeadRes hr;
   resp_RespStatus st;
   uint64_t end, code;
@@ -748,6 +939,8 @@ static int read_h1(Io *io, int rk, MuroClientResponse *out, int sent) {
     free(buf);
     set_disp(out, sent, 0, 0, 0, 0, 0, 1);
     out->error = 0;
+    out->error_msg = NULL;
+    if (keep) *keep = resp_headKeep(hr) == resp_muro__tag_Keep_kKeep;
     return 0;
   }
   if (mode == resp_muro__tag_BodyMode_bmLength) {
@@ -791,6 +984,8 @@ static int read_h1(Io *io, int rk, MuroClientResponse *out, int sent) {
     }
     set_disp(out, sent, 0, 0, 0, 0, 0, 1);
     out->error = 0;
+    out->error_msg = NULL;
+    if (keep) *keep = resp_headKeep(hr) == resp_muro__tag_Keep_kKeep;
     return 0;
   }
   if (mode == resp_muro__tag_BodyMode_bmChunked) {
@@ -872,6 +1067,8 @@ static int read_h1(Io *io, int rk, MuroClientResponse *out, int sent) {
     free(buf);
     set_disp(out, sent, 0, 0, 0, 0, 0, 1);
     out->error = 0;
+    out->error_msg = NULL;
+    if (keep) *keep = resp_headKeep(hr) == resp_muro__tag_Keep_kKeep;
     return 0;
   }
   /* close-delimited */
@@ -905,6 +1102,8 @@ static int read_h1(Io *io, int rk, MuroClientResponse *out, int sent) {
     }
     set_disp(out, sent, 0, 0, 0, 0, 0, 1);
     out->error = 0;
+    out->error_msg = NULL;
+    if (keep) *keep = resp_headKeep(hr) == resp_muro__tag_Keep_kKeep;
     return 0;
   }
 }
@@ -951,7 +1150,9 @@ static int write_h1(Io *io, int *sent, const char *method, const char *target, c
     if (wr_piece(io, sent, val, strlen(val)) < 0) return -1;
     if (wr_piece(io, sent, "\r\n", 2) < 0) return -1;
   }
-  if (wr_piece(io, sent, "Connection: close\r\n\r\n", 21) < 0) return -1;
+  /* HTTP/1.1 persistence is the default. creq rejects a caller Connection
+     header, so the host does not emit one. */
+  if (wr_piece(io, sent, "\r\n", 2) < 0) return -1;
   if (blen && wr_piece(io, sent, body, blen) < 0) return -1;
   return 0;
 }
@@ -1766,21 +1967,86 @@ static void clear_headers(MuroClientResponse *out) {
   out->alt_port = 0;
 }
 
+static int open_fresh(Io *io, const MuroClientConfig *cfg, MuroClientResponse *out, npx_Route route,
+                      const char *host, uint64_t port, int v6, uint64_t sch, const char *phost,
+                      uint64_t pport, int *sent) {
+  int verified = 0;
+  if (route != npx_muro__tag_Route_rtDirect) {
+    if (tcp_connect(io, phost, pport) < 0) {
+      fail_out(out, io->err ? io->err : MURO_CLIENT_ERR_PROXY, "proxy connect", 0, 0, 0, 0, 0, 0, 0);
+      io_close(io);
+      return -1;
+    }
+  } else if (tcp_connect(io, host, port) < 0) {
+    fail_out(out, io->err ? io->err : MURO_CLIENT_ERR_CONNECT, "connect", 0, 0, 0, 0, 0, 0, 0);
+    io_close(io);
+    return -1;
+  }
+  if (route == npx_muro__tag_Route_rtConnect) {
+    char cauth[640];
+    MuroClientResponse tun;
+    memset(&tun, 0, sizeof tun);
+    if (fmt_authority(cauth, sizeof cauth, host, v6, port) < 0 ||
+        !creq_authorityOk(S(cauth, strlen(cauth)))) {
+      fail_out(out, MURO_CLIENT_ERR_PROXY, "connect target", 0, 0, 0, 0, 0, 0, 0);
+      io_close(io);
+      return -1;
+    }
+    if (write_h1(io, sent, "CONNECT", cauth, creq_muro__tag_TargetKind_tkAuthority, cauth, NULL, 0, NULL,
+                 0) < 0) {
+      fail_out(out, io->err ? io->err : MURO_CLIENT_ERR_PROXY, "connect", 0, 0, 0, 0, 0, 0, 0);
+      muro_client_response_free(&tun);
+      io_close(io);
+      return -1;
+    }
+    /* CONNECT bytes are not the origin request. */
+    *sent = 0;
+    if (read_h1(io, 2, &tun, 1, NULL) < 0 || tun.status < 200 || tun.status > 299) {
+      fail_out(out, MURO_CLIENT_ERR_PROXY, "connect status", 0, 0, 0, 0, 0, 0, 0);
+      muro_client_response_free(&tun);
+      io_close(io);
+      return -1;
+    }
+    muro_client_response_free(&tun);
+  }
+  if (sch == 2) {
+    tlsn_SchemeK sk = tlsn_muro__tag_SchemeK_skHttps;
+    if (tls_handshake(io, cfg, host, v6, sch, &verified) < 0) {
+      int err = io->err ? io->err : MURO_CLIENT_ERR_TLS;
+      if (!tlsn_maySend(sk, 0)) err = io->err == MURO_CLIENT_ERR_UNVERIFIED ? MURO_CLIENT_ERR_UNVERIFIED : err;
+      fail_out(out, err, "tls", 0, 0, 0, 0, 0, 0, 0);
+      out->verified = 0;
+      io_close(io);
+      return -1;
+    }
+    out->verified = verified;
+  } else {
+    if (!tlsn_maySend(tlsn_muro__tag_SchemeK_skHttp, 0)) {
+      fail_out(out, MURO_CLIENT_ERR_UNVERIFIED, "scheme", 0, 0, 0, 0, 0, 0, 0);
+      io_close(io);
+      return -1;
+    }
+    out->verified = 1;
+  }
+  return 0;
+}
+
 static int do_round(const MuroClientConfig *cfg, MuroClientResponse *out, const char *method,
                     const char *url, const MuroClientHeader *hs, size_t nh, const uint8_t *body,
                     size_t blen, int64_t deadline) {
-  char host[512], auth[576], target[CL_URL], absu[CL_URL];
+  char host[512], auth[576], target[CL_URL], absu[CL_URL], key[CL_POOL_KEY];
   uint64_t port = 0, sch = 0;
-  int v6 = 0, verified = 0, sent = 0, use_h2 = 0;
-  Io io;
+  int v6 = 0, allow_pool = 0, attempt;
   npx_Route route;
   uint8_t hit = 0;
   char phost[512];
   uint64_t pport = 0, psch = 0;
-  int pv6 = 0;
+  int pv6 = 0, proxied = 0;
   creq_Meth meth;
   uint64_t rk;
-  io_init(&io, deadline);
+  const char *scheme;
+  phost[0] = 0;
+  absu[0] = 0;
   if (host_of(url, host, sizeof host, &port, &sch, &v6) < 0 || (sch != 1 && sch != 2)) {
     fail_out(out, MURO_CLIENT_ERR_REQUEST, "url", 0, 0, 0, 0, 0, 0, 0);
     return -1;
@@ -1799,112 +2065,89 @@ static int do_round(const MuroClientConfig *cfg, MuroClientResponse *out, const 
     fail_out(out, MURO_CLIENT_ERR_PROXY, "proxy route", 0, 0, 0, 0, 0, 0, 0);
     return -1;
   }
-  if (route != npx_muro__tag_Route_rtDirect) {
-    if (host_of(cfg->proxy, phost, sizeof phost, &pport, &psch, &pv6) < 0 || psch != 1) {
-      fail_out(out, MURO_CLIENT_ERR_PROXY, "proxy url", 0, 0, 0, 0, 0, 0, 0);
-      return -1;
-    }
-    if (tcp_connect(&io, phost, pport) < 0) {
-      fail_out(out, io.err ? io.err : MURO_CLIENT_ERR_PROXY, "proxy connect", 0, 0, 0, 0, 0, 0, 0);
-      io_close(&io);
-      return -1;
-    }
-  } else if (tcp_connect(&io, host, port) < 0) {
-    fail_out(out, io.err ? io.err : MURO_CLIENT_ERR_CONNECT, "connect", 0, 0, 0, 0, 0, 0, 0);
-    io_close(&io);
+  proxied = route != npx_muro__tag_Route_rtDirect;
+  if (proxied && (host_of(cfg->proxy, phost, sizeof phost, &pport, &psch, &pv6) < 0 || psch != 1)) {
+    fail_out(out, MURO_CLIENT_ERR_PROXY, "proxy url", 0, 0, 0, 0, 0, 0, 0);
     return -1;
   }
-  if (route == npx_muro__tag_Route_rtConnect) {
-    char cauth[640];
-    MuroClientResponse tun;
-    memset(&tun, 0, sizeof tun);
-    if (fmt_authority(cauth, sizeof cauth, host, v6, port) < 0 ||
-        !creq_authorityOk(S(cauth, strlen(cauth)))) {
-      fail_out(out, MURO_CLIENT_ERR_PROXY, "connect target", 0, 0, 0, 0, 0, 0, 0);
-      io_close(&io);
-      return -1;
-    }
-    if (write_h1(&io, &sent, "CONNECT", cauth, creq_muro__tag_TargetKind_tkAuthority, cauth, NULL, 0,
-                 NULL, 0) < 0) {
-      fail_out(out, io.err ? io.err : MURO_CLIENT_ERR_PROXY, "connect", 0, 0, 0, 0, 0, 0, 0);
-      muro_client_response_free(&tun);
-      io_close(&io);
-      return -1;
-    }
-    /* CONNECT bytes are not the origin request. */
-    sent = 0;
-    if (read_h1(&io, 2, &tun, 1) < 0 || tun.status < 200 || tun.status > 299) {
-      fail_out(out, MURO_CLIENT_ERR_PROXY, "connect status", 0, 0, 0, 0, 0, 0, 0);
-      muro_client_response_free(&tun);
-      io_close(&io);
-      return -1;
-    }
-    muro_client_response_free(&tun);
-  }
   if (route == npx_muro__tag_Route_rtForward) {
-    const char *scheme = sch == 2 ? "https" : "http";
+    scheme = sch == 2 ? "https" : "http";
     int nn = snprintf(absu, sizeof absu, "%s://%s%s", scheme, auth, target);
-    if (nn < 0 || (size_t)nn >= sizeof absu ||
-        !creq_absoluteOk(S(absu, strlen(absu)))) {
+    if (nn < 0 || (size_t)nn >= sizeof absu || !creq_absoluteOk(S(absu, strlen(absu)))) {
       fail_out(out, MURO_CLIENT_ERR_REQUEST, "absolute-form", 0, 0, 0, 0, 0, 0, 0);
-      io_close(&io);
       return -1;
     }
   }
-  if (sch == 2) {
-    tlsn_SchemeK sk = tlsn_muro__tag_SchemeK_skHttps;
-    if (tls_handshake(&io, cfg, host, v6, sch, &verified) < 0) {
-      int err = io.err ? io.err : MURO_CLIENT_ERR_TLS;
-      if (!tlsn_maySend(sk, 0)) err = io.err == MURO_CLIENT_ERR_UNVERIFIED ? MURO_CLIENT_ERR_UNVERIFIED : err;
-      fail_out(out, err, "tls", 0, 0, 0, 0, 0, 0, 0);
-      out->verified = 0;
-      io_close(&io);
-      return -1;
-    }
-    out->verified = verified;
-  } else {
-    if (!tlsn_maySend(tlsn_muro__tag_SchemeK_skHttp, 0)) {
-      fail_out(out, MURO_CLIENT_ERR_UNVERIFIED, "scheme", 0, 0, 0, 0, 0, 0, 0);
-      io_close(&io);
-      return -1;
-    }
-    out->verified = 1;
-  }
-  use_h2 = io.ssl ? alpn_proto(io.ssl) == 2 : cfg->http2_prior;
+  (void)pv6;
+  /* Cleartext prior-knowledge HTTP/2 must not take an HTTP/1.1 socket. */
+  if (pool_key(key, sizeof key, sch, host, port, phost, pport, proxied, cfg->ca_file, cfg->ca_path) == 0 &&
+      !(cfg->http2_prior && sch == 1))
+    allow_pool = 1;
   meth = creq_methOf(S(method, strlen(method)));
   rk = creq_respKindWord(meth);
-  if (use_h2) {
-    const char *scheme = sch == 2 ? "https" : "http";
-    out->proto = 2;
-    if (h2_exchange(&io, out, method, scheme, auth, target, hs, nh, body, blen, (int)rk) < 0) {
-      io_close(&io);
+  scheme = sch == 2 ? "https" : "http";
+  for (attempt = 0; attempt < 2; attempt++) {
+    Io io;
+    int from_pool = 0, sent = 0, use_h2 = 0, keep = 0, rc;
+    io_init(&io, deadline);
+    if (attempt == 0 && allow_pool && pool_take(key, &io)) {
+      from_pool = 1;
+      if (sch == 2) {
+        if (!tlsn_maySend(tlsn_muro__tag_SchemeK_skHttps, 1)) {
+          fail_out(out, MURO_CLIENT_ERR_UNVERIFIED, "tls", 0, 0, 0, 0, 0, 0, 0);
+          out->verified = 0;
+          io_close(&io);
+          return -1;
+        }
+      } else if (!tlsn_maySend(tlsn_muro__tag_SchemeK_skHttp, 0)) {
+        fail_out(out, MURO_CLIENT_ERR_UNVERIFIED, "scheme", 0, 0, 0, 0, 0, 0, 0);
+        io_close(&io);
+        return -1;
+      }
+      out->verified = 1;
+    } else if (open_fresh(&io, cfg, out, route, host, port, v6, sch, phost, pport, &sent) < 0) {
       return -1;
     }
-  } else {
-    int wr;
-    const char *tgt = route == npx_muro__tag_Route_rtForward ? absu : target;
-    creq_TargetKind tk = route == npx_muro__tag_Route_rtForward ? creq_muro__tag_TargetKind_tkAbsolute
-                                                                : creq_muro__tag_TargetKind_tkOrigin;
-    out->proto = 1;
-    wr = write_h1(&io, &sent, method, tgt, tk, auth, hs, nh, body, blen);
-    if (wr == -2) {
-      fail_out(out, MURO_CLIENT_ERR_REQUEST, "request", sent, 0, 0, 0, 0, 0, 0);
-      io_close(&io);
-      return -1;
+    sent = 0;
+    use_h2 = io.ssl ? alpn_proto(io.ssl) == 2 : cfg->http2_prior;
+    if (use_h2) {
+      out->proto = 2;
+      rc = h2_exchange(&io, out, method, scheme, auth, target, hs, nh, body, blen, (int)rk);
+      keep = 0;
+    } else {
+      int wr;
+      const char *tgt = route == npx_muro__tag_Route_rtForward ? absu : target;
+      creq_TargetKind tk = route == npx_muro__tag_Route_rtForward ? creq_muro__tag_TargetKind_tkAbsolute
+                                                                  : creq_muro__tag_TargetKind_tkOrigin;
+      out->proto = 1;
+      wr = write_h1(&io, &sent, method, tgt, tk, auth, hs, nh, body, blen);
+      if (wr == -2) {
+        fail_out(out, MURO_CLIENT_ERR_REQUEST, "request", sent, 0, 0, 0, 0, 0, 0);
+        io_close(&io);
+        return -1;
+      }
+      if (wr < 0) {
+        fail_out(out, io.err ? io.err : MURO_CLIENT_ERR_CLOSED, "writing request", sent, 0, 0, 0, 0, 0, 0);
+        rc = -1;
+      } else if (read_h1(&io, (int)rk, out, sent, &keep) < 0) {
+        rc = -1;
+      } else {
+        out->proto = 1;
+        rc = 0;
+      }
     }
-    if (wr < 0) {
-      fail_out(out, io.err ? io.err : MURO_CLIENT_ERR_CLOSED, "writing request", sent, 0, 0, 0, 0, 0, 0);
+    /* A pooled socket the peer closed before this request wrote a byte
+       is not the answer. Open a new one. */
+    if (rc < 0 && from_pool && !use_h2 && sent == 0 && out->error != MURO_CLIENT_ERR_REQUEST &&
+        attempt == 0) {
       io_close(&io);
-      return -1;
+      continue;
     }
-    if (read_h1(&io, (int)rk, out, sent) < 0) {
-      io_close(&io);
-      return -1;
-    }
-    out->proto = 1;
+    if (rc == 0 && keep && allow_pool && !use_h2) pool_store(key, &io);
+    else io_close(&io);
+    return rc;
   }
-  io_close(&io);
-  return 0;
+  return -1;
 }
 
 void muro_client_config_init(MuroClientConfig *cfg) {

@@ -166,10 +166,14 @@ runs `c/test_client` against
 host. It speaks HTTP/1.1 and HTTP/2. There is no extra binary. Call
 it from a Mix application that depends on `muro_http`.
 
-HTTP/1.1 writes `Connection: close` and uses one connection per
-response. Cleartext stays HTTP/1.1 unless `http2_prior: true`, which
-writes the HTTP/2 connection preface. TLS uses `:ssl` with peer
-verification, TLS 1.2 or later, and ALPN `h2` then `http/1.1`.
+HTTP/1.1 does not send `Connection`. A response framed by
+`Content-Length` or chunked encoding returns to a pool of at most 8
+idle connections when the peer did not ask to close. The pool key is
+scheme, host, and port, and a proxied request keeps the proxy in that
+key. The CA file and directory are part of the key. Cleartext stays
+HTTP/1.1 unless `http2_prior: true`, which writes the HTTP/2
+connection preface and does not use the pool. TLS uses `:ssl` with
+peer verification, TLS 1.2 or later, and ALPN `h2` then `http/1.1`.
 `alpn_http11_only: true` offers only `http/1.1`. An empty ALPN result
 on TLS is HTTP/1.1. The OTP hostname check is not used. The host
 reads DNS SANs, IP SANs, and the CN, and calls `MuroHttp.TlsAuth`.

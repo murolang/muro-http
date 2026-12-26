@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- HTTP/1.1 client keep-alive. The C and Elixir hosts no longer send
+  `Connection: close`. A response framed by `Content-Length` or
+  chunked encoding returns to a pool of at most 8 idle connections
+  when the response book says to keep the socket. The pool key is
+  scheme, host, and port, and a proxied request includes the proxy,
+  so plain and TLS sockets stay apart and a redirect to another
+  origin does not reuse the previous socket. The CA file and CA
+  directory are part of the key, so a different trust store does not
+  reuse a socket. An idle socket the peer
+  has closed is dropped and the request opens a new one. A
+  close-delimited body, `Connection: close`, a protocol error, or a
+  failed read is not reused. HTTP/2 connections are not pooled.
+
 - Elixir client host. `MuroHttp.Client` speaks HTTP/1.1 and HTTP/2
   on `:gen_tcp` and `:ssl`, driven by the emitted client books.
   `exchange/2` returns the RFC 9113 section 8.7 disposition and the

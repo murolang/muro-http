@@ -79,13 +79,23 @@ typedef struct MuroClientResponse {
 
 void muro_client_config_init(MuroClientConfig *cfg);
 
+/* Idle HTTP/1.1 connections the host may reuse. An http socket and an
+   https socket do not share a slot. A proxied connection is keyed with
+   its proxy as well as the origin. The CA file and CA directory are
+   part of the key, so a different trust store does not reuse a socket. */
+#define MURO_CLIENT_POOL_MAX 8
+
 /* 0 when an HTTP response was read (any status). A transport or policy
    failure returns the MURO_CLIENT_ERR_* code and still fills disposition
-   and retry from the book. out is cleared on entry. */
+   and retry from the book. out is cleared on entry. A reusable HTTP/1.1
+   connection stays in the idle pool instead of being closed. */
 int muro_client_exchange(const MuroClientConfig *cfg, const MuroClientRequest *req,
                          MuroClientResponse *out);
 
 void muro_client_response_free(MuroClientResponse *out);
+
+/* Drop idle pooled connections. A request in progress is not affected. */
+void muro_client_pool_flush(void);
 
 /* Book retry decision. idempotent is the caller flag. */
 int muro_client_retry_allowed(int retry, int idempotent);
