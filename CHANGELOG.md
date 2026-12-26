@@ -10,6 +10,16 @@
   and `SumReply`. `c/muro-grpc` and `c/muro-arena` call that codec.
   Wire status codes are unchanged.
 
+- Reverse-proxy policy book. `priv/muro/http/rproxy.muro`
+  (`rpx_`, `MuroHttp.Rproxy`) decides which accepted inbound
+  request may be forwarded (`GET` and `HEAD`, origin-form or
+  absolute-form `http` or `https`, and no body), which hop-by-hop
+  and `Connection`-nominated header names to drop, and which
+  status an upstream failure becomes (504, 503, 502, or 500). A
+  received HTTP status, including a 3xx, is not an input of that
+  map. The book does not dial, listen, or write bytes, and the
+  host is unchanged.
+
 - Arena unary gRPC. `c/muro-arena` serves
   `POST /benchmark.BenchmarkService/GetSum` with the same book as
   `c/muro-grpc`. Cleartext prior-knowledge HTTP/2 and TLS HTTP/2
@@ -66,8 +76,9 @@
 
 - Unary gRPC over HTTP/2. `priv/muro/grpc/grpc.muro` checks the
   length-prefixed frame, `application/grpc` and `application/grpc+`
-  content types, `te: trailers`, the status map, and the int32
-  codec for `SumRequest` and `SumReply`. `MuroHttpResponse.trailers`
+  content types, `te: trailers`, and the status map, and
+  `examples/grpc/getsum.c` codes the int32 `SumRequest` and
+  `SumReply`. `MuroHttpResponse.trailers`
   is a second HTTP/2 `HEADERS` block with `END_STREAM` after `DATA`.
   `examples/grpc` serves `POST /benchmark.BenchmarkService/GetSum`
   on cleartext prior-knowledge HTTP/2 and on TLS with ALPN `h2`

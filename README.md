@@ -540,6 +540,7 @@ and the wait. The backend contract is
 | [docs/grpc.md](docs/grpc.md) | Unary gRPC over HTTP/2: framing, status map, and the GetSum example |
 | [docs/host.md](docs/host.md) | C server loop, reply order, writing a backend, limits |
 | [docs/client.md](docs/client.md) | C and Elixir HTTP clients: HTTP/1.1 and HTTP/2, redirects, proxy, TLS names, retry |
+| [docs/reverse-proxy.md](docs/reverse-proxy.md) | Server reverse-proxy policy: which request may be forwarded, hop-by-hop headers, upstream failure status |
 | [docs/examples.md](docs/examples.md) | Hello, stream, JSON, challenge, static, arena, and gRPC servers |
 | [docs/emitted.md](docs/emitted.md) | What muro emits and what is hand-written |
 | [docs/check.md](docs/check.md) | Book checks and C drivers |

@@ -5,6 +5,7 @@
 /tmp/
 c/test_classify
 c/test_response
+c/test_rproxy
 c/test_conn
 c/test_sess
 c/test_admit
