@@ -44,11 +44,13 @@ into storage on the response), `c/step.h`, `c/step_book.c`,
 into the `-tls` binaries. `c/host_h2.c` is the HTTP/2 connection
 engine. It calls the emitted `h2`, `hpack`, and `h2sem` books and
 does not link OpenSSL.
-`c/client.c` and `c/client_hpack.c` are the HTTP client host. They
+`c/client.c` and `c/client_hpack.c` are the C HTTP client host. They
 call the emitted `response`, `creq`, `url`, `redir`, `altsvc`,
 `proxy`, `tlsauth`, and `h2client` books, and the same `h2`, `hpack`,
-and `h2sem` books as the server. `c/client.c` links OpenSSL. See
-[client.md](client.md).
+and `h2sem` books as the server. `c/client.c` links OpenSSL.
+`MuroHttp.Client` (`lib/muro_http/client.ex`) is the Elixir host for
+those books. It performs `:gen_tcp` and `:ssl` and speaks HTTP/1.1
+and HTTP/2. See [client.md](client.md).
 `examples/adapter/mem.c` is the socket-free backend. The step
 calls the books. It does not replace them.
 `priv/muro/http/step.muro` is a checked slice of that step, emitted
