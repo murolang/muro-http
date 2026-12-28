@@ -18,6 +18,7 @@
 
 #define HOST_IN_MAX_CHUNK_LINE 4096u
 #define HOST_IN_MAX_TRAILERS 16384u
+#define HOST_IN_SCRATCH_CAP 2048u
 
 struct HostIn;
 
@@ -42,7 +43,9 @@ struct HostIn {
   /* "/?query" when an absolute-form URI had an empty path and a query.
      Freed by host_in_reset. Other request slices stay in the recv buffer. */
   uint8_t *abs_buf;
-  uint8_t scratch[2048];
+  /* Lazily allocated (HOST_IN_SCRATCH_CAP) only when a streamed chunked
+     body reads past the initial capture buffer. Freed by host_in_reset. */
+  uint8_t *scratch;
   size_t scratch_len;
   size_t scratch_off;
   Ck ck;
