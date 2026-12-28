@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
@@ -447,14 +448,23 @@ int ws_accept_key(const uint8_t *key, size_t key_n, char out[29]) {
   }
   while (key_n > 0 && (key[key_n - 1] == ' ' || key[key_n - 1] == '\t')) key_n--;
   ctx = EVP_MD_CTX_new();
-  if (!ctx) return -1;
+  if (!ctx) {
+    ERR_clear_error();
+    return -1;
+  }
   ok = EVP_DigestInit_ex(ctx, EVP_sha1(), NULL) == 1 &&
        (key_n == 0 || EVP_DigestUpdate(ctx, key, key_n) == 1) &&
        EVP_DigestUpdate(ctx, WS_GUID, sizeof WS_GUID - 1) == 1 &&
        EVP_DigestFinal_ex(ctx, md, &mdn) == 1 && mdn == SHA_DIGEST_LENGTH;
   EVP_MD_CTX_free(ctx);
-  if (!ok) return -1;
-  if (EVP_EncodeBlock((unsigned char *)out, md, SHA_DIGEST_LENGTH) != 28) return -1;
+  if (!ok) {
+    ERR_clear_error();
+    return -1;
+  }
+  if (EVP_EncodeBlock((unsigned char *)out, md, SHA_DIGEST_LENGTH) != 28) {
+    ERR_clear_error();
+    return -1;
+  }
   out[28] = '\0';
   return 0;
 }

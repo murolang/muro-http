@@ -2236,6 +2236,7 @@ static void slot_event(Server *sv, Slot *s, const HostEv *ev) {
       s->wr_blocked = 0;
       resume_write(sv, s);
     }
+    if (s->used) sync_slot_deadline(sv, s);
     return;
   }
   if (s->used && s->wr_blocked) {
@@ -3381,6 +3382,10 @@ static void read_pending(Server *sv) {
   while (nskip > 0 && sv->tls_pend_n < sv->tls_pend_cap) {
     sv->tls_pend[sv->tls_pend_n++] = skipped[--nskip];
   }
+  while (nskip > 0) {
+    Slot *s = slot_at(sv, skipped[--nskip]);
+    s->in_tls_pend = 0;
+  }
 }
 
 /* 1 when a transport read on this slot last returned EAGAIN waiting
@@ -3495,11 +3500,11 @@ int host_io_once(int watch_fd) {
     body->want_write = saved_wr;
     body->rd_blocked = saved_rb;
     sync_watch(sv, body);
-    sync_slot_deadline(sv, body);
   }
   if (n < 0) {
     sv->now_ms = 0;
     io_depth -= 1;
+    if (body && body->used && body->fd == watch_fd) sync_slot_deadline(sv, body);
     return -1;
   }
   note_drain(sv);
@@ -3545,7 +3550,10 @@ int host_io_once(int watch_fd) {
   if (sv->xt) read_pending(sv);
   sv->now_ms = 0;
   io_depth -= 1;
-  if (body && body->used && body->fd == watch_fd) tls_note_pending(sv, body);
+  if (body && body->used && body->fd == watch_fd) {
+    sync_slot_deadline(sv, body);
+    tls_note_pending(sv, body);
+  }
   if (body && body->used && body->fd == watch_fd && body->body_idle && !saw_body) return -1;
   if (sv->draining && (sv->nconn == 0 || host_poll_now_ms() >= sv->drain_deadline)) return -1;
   return 0;

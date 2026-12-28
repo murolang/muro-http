@@ -267,7 +267,6 @@ struct HostH2 {
      connections keep a tiny footprint. */
   H2Rs *rs;
   int rs_cap;
-  int rs_used;
   int rs_last;
   int rs_clock;
   char date_cur[30];
@@ -1670,6 +1669,20 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     req.body_in = NULL;
     req.match = NULL;
   }
+  _Static_assert(offsetof(MuroHttpResponse, trailers) >=
+                     offsetof(MuroHttpResponse, allow_buf) +
+                         sizeof(((MuroHttpResponse *)0)->allow_buf) &&
+                     offsetof(MuroHttpResponse, trailers) -
+                         (offsetof(MuroHttpResponse, allow_buf) +
+                          sizeof(((MuroHttpResponse *)0)->allow_buf)) <
+                         sizeof(void *) &&
+                     offsetof(MuroHttpResponse, trailers_len) ==
+                         offsetof(MuroHttpResponse, trailers) +
+                             sizeof(((MuroHttpResponse *)0)->trailers) &&
+                     offsetof(MuroHttpResponse, trailers_len) +
+                         sizeof(((MuroHttpResponse *)0)->trailers_len) ==
+                         sizeof(MuroHttpResponse),
+                 "update resp zeroing in maybe_respond when changing MuroHttpResponse");
   memset(&resp, 0, offsetof(MuroHttpResponse, allow_buf));
   resp.trailers = NULL;
   resp.trailers_len = 0;
@@ -1862,7 +1875,6 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
       stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return;
   }
-  head = method_is(s, "HEAD");
   no_body = head || status == 204 || status == 304;
   /* HEAD, 204, and 304 do not call pull. A HEAD with has_length sends
      that content-length. A HEAD with an unknown length omits it.
@@ -2241,7 +2253,6 @@ static int rs_grow(HostH2 *c) {
 static void rs_invalidate(HostH2 *c) {
   int i;
   for (i = 0; i < c->rs_cap; i++) c->rs[i].ok = 0;
-  c->rs_used = 0;
   c->rs_last = -1;
   c->date_rep_len = 0;
   c->date_gen = 0;
@@ -2352,10 +2363,8 @@ static void rs_store(HostH2 *c, int status, int send_len, size_t clen, const cha
     if (rs_grow(c) < 0) return;
   }
   if (reuse >= 0) ix = reuse;
-  else if (empty >= 0) {
-    ix = empty;
-    c->rs_used++;
-  } else {
+  else if (empty >= 0) ix = empty;
+  else {
     ix = c->rs_clock & (c->rs_cap - 1);
     c->rs_clock = (c->rs_clock + 1) & (c->rs_cap - 1);
   }

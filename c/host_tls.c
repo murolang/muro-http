@@ -151,6 +151,14 @@ static void *tls_open(const MuroHttpTransport *t, int fd) {
   return c;
 }
 
+/* Hot path: tls_read and tls_write omit per-call ERR_clear_error().
+   SSL_get_error(3) checks ERR_peek_error() before WANT_READ and
+   WANT_WRITE, so the worker thread's OpenSSL error queue must stay
+   empty between calls. Every error and teardown path in this file
+   drains the queue; any other libssl or libcrypto caller running on
+   the same thread (such as c/host_ws.c, c/client.c, or a custom
+   handler) must call ERR_clear_error() before returning after an
+   OpenSSL error. */
 static ssize_t tls_read(void *conn, uint8_t *dst, size_t cap) {
   TlsConn *c = conn;
   size_t got = 0;
