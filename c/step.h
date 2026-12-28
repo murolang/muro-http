@@ -148,6 +148,8 @@ typedef struct StepOut {
    adapter's own ints. The step writes them, including while a handler
    or a response pull is still on the stack, so a nested body read sees
    the interest the image has reached. */
+enum { MURO_STEP_SPARE_CAP = 512 };
+
 typedef struct HttpStep {
   int *read_more;
   int *write_more;
@@ -182,7 +184,10 @@ typedef struct HttpStep {
   int idle_ms;
   int pend_kind;
   int spins;
-  uint8_t spare[512];
+  /* Lazily allocated (MURO_STEP_SPARE_CAP) only when status_now or
+     close_status needs to render a closing error literal. Freed by
+     muro_http_step_shutdown. */
+  uint8_t *spare;
   size_t spare_len;
   /* Header-block end carried across steps. 0 means unknown. The book
      adapter (muro_http_step in step_book.c) load/stores this as

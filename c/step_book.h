@@ -76,7 +76,7 @@ typedef struct BookStep {
   void *handler_user;
   uint64_t max_body;
   int idle_ms;
-  uint8_t spare[512];
+  uint8_t *spare;
   size_t spare_len;
   /* 100 Continue, the same bytes c/step.c keeps in HttpStep.cont.
      The book decides when the interim is owed. This buffer only

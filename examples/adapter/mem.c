@@ -132,7 +132,8 @@ static int span_ok(const Box *b, const StepOut *o) {
   }
   if (o->status && o->status_len) {
     const uint8_t *spare = b->st.spare;
-    int in_spare = o->status >= spare && o->status + o->status_len <= spare + sizeof b->st.spare;
+    int in_spare = spare && o->status >= spare &&
+                   o->status + o->status_len <= spare + MURO_STEP_SPARE_CAP;
     int in_out = o->status >= b->outb && o->status + o->status_len <= b->outb + OUT_CAP;
     if (!in_spare && !in_out) return -1;
   }
@@ -488,7 +489,8 @@ static int check_status(uint64_t max_body, const char *req, const char *code, co
     box_close(&b);
     return 1;
   }
-  if (o.status < b.st.spare || o.status + o.status_len > b.st.spare + sizeof b.st.spare) {
+  if (!b.st.spare || o.status < b.st.spare ||
+      o.status + o.status_len > b.st.spare + MURO_STEP_SPARE_CAP) {
     fail("status spare");
     box_close(&b);
     return 1;

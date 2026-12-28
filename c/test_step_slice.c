@@ -528,7 +528,8 @@ static int check_shape(int kind, const StepOut *o, http_step_Out bk, const Box *
     if (host_flags(o, 1, 1, 0, 0, name) < 0) return -1;
     if (o->bytes && o->len) return fail(name);
     if (!o->status || !o->status_len) return fail(name);
-    if (!in_range(o->status, o->status_len, b->st.spare, sizeof b->st.spare)) return fail(name);
+    if (!b->st.spare || !in_range(o->status, o->status_len, b->st.spare, MURO_STEP_SPARE_CAP))
+      return fail(name);
     if (text_ok(o, code, word, name) < 0) return -1;
     /* status_now closes from read. The image stays READ. */
     if (phase_is(b, MURO_STEP_PH_READ, name) < 0) return -1;
@@ -2364,8 +2365,8 @@ static int match_covered(const StepOut *o, http_step_Out bk, const Box *b, int f
     return fail(name);
   }
   if (bo_status(bk) == 1) {
-    if (!o->status || !o->status_len ||
-        !in_range(o->status, o->status_len, b->st.spare, sizeof b->st.spare))
+    if (!o->status || !o->status_len || !b->st.spare ||
+        !in_range(o->status, o->status_len, b->st.spare, MURO_STEP_SPARE_CAP))
       return fail(name);
     if (!status_token(o->status, o->status_len, bo_code(bk))) {
       fprintf(stderr, "%s: status token %llu\n", name, (unsigned long long)bo_code(bk));

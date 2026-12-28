@@ -530,14 +530,22 @@ static int reply_fixed(HttpStep *st, const StepIn *in, StepOut *out, int which) 
   return 0;
 }
 
+static uint8_t *ensure_spare(HttpStep *st) {
+  if (!st->spare) st->spare = malloc((size_t)MURO_STEP_SPARE_CAP);
+  return st->spare;
+}
+
 static void hand_status(HttpStep *st, const StepIn *in, StepOut *out, int which) {
   char date[30];
-  size_t n;
+  uint8_t *sp = ensure_spare(st);
+  size_t n = 0;
   copy_date(in, date);
-  n = host_copy_literal(st->spare, sizeof st->spare, which, (const uint8_t *)date, 29,
-                        st->is_head ? 1u : 0u, NULL);
+  if (sp) {
+    n = host_copy_literal(sp, (size_t)MURO_STEP_SPARE_CAP, which, (const uint8_t *)date, 29,
+                          st->is_head ? 1u : 0u, NULL);
+  }
   st->spare_len = n;
-  out->status = n ? st->spare : NULL;
+  out->status = n ? sp : NULL;
   out->status_len = n;
   out->status_now = 1;
   out->close_conn = 1;
@@ -818,6 +826,11 @@ static int take_fact(HttpStep *st, const StepIn *in, StepOut *out) {
     st->cont_len = 0;
     st->cont_off = 0;
     st->sent_100 = 0;
+    if (st->spare) {
+      free(st->spare);
+      st->spare = NULL;
+    }
+    st->spare_len = 0;
     if (!st->proto) return -1;
     interests(st, out, 1, 0);
     out->wake_at = in->now_ms + (uint64_t)st->idle_ms;
@@ -897,6 +910,11 @@ void muro_http_step_shutdown(HttpStep *st) {
   release_pull(st);
   proto_free(st->proto);
   st->proto = NULL;
+  if (st->spare) {
+    free(st->spare);
+    st->spare = NULL;
+  }
+  st->spare_len = 0;
 }
 
 static void mark_shut(HttpStep *st) { st->pend_kind = PEND_SHUT; }
@@ -971,14 +989,19 @@ void muro_http_step_close_status(HttpStep *st, const uint8_t *date, size_t date_
   } else {
     memcpy(buf, "Thu, 01 Jan 1970 00:00:00 GMT", 30);
   }
-  got = host_copy_literal(st->spare, sizeof st->spare, 1, (const uint8_t *)buf, 29,
-                          st->is_head ? 1u : 0u, NULL);
-  st->spare_len = got;
-  st->owe = 0;
-  if (got == 0) return;
-  if (msg) *msg = st->spare;
-  if (n) *n = got;
-  if (log_500) *log_500 = 1;
+  {
+    uint8_t *sp = ensure_spare(st);
+    if (sp) {
+      got = host_copy_literal(sp, (size_t)MURO_STEP_SPARE_CAP, 1, (const uint8_t *)buf, 29,
+                              st->is_head ? 1u : 0u, NULL);
+    }
+    st->spare_len = got;
+    st->owe = 0;
+    if (got == 0) return;
+    if (msg) *msg = sp;
+    if (n) *n = got;
+    if (log_500) *log_500 = 1;
+  }
 }
 
 void muro_http_step_set_phase(HttpStep *st, int phase) {

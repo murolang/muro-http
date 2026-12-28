@@ -49,10 +49,11 @@ void host_in_reset(struct HostIn *in) {
   max_body = in->max_body;
   xt = in->xt;
   xc = in->xc;
-  free(in->hold);
-  free(in->decoded);
-  free(in->nextq);
-  free(in->abs_buf);
+  if (in->hold) free(in->hold);
+  if (in->decoded) free(in->decoded);
+  if (in->nextq) free(in->nextq);
+  if (in->abs_buf) free(in->abs_buf);
+  if (in->scratch) free(in->scratch);
   memset(in, 0, sizeof *in);
   in->fd = fd;
   in->max_body = max_body;
@@ -422,7 +423,8 @@ static void save_rest(struct HostIn *in) {
   size_t n;
   uint8_t *p;
   if (in->hold_off < in->hold_len) hold_left = in->hold_len - in->hold_off;
-  if (in->scratch_off < in->scratch_len) scratch_left = in->scratch_len - in->scratch_off;
+  if (in->scratch && in->scratch_off < in->scratch_len)
+    scratch_left = in->scratch_len - in->scratch_off;
   n = hold_left + scratch_left;
   if (n == 0 || in->nextq) {
     in->hold_off = in->hold_len;
@@ -454,12 +456,19 @@ static int take_byte(struct HostIn *in, uint8_t *b) {
     *b = in->hold[in->hold_off++];
     return 1;
   }
-  if (in->scratch_off < in->scratch_len) {
+  if (in->scratch && in->scratch_off < in->scratch_len) {
     *b = in->scratch[in->scratch_off++];
     return 1;
   }
   if (wait_read(in) < 0) return -1;
-  r = sock_read(in, in->scratch, sizeof in->scratch);
+  if (!in->scratch) {
+    in->scratch = malloc(HOST_IN_SCRATCH_CAP);
+    if (!in->scratch) {
+      in->err = 400;
+      return -1;
+    }
+  }
+  r = sock_read(in, in->scratch, HOST_IN_SCRATCH_CAP);
   if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
   if (r < 0) {
     in->err = 400;

@@ -51,6 +51,8 @@
 enum {
   IN_CAP = 65536,
   OUT_CAP = 69632,
+  /* Per-worker free list cap for paired IN_CAP/OUT_CAP HTTP/1.1 buffers. */
+  H1_BUF_POOL_MAX = 1024,
   /* Connection slots grow on demand in fixed-address chunks. */
   SLOT_CHUNK = 32,
   /* Cleartext connection: the preface is not decided yet. */
@@ -194,6 +196,13 @@ typedef struct Slot {
   uint8_t probe[24];
 } Slot;
 
+typedef struct H1BufNode {
+  struct H1BufNode *next;
+  uint8_t *out;
+} H1BufNode;
+
+_Static_assert(sizeof(H1BufNode) <= IN_CAP, "H1BufNode fits in IN_CAP");
+
 typedef struct Server {
   HostPoll *pq;
   Slot **slot_chunks;
@@ -250,6 +259,11 @@ typedef struct Server {
   int h2_prior_only;
   MuroHttpHandler options_star;
   void *options_star_user;
+  /* Per-worker LIFO free list of paired IN_CAP/OUT_CAP HTTP/1.1 buffers.
+     Only exact (IN_CAP, OUT_CAP) buffers enter this list; smaller
+     MURO_TEST_IN_CAP buffers bypass it. */
+  H1BufNode *h1_free;
+  int h1_free_n;
 } Server;
 
 /* The body reader re-enters this loop. NULL outside muro_http_serve. */
@@ -666,16 +680,84 @@ static void sync_watch(Server *sv, Slot *s) {
   }
 }
 
+static int h1_buf_pool_limit(const Server *sv) {
+  if (!sv || sv->max_conn <= 0) return 0;
+  return sv->max_conn < H1_BUF_POOL_MAX ? sv->max_conn : H1_BUF_POOL_MAX;
+}
+
+static int h1_buf_get(Server *sv, uint8_t **inb, uint8_t **outb) {
+  if (sv && sv->in_cap == (size_t)IN_CAP && sv->h1_free) {
+    uint8_t *p = (uint8_t *)sv->h1_free;
+    H1BufNode node;
+    memcpy(&node, p, sizeof node);
+    sv->h1_free = node.next;
+    sv->h1_free_n -= 1;
+    *inb = p;
+    *outb = node.out;
+    return 0;
+  }
+  *inb = malloc(sv->in_cap);
+  *outb = malloc((size_t)OUT_CAP);
+  if (!*inb || !*outb) {
+    free(*inb);
+    free(*outb);
+    *inb = NULL;
+    *outb = NULL;
+    return -1;
+  }
+  return 0;
+}
+
+static void h1_buf_put(Server *sv, uint8_t *inb, size_t in_cap, uint8_t *outb, size_t out_cap) {
+  int lim;
+  H1BufNode node;
+  if (!inb || !outb) {
+    free(inb);
+    free(outb);
+    return;
+  }
+  lim = h1_buf_pool_limit(sv);
+  if (!sv || in_cap != (size_t)IN_CAP || out_cap != (size_t)OUT_CAP ||
+      sv->in_cap != (size_t)IN_CAP || sv->h1_free_n >= lim) {
+    free(inb);
+    free(outb);
+    return;
+  }
+  node.next = sv->h1_free;
+  node.out = outb;
+  memcpy(inb, &node, sizeof node);
+  sv->h1_free = (H1BufNode *)inb;
+  sv->h1_free_n += 1;
+}
+
+static void h1_buf_pool_free(Server *sv) {
+  if (!sv) return;
+  while (sv->h1_free) {
+    uint8_t *p = (uint8_t *)sv->h1_free;
+    H1BufNode node;
+    memcpy(&node, p, sizeof node);
+    sv->h1_free = node.next;
+    free(node.out);
+    free(p);
+  }
+  sv->h1_free_n = 0;
+}
+
 /* Release the HTTP/1.1 step session, body reader state, and its
    recv/send buffers. Safe to call more than once: called when a
-   connection enters HTTP/2 (which uses s->h2 exclusively) and again
-   from close_slot. */
-static void release_h1_step(Slot *s) {
+   connection enters HTTP/2 or WebSocket and again from close_slot. */
+static void release_h1_step(Server *sv, Slot *s) {
+  uint8_t *inb;
+  uint8_t *outb;
+  size_t in_cap;
+  size_t out_cap;
   if (!s->step.in && !s->step.out) return;
+  inb = s->step.in;
+  outb = s->step.out;
+  in_cap = s->step.in_cap;
+  out_cap = s->step.out_cap;
   muro_http_step_shutdown(&s->step);
   host_in_close(&s->hin);
-  free(s->step.in);
-  free(s->step.out);
   s->step.in = NULL;
   s->step.in_len = 0;
   s->step.in_cap = 0;
@@ -683,6 +765,7 @@ static void release_h1_step(Slot *s) {
   s->step.out_cap = 0;
   s->step.out_len = 0;
   s->step.out_off = 0;
+  h1_buf_put(sv, inb, in_cap, outb, out_cap);
 }
 
 static int fd_slot_grow(Server *sv, int fd) {
@@ -768,7 +851,7 @@ static void close_slot(Server *sv, Slot *s) {
   s->ws = NULL;
   free(s->ws_hold);
   s->ws_hold = NULL;
-  release_h1_step(s);
+  release_h1_step(sv, s);
   slot_reset(s);
   if (sv->nconn > 0) sv->nconn -= 1;
   (void)sync_listen(sv);
@@ -1581,18 +1664,15 @@ static int h2_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *
   return rc;
 }
 
-/* Allocate and bind the HTTP/1.1 step buffers on demand so TLS ALPN h2
-   and h2c prior-knowledge connections never allocate 136 KiB of H1 buffers. */
+/* Allocate (or pop from the per-worker free list) and bind the HTTP/1.1
+   step buffers on demand so TLS ALPN h2 and h2c prior-knowledge
+   connections never allocate 132 KiB of H1 buffers. */
 static int init_h1_step(Server *sv, Slot *s) {
-  uint8_t *inb;
-  uint8_t *outb;
+  uint8_t *inb = NULL;
+  uint8_t *outb = NULL;
   StepIn in;
   if (s->step.in) return 0;
-  inb = malloc(sv->in_cap);
-  outb = malloc((size_t)OUT_CAP);
-  if (!inb || !outb) {
-    free(inb);
-    free(outb);
+  if (h1_buf_get(sv, &inb, &outb) < 0) {
     fprintf(stderr, "%s: connection setup failed\n", sv->name);
     return -1;
   }
@@ -1626,7 +1706,7 @@ static int ensure_app(Server *sv, Slot *s) {
     s->h2 = host_h2_new(h2_handler, sv, sv->max_body, sv->h2_streams);
     if (!s->h2) return -1;
     s->app = 2;
-    release_h1_step(s);
+    release_h1_step(sv, s);
     s->deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
     s->want_read = 1;
     return 2;
@@ -1782,7 +1862,9 @@ static int ws_enter(Server *sv, Slot *s, const uint8_t *buf, size_t n) {
   s->pend_cont = 0;
   s->want_write = 0;
   s->want_read = 1;
-  muro_http_step_set_in_len(&s->step, 0);
+  /* Once upgraded, the connection speaks WebSocket exclusively; return
+     the HTTP/1.1 step buffers to the worker free list immediately. */
+  release_h1_step(sv, s);
   ws_arm(sv, s);
   if (n > 0) {
     took = ws_conn_input(c, buf, n);
@@ -2009,7 +2091,7 @@ static void promote_h2c(Server *sv, Slot *s, const uint8_t *buf, size_t len, int
   host_h2_set_now(s->h2, now);
   if (len > 0 && host_h2_input(s->h2, buf, len) < 0) s->want_read = 0;
   /* host_h2_input consumed buf; drop the HTTP/1.1 buffers if any. */
-  release_h1_step(s);
+  release_h1_step(sv, s);
   if (hit_eof || hangup) {
     host_h2_peer_closed(s->h2);
     if (got && !host_h2_closing(s->h2))
@@ -2539,6 +2621,67 @@ int host_test_skipped_hdr_deadline(void) {
            : -1;
   io_depth = saved_depth;
   io_skip[0] = saved_skip;
+  return rc;
+}
+
+int host_test_h1_buf_pool(void) {
+  Server sv;
+  uint8_t *in1 = NULL, *out1 = NULL;
+  uint8_t *in2 = NULL, *out2 = NULL;
+  uint8_t *in3 = NULL, *out3 = NULL;
+  int rc = 0;
+
+  /* Reuse and cap enforcement with standard IN_CAP. */
+  memset(&sv, 0, sizeof sv);
+  sv.max_conn = 2;
+  sv.in_cap = (size_t)IN_CAP;
+  if (h1_buf_get(&sv, &in1, &out1) != 0 || !in1 || !out1) return -1;
+  if (h1_buf_get(&sv, &in2, &out2) != 0 || !in2 || !out2) {
+    free(in1);
+    free(out1);
+    return -1;
+  }
+  if (h1_buf_get(&sv, &in3, &out3) != 0 || !in3 || !out3) {
+    free(in1);
+    free(out1);
+    free(in2);
+    free(out2);
+    return -1;
+  }
+  h1_buf_put(&sv, in1, (size_t)IN_CAP, out1, (size_t)OUT_CAP);
+  h1_buf_put(&sv, in2, (size_t)IN_CAP, out2, (size_t)OUT_CAP);
+  /* Cap is min(max_conn=2, H1_BUF_POOL_MAX); third pair must be freed, not pooled. */
+  h1_buf_put(&sv, in3, (size_t)IN_CAP, out3, (size_t)OUT_CAP);
+  if (sv.h1_free_n != 2) rc = -1;
+  /* LIFO reuse: popping twice returns in2/out2 then in1/out1 without allocating. */
+  {
+    uint8_t *ri = NULL, *ro = NULL;
+    if (h1_buf_get(&sv, &ri, &ro) != 0 || ri != in2 || ro != out2 || sv.h1_free_n != 1) rc = -1;
+    h1_buf_put(&sv, ri, (size_t)IN_CAP, ro, (size_t)OUT_CAP);
+  }
+  h1_buf_pool_free(&sv);
+  if (sv.h1_free != NULL || sv.h1_free_n != 0) rc = -1;
+
+  /* MURO_TEST_IN_CAP smaller than IN_CAP must never enter the pool. */
+  memset(&sv, 0, sizeof sv);
+  sv.max_conn = 8;
+  sv.in_cap = 512;
+  in1 = out1 = NULL;
+  if (h1_buf_get(&sv, &in1, &out1) != 0 || !in1 || !out1) return -1;
+  h1_buf_put(&sv, in1, 512, out1, (size_t)OUT_CAP);
+  if (sv.h1_free != NULL || sv.h1_free_n != 0) rc = -1;
+  /* A mismatched buffer capacity passed while sv.in_cap == IN_CAP also bypasses. */
+  sv.in_cap = (size_t)IN_CAP;
+  in1 = malloc(512);
+  out1 = malloc((size_t)OUT_CAP);
+  if (!in1 || !out1) {
+    free(in1);
+    free(out1);
+    return -1;
+  }
+  h1_buf_put(&sv, in1, 512, out1, (size_t)OUT_CAP);
+  if (sv.h1_free != NULL || sv.h1_free_n != 0) rc = -1;
+  h1_buf_pool_free(&sv);
   return rc;
 }
 
@@ -3811,6 +3954,7 @@ out:
       if (s->used) close_slot(&sv, s);
     }
   }
+  h1_buf_pool_free(&sv);
   host_poll_close(sv.pq);
   host_timers_close(sv.holds);
   host_timers_close(sv.deadlines);

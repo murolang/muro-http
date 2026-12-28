@@ -278,7 +278,8 @@ static int span_ok(const Box *b, const StepOut *o) {
     if (!in_region(o->bytes, o->len, b->outb, b->out_cap)) return 0;
   }
   if (o->status && o->status_len) {
-    int in_spare = in_region(o->status, o->status_len, b->st.spare, sizeof b->st.spare);
+    int in_spare = b->st.spare &&
+                   in_region(o->status, o->status_len, b->st.spare, MURO_STEP_SPARE_CAP);
     int in_out = in_region(o->status, o->status_len, b->outb, b->out_cap);
     if (!in_spare && !in_out) return 0;
   }
@@ -289,7 +290,7 @@ static void check_lengths(const Box *b) {
   if (b->st.in_len > b->st.in_cap) die("recv length past cap");
   if (b->st.out_len > b->st.out_cap) die("send length past cap");
   if (b->st.cont_len > sizeof b->st.cont) die("continue length past area");
-  if (b->st.spare_len > sizeof b->st.spare) die("spare length past area");
+  if (b->st.spare_len > MURO_STEP_SPARE_CAP) die("spare length past area");
   if (b->st.cont_off > b->st.cont_len) die("continue offset past length");
   if (b->st.pend_kind == 2 && b->st.out_off > b->st.out_len) die("send offset past length");
 }

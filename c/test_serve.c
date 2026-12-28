@@ -23,6 +23,7 @@
 /* mode-read = 0 and mode-idle = 3, the same tags as conn.muro. */
 extern int host_test_skipped_tick(int phase);
 extern int host_test_skipped_hdr_deadline(void);
+extern int host_test_h1_buf_pool(void);
 extern unsigned long host_test_timer_ticks(void);
 
 static int on_req(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
@@ -417,6 +418,10 @@ int main(int argc, char **argv) {
   }
   if (host_test_skipped_hdr_deadline() != 0) {
     fprintf(stderr, "FAIL skipped hdr_deadline not ignored/cleared\n");
+    return 1;
+  }
+  if (host_test_h1_buf_pool() != 0) {
+    fprintf(stderr, "FAIL h1 buffer free list check failed\n");
     return 1;
   }
   if (refuse(0) || refuse(-1) || refuse(MURO_HTTP_MAX_CONN + 1)) return 1;

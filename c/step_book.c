@@ -12,6 +12,7 @@
 #include "proto.h"
 #include "step_slice.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -128,8 +129,15 @@ static MURO_COLD int render_literal(BookStep *b, const StepIn *in, int into_spar
   note_head(b);
   copy_date(in, date);
   if (into_spare) {
+    if (!b->spare) {
+      b->spare = malloc((size_t)MURO_STEP_SPARE_CAP);
+      if (!b->spare) {
+        *note = MURO_STEP_NOTE_TOO_BIG;
+        return -1;
+      }
+    }
     dst = b->spare;
-    cap = sizeof b->spare;
+    cap = (size_t)MURO_STEP_SPARE_CAP;
   } else {
     dst = b->out;
     cap = b->out_cap;
@@ -705,6 +713,11 @@ void muro_book_shutdown(BookStep *st) {
   clear_pull(st);
   proto_free(st->proto);
   st->proto = NULL;
+  if (st->spare) {
+    free(st->spare);
+    st->spare = NULL;
+  }
+  st->spare_len = 0;
   st->hin = NULL;
   st->handler = NULL;
 }
@@ -774,6 +787,11 @@ int muro_book_step(BookStep *st, const StepIn *in, StepOut *out) {
   if (in->kind == MURO_STEP_ACCEPTED) {
     proto_free(st->proto);
     st->proto = proto_begin();
+    if (st->spare) {
+      free(st->spare);
+      st->spare = NULL;
+    }
+    st->spare_len = 0;
     st->img_phase = MURO_STEP_PH_READ;
     st->img_half = 0;
     st->img_keep = 0;
@@ -1011,9 +1029,8 @@ int muro_book_step(BookStep *st, const StepIn *in, StepOut *out) {
 #define BOOK_PEND_SHUT 3
 
 static void load_http(BookStep *b, HttpStep *st) {
-  /* Copy the live fields. Do not memset the whole BookStep: spare
-     and cont are a kilobyte, and only the unused per-call bits need
-     to start at 0. */
+  /* Copy the live fields. Do not memset the whole BookStep: cont is
+     160 bytes, and only the unused per-call bits need to start at 0. */
   b->read_more = st->read_more;
   b->write_more = st->write_more;
   b->in = st->in;
@@ -1048,9 +1065,9 @@ static void load_http(BookStep *b, HttpStep *st) {
   b->handler_user = st->handler_user;
   b->max_body = st->max_body;
   b->idle_ms = st->idle_ms;
+  b->spare = st->spare;
   b->spare_len = st->spare_len;
-  if (st->spare_len > sizeof b->spare) b->spare_len = sizeof b->spare;
-  if (b->spare_len) memcpy(b->spare, st->spare, b->spare_len);
+  if (b->spare_len > (size_t)MURO_STEP_SPARE_CAP) b->spare_len = (size_t)MURO_STEP_SPARE_CAP;
   b->sent_100 = st->sent_100;
   b->cont_len = st->cont_len;
   b->cont_off = st->cont_off;
@@ -1087,6 +1104,7 @@ static void store_http(HttpStep *st, const BookStep *b, StepOut *out) {
   st->pull_end = b->pull_end;
   st->pull_left = b->pull_left;
   st->proto = b->proto;
+  st->spare = b->spare;
   st->spare_len = b->spare_len;
   st->st.muro__as.conn.muro__f_0 = (uint64_t)b->image;
   st->st.muro__as.conn.muro__f_5 = (uint64_t)b->img_half;
@@ -1095,7 +1113,6 @@ static void store_http(HttpStep *st, const BookStep *b, StepOut *out) {
   st->st.muro__as.conn.muro__f_2 = b->bcode;
   st->st.muro__as.conn.muro__f_3 = b->bleft;
   st->st.muro__as.conn.muro__f_4 = b->bkeep;
-  if (b->spare_len && b->spare_len <= sizeof st->spare) memcpy(st->spare, b->spare, b->spare_len);
   st->sent_100 = b->sent_100;
   st->cont_len = b->cont_len;
   st->cont_off = b->cont_off;
@@ -1105,10 +1122,6 @@ static void store_http(HttpStep *st, const BookStep *b, StepOut *out) {
   st->te = b->bte;
   st->sawcl = b->bsawcl;
   st->cl = b->bcl;
-  if (out && out->status && b->spare_len && out->status >= b->spare &&
-      out->status < b->spare + sizeof b->spare) {
-    out->status = st->spare + (size_t)(out->status - b->spare);
-  }
   if (out && out->bytes && b->cont_len && out->bytes >= b->cont &&
       out->bytes < b->cont + sizeof b->cont) {
     out->bytes = st->cont + (size_t)(out->bytes - b->cont);
@@ -1147,6 +1160,11 @@ void muro_http_step_shutdown(HttpStep *st) {
   if (end) end(user);
   proto_free(st->proto);
   st->proto = NULL;
+  if (st->spare) {
+    free(st->spare);
+    st->spare = NULL;
+  }
+  st->spare_len = 0;
 }
 
 int muro_http_step(HttpStep *st, const StepIn *in, StepOut *out) {
@@ -1200,8 +1218,11 @@ void muro_http_step_close_status(HttpStep *st, const uint8_t *date, size_t date_
   } else {
     memcpy(buf, "Thu, 01 Jan 1970 00:00:00 GMT", 30);
   }
-  got = host_copy_literal(st->spare, sizeof st->spare, 1, (const uint8_t *)buf, 29,
-                          st->is_head ? 1u : 0u, NULL);
+  if (!st->spare) st->spare = malloc((size_t)MURO_STEP_SPARE_CAP);
+  if (st->spare) {
+    got = host_copy_literal(st->spare, (size_t)MURO_STEP_SPARE_CAP, 1, (const uint8_t *)buf, 29,
+                            st->is_head ? 1u : 0u, NULL);
+  }
   st->spare_len = got;
   st->owe = 0;
   if (got == 0) return;

@@ -421,7 +421,31 @@ int main(void) {
     done(&st, &hin, inb, outb);
     return 1;
   }
+  /* Normal GET and buffered chunked paths must never allocate scratch or spare. */
+  if (hin.scratch != NULL || st.spare != NULL) {
+    done(&st, &hin, inb, outb);
+    return fail("lazy scratch/spare allocated on buffered path");
+  }
   done(&st, &hin, inb, outb);
+
+  /* status_now (413 on incomplete oversized CL) allocates spare lazily and
+     muro_http_step_shutdown frees it. */
+  if (bind_fresh(&st, &hin, &inb, &outb, &rd, &wr, &in, &out) != 0) return 1;
+  if (st.spare != NULL || hin.scratch != NULL) {
+    done(&st, &hin, inb, outb);
+    return fail("lazy initial state");
+  }
+  if (feed(&st, inb, &in, &out, "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\n", 1,
+           "lazy-spare-413") != 0) {
+    done(&st, &hin, inb, outb);
+    return 1;
+  }
+  if (!out.status_now || !out.status || !out.status_len || st.spare == NULL) {
+    done(&st, &hin, inb, outb);
+    return fail("lazy spare on 413");
+  }
+  done(&st, &hin, inb, outb);
+  if (st.spare != NULL || hin.scratch != NULL) return fail("lazy shutdown free");
 
   printf("OK\n");
   return 0;
