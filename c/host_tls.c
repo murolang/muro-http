@@ -160,7 +160,6 @@ static ssize_t tls_read(void *conn, uint8_t *dst, size_t cap) {
     return -1;
   }
   if (cap == 0) return 0;
-  ERR_clear_error();
   rc = SSL_read_ex(c->ssl, dst, cap, &got);
   if (rc == 1) {
     c->read_wants_write = 0;
@@ -178,10 +177,6 @@ static ssize_t tls_write(void *conn, const uint8_t *src, size_t n) {
     return -1;
   }
   if (n == 0) return 0;
-  /* Once, before the first call. A later failure is reported by
-     tls_fail. Clearing between a success and that failure would drop
-     the error the failure needs. */
-  ERR_clear_error();
   while (done < n) {
     size_t put = 0;
     int rc = SSL_write_ex(c->ssl, src + done, n - done, &put);
@@ -219,8 +214,7 @@ static ssize_t tls_write(void *conn, const uint8_t *src, size_t n) {
 static int tls_pending(void *conn) {
   TlsConn *c = conn;
   if (c->fatal) return 0;
-  if (SSL_pending(c->ssl) > 0) return 1;
-  if (c->starved || c->read_wants_write) return 0;
+  if (c->starved || c->read_wants_write) return SSL_pending(c->ssl) > 0;
   return SSL_has_pending(c->ssl);
 }
 
@@ -307,12 +301,10 @@ static int tls_attach(MuroHttpConfig *cfg, SSL_CTX_alpn_select_cb_func alpn) {
 #endif
   );
   /* A short write is reported like write(2). The step keeps the span
-     parked, so a retry after WANT_WRITE sends the same bytes. */
-  /* RELEASE_BUFFERS drops the ~34 KiB read and write buffers of an
-     idle connection. A connection that is writing or reading still
-     holds them, so a saturated bench does not pay a realloc per record. */
-  SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
-                            SSL_MODE_RELEASE_BUFFERS);
+     parked, so a retry after WANT_WRITE sends the same bytes. Keep
+     per-connection record buffers allocated across bursts rather than
+     freeing and reallocating them on every drained read/write. */
+  SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
   /* One read(2) takes every record that has arrived, instead of a
      5-octet header read and a body read per record. tls_pending
      reports what stays buffered. */
@@ -343,6 +335,12 @@ static int tls_attach(MuroHttpConfig *cfg, SSL_CTX_alpn_select_cb_func alpn) {
     return -1;
   }
   SSL_CTX_set_alpn_select_cb(ctx, alpn, NULL);
+#ifdef TLS1_3_VERSION
+  /* Avoid emitting two post-handshake NewSessionTicket records on every
+     new TLS 1.3 connection when stateless resumption is not configured. */
+  (void)SSL_CTX_set_num_tickets(ctx, 0);
+#endif
+  ERR_clear_error();
   if (tls_ctx) SSL_CTX_free(tls_ctx);
   tls_ctx = ctx;
   cfg->transport = &tls_transport;
