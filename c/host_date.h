@@ -16,4 +16,8 @@ int host_date_now(char out[30]);
    out is always 29 bytes and a NUL. */
 void host_date_fill(char out[30]);
 
+/* Pointer to the static 29-byte date string (NUL-terminated) for the
+   current second, and its epoch second in *sec_out (or 0 on fallback). */
+const char *host_date_cached(time_t *sec_out);
+
 #endif

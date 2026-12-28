@@ -324,7 +324,11 @@ static int route_hit(const Route *rt, muro__slice path, uint64_t bit, uint64_t p
 
 static void fill_match(Ctx *ctx, const Route *rt, const uint64_t pack[4], int npar) {
   int i;
-  memset(&ctx->match, 0, sizeof ctx->match);
+  if (npar <= 0) {
+    ctx->match.n = 0;
+    ctx->view.match = &ctx->match;
+    return;
+  }
   if (npar > 4) npar = 4;
   ctx->match.n = npar;
   for (i = 0; i < npar; i++) {
@@ -522,11 +526,11 @@ int muro_http_router_serve(const MuroHttpRequest *req, MuroHttpResponse *resp, v
   Ctx ctx;
   MuroHttpRouter *r = user;
   if (!r || !req || !resp) return -1;
-  memset(&ctx, 0, sizeof ctx);
   ctx.r = r;
   ctx.view = *req;
   ctx.view.match = NULL;
   ctx.resp = resp;
+  ctx.win = 0;
   if (r->app_n == 0) return route_phase(&ctx);
   return run_list(r->app, r->app_n, route_phase, &ctx);
 }
@@ -577,16 +581,73 @@ int muro_http_pct_decode(const uint8_t *src, size_t n, uint8_t *dst, size_t cap,
   return decode_span(src, n, dst, cap, out_n);
 }
 
+/* Pure-function memo for qy_find(src, key). qy_Found holds only words
+   (offsets and flags), so an exact byte-for-byte match on (src, key)
+   reuses the checked book's verdict directly. One process serves with
+   one thread. */
+enum { QY_MEMO_SLOTS = 32, QY_MEMO_SRC_MAX = 256, QY_MEMO_KEY_MAX = 64 };
+
+typedef struct QyMemo {
+  uint8_t used;
+  uint16_t sn;
+  uint8_t kn;
+  uint8_t src[QY_MEMO_SRC_MAX];
+  uint8_t key[QY_MEMO_KEY_MAX];
+  qy_Found out;
+} QyMemo;
+
+static QyMemo g_qy_memo[QY_MEMO_SLOTS];
+
+static unsigned qy_memo_hash(const uint8_t *s, size_t sn, const uint8_t *k, size_t kn) {
+  uint32_t h = 2166136261u;
+  size_t i;
+  h ^= (uint32_t)sn;
+  h *= 16777619u;
+  for (i = 0; i < sn; i++) {
+    h ^= s[i];
+    h *= 16777619u;
+  }
+  h ^= (uint32_t)kn;
+  h *= 16777619u;
+  for (i = 0; i < kn; i++) {
+    h ^= k[i];
+    h *= 16777619u;
+  }
+  return h & (QY_MEMO_SLOTS - 1);
+}
+
+static qy_Found qy_find_cached(muro__slice src, const char *key, size_t kn) {
+  if (src.n <= QY_MEMO_SRC_MAX && kn <= QY_MEMO_KEY_MAX && src.p) {
+    unsigned ix = qy_memo_hash(src.p, src.n, (const uint8_t *)key, kn);
+    QyMemo *m = &g_qy_memo[ix];
+    if (m->used && m->sn == src.n && m->kn == kn &&
+        (kn == 0 || memcmp(m->key, key, kn) == 0) &&
+        (src.n == 0 || memcmp(m->src, src.p, src.n) == 0)) {
+      return m->out;
+    }
+    m->out = qy_find(src, muro__slice_of((const uint8_t *)key, kn));
+    m->sn = (uint16_t)src.n;
+    m->kn = (uint8_t)kn;
+    if (src.n) memcpy(m->src, src.p, src.n);
+    if (kn) memcpy(m->key, key, kn);
+    m->used = 1;
+    return m->out;
+  }
+  return qy_find(src, muro__slice_of((const uint8_t *)key, kn));
+}
+
 static int pair_get(muro__slice src, const char *key, uint8_t *dst, size_t cap, MuroHttpSlice *out,
                     int *dup) {
   qy_Found f;
   uint64_t off;
   uint64_t len;
   size_t decoded = 0;
+  size_t kn;
   int rc;
   if (dup) *dup = 0;
   if (!key || src.n == 0) return 0;
-  f = qy_find(src, muro__slice_of((const uint8_t *)key, strlen(key)));
+  kn = strlen(key);
+  f = qy_find_cached(src, key, kn);
   if (!qy_qOk(f)) return 0;
   if (dup) *dup = qy_qDup(f) ? 1 : 0;
   if (qy_qBad(f)) return -1;

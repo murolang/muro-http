@@ -35,6 +35,13 @@
 #include <sys/epoll.h>
 #endif
 
+enum {
+  HOST_POLL_MAX = 256,
+  POLL_KIND_POLL = 0,
+  POLL_KIND_KQUEUE = 1,
+  POLL_KIND_EPOLL = 2
+};
+
 struct Watch {
   int fd;
   int read;
@@ -43,6 +50,7 @@ struct Watch {
 
 struct HostPoll {
   const char *backend;
+  int kind;
   struct pollfd *pf;
   int *rd; /* poll: 0, 1, or 2, parallel to pf */
   unsigned char *co_pend; /* poll: close-only saw pending bytes */
@@ -576,7 +584,7 @@ static int kq_watch(HostPoll *p, int fd, int read, int write) {
 }
 
 static int kq_wait(HostPoll *p, HostEv *out, int max) {
-  struct kevent evs[64];
+  struct kevent evs[HOST_POLL_MAX];
   struct timespec ts;
   struct timespec *tsp = NULL;
   int timeout = wait_timeout(p);
@@ -729,25 +737,27 @@ static int ep_watch(HostPoll *p, int fd, int read, int write) {
 }
 
 static int ep_wait(HostPoll *p, HostEv *out, int max) {
-  struct epoll_event evs[64];
+  struct epoll_event evs[HOST_POLL_MAX];
   int timeout = wait_timeout(p);
   int n;
   int i;
   int room;
+  int due = 0;
   n = epoll_wait(p->kq, evs, max, timeout);
   if (n < 0) return errno == EINTR ? 0 : -1;
-  room = event_room(p, max);
+  if (p->timer_on && host_poll_now_ms() >= p->timer_at) due = 1;
+  room = (due && max > 0) ? max - 1 : max;
   if (n > room) n = room;
   for (i = 0; i < n; i++) {
     uint32_t r = evs[i].events;
     int fd = evs[i].data.fd;
     HostEv *e = &out[i];
-    memset(e, 0, sizeof *e);
     e->fd = fd;
-    if (r & EPOLLIN) e->readable = 1;
-    if (r & EPOLLOUT) e->writable = 1;
-    if (r & (EPOLLHUP | EPOLLRDHUP)) e->hangup = 1;
-    if (r & EPOLLERR) e->error = 1;
+    e->timer = 0;
+    e->readable = (r & EPOLLIN) ? 1 : 0;
+    e->writable = (r & EPOLLOUT) ? 1 : 0;
+    e->hangup = (r & (EPOLLHUP | EPOLLRDHUP)) ? 1 : 0;
+    e->error = (r & EPOLLERR) ? 1 : 0;
     /* The watch row is only needed to tell a read interest from a
        write-only watch when the peer hangs up. */
     if (e->hangup) {
@@ -755,7 +765,18 @@ static int ep_wait(HostPoll *p, HostEv *out, int max) {
       if ((wi < 0 || !p->w[wi].read) && !e->writable) e->error = 1;
     }
   }
-  return finish_timer(p, out, n, max);
+  if (due && n < max) {
+    HostEv *t = &out[n];
+    t->fd = -1;
+    t->timer = 1;
+    t->readable = 0;
+    t->writable = 0;
+    t->hangup = 0;
+    t->error = 0;
+    p->timer_on = 0;
+    return n + 1;
+  }
+  return n;
 }
 #endif
 
@@ -763,6 +784,7 @@ static HostPoll *new_poll(void) {
   HostPoll *p = calloc(1, sizeof *p);
   if (!p) return NULL;
   p->backend = "poll";
+  p->kind = POLL_KIND_POLL;
   p->kq = -1;
   p->cap = 8;
   p->pf = calloc((size_t)p->cap, sizeof *p->pf);
@@ -789,6 +811,7 @@ static HostPoll *new_kqueue(void) {
   HostPoll *p = calloc(1, sizeof *p);
   if (!p) return NULL;
   p->backend = "kqueue";
+  p->kind = POLL_KIND_KQUEUE;
   p->kq = kqueue();
   if (p->kq < 0 || cloexec_fd(p->kq) < 0) {
     if (p->kq >= 0) close(p->kq);
@@ -811,6 +834,7 @@ static HostPoll *new_epoll(void) {
   HostPoll *p = calloc(1, sizeof *p);
   if (!p) return NULL;
   p->backend = "epoll";
+  p->kind = POLL_KIND_EPOLL;
   p->kq = epoll_create1(EPOLL_CLOEXEC);
   if (p->kq < 0) {
     free(p);
@@ -857,14 +881,20 @@ void host_poll_close(HostPoll *p) {
 
 int host_poll_watch(HostPoll *p, int fd, int read, int write) {
   if (!p || fd < 0) return -1;
-  if (strcmp(p->backend, "poll") == 0) return poll_watch(p, fd, read, write);
+  switch (p->kind) {
+  case POLL_KIND_POLL:
+    return poll_watch(p, fd, read, write);
 #if defined(__APPLE__)
-  if (strcmp(p->backend, "kqueue") == 0) return kq_watch(p, fd, read, write);
+  case POLL_KIND_KQUEUE:
+    return kq_watch(p, fd, read, write);
 #endif
 #if defined(__linux__)
-  if (strcmp(p->backend, "epoll") == 0) return ep_watch(p, fd, read, write);
+  case POLL_KIND_EPOLL:
+    return ep_watch(p, fd, read, write);
 #endif
-  return -1;
+  default:
+    return -1;
+  }
 }
 
 int host_poll_arm(HostPoll *p, unsigned ms) {
@@ -880,13 +910,19 @@ int host_poll_arm(HostPoll *p, unsigned ms) {
 
 int host_poll_wait(HostPoll *p, HostEv *out, int max) {
   if (!p || !out || max <= 0) return -1;
-  if (max > 64) max = 64;
-  if (strcmp(p->backend, "poll") == 0) return poll_wait(p, out, max);
+  if (max > HOST_POLL_MAX) max = HOST_POLL_MAX;
+  switch (p->kind) {
+  case POLL_KIND_POLL:
+    return poll_wait(p, out, max);
 #if defined(__APPLE__)
-  if (strcmp(p->backend, "kqueue") == 0) return kq_wait(p, out, max);
+  case POLL_KIND_KQUEUE:
+    return kq_wait(p, out, max);
 #endif
 #if defined(__linux__)
-  if (strcmp(p->backend, "epoll") == 0) return ep_wait(p, out, max);
+  case POLL_KIND_EPOLL:
+    return ep_wait(p, out, max);
 #endif
-  return -1;
+  default:
+    return -1;
+  }
 }
