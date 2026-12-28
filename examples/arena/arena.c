@@ -284,17 +284,41 @@ static int64_t body_int(const uint8_t *s, size_t n) {
   return -(int64_t)v;
 }
 
+static size_t fmt_i64(char *dst, int64_t v) {
+  char tmp[24];
+  size_t k = 0;
+  size_t o = 0;
+  uint64_t u;
+  if (v < 0) {
+    dst[o++] = '-';
+    u = (uint64_t)(-(v + 1)) + 1u;
+  } else {
+    u = (uint64_t)v;
+  }
+  if (u < 10u) {
+    dst[o++] = (char)('0' + u);
+    dst[o] = 0;
+    return o;
+  }
+  do {
+    tmp[k++] = (char)('0' + (u % 10u));
+    u /= 10u;
+  } while (u);
+  while (k > 0) dst[o++] = tmp[--k];
+  dst[o] = 0;
+  return o;
+}
+
 static int put_sum(MuroHttpResponse *resp, int64_t total) {
   char *slot = g_sum[g_sum_at++ % SUM_SLOTS];
-  int n = snprintf(slot, 32, "%" PRId64, total);
-  if (n < 0 || n >= 32) return reply(resp, 500, "Internal Server Error", TEXT, "error\n");
+  size_t n = fmt_i64(slot, total);
   resp->status = 200;
   resp->reason = "OK";
   resp->reason_len = 2;
   resp->headers = TEXT;
   resp->headers_len = sizeof TEXT - 1;
   resp->body = (const uint8_t *)slot;
-  resp->body_len = (size_t)n;
+  resp->body_len = n;
   return 0;
 }
 
@@ -610,7 +634,7 @@ static int grpc_request(const MuroHttpRequest *req) {
   if (getsum_path(req->path.p, req->path.n)) return 1;
   ctype.p = NULL;
   ctype.n = 0;
-  muro_http_header_find(req, "content-type", &ctype);
+  if (!muro_http_header_find(req, "content-type", &ctype)) return 0;
   return grpc_isGrpcType(muro__slice_of(ctype.p, ctype.n)) ? 1 : 0;
 }
 

@@ -733,7 +733,11 @@ static size_t reason_len_of(const MuroHttpResponse *resp) {
   return resp->reason_len;
 }
 
-void host_gzip_apply(const MuroHttpRequest *req, MuroHttpResponse *resp, int is_head, size_t out_cap) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void host_gzip_apply_slow(const MuroHttpRequest *req, MuroHttpResponse *resp, int is_head,
+                                 size_t out_cap) {
   const uint8_t *h;
   size_t hn;
   const uint8_t *body;
@@ -750,15 +754,11 @@ void host_gzip_apply(const MuroHttpRequest *req, MuroHttpResponse *resp, int is_
   AeAcc ae;
   const uint8_t *nh = NULL;
   size_t nhn = 0;
-  if (!live || !live->on || !req || !resp) return;
-  if (resp->pull) return;
   if (!status_has_body(resp->status)) return;
   h = resp->headers ? (const uint8_t *)resp->headers : NULL;
   hn = h ? resp->headers_len : 0;
   body = resp->body;
   body_n = body ? resp->body_len : 0;
-  if (!body) body_n = 0;
-  if (live->min_bytes > 0 && body_n < (size_t)live->min_bytes) return;
   ce = block_has(h, hn, "content-encoding");
   cr = block_has(h, hn, "content-range");
   if (ce < 0 || cr < 0 || ce == 1 || cr == 1) return;
@@ -809,6 +809,14 @@ void host_gzip_apply(const MuroHttpRequest *req, MuroHttpResponse *resp, int is_
     resp->body = live->body;
     resp->body_len = zn;
   }
+}
+
+void host_gzip_apply(const MuroHttpRequest *req, MuroHttpResponse *resp, int is_head, size_t out_cap) {
+  size_t body_n;
+  if (!live || !live->on || !req || !resp || resp->pull) return;
+  body_n = resp->body ? resp->body_len : 0;
+  if (live->min_bytes > 0 && body_n < (size_t)live->min_bytes) return;
+  host_gzip_apply_slow(req, resp, is_head, out_cap);
 }
 
 int host_gzip_install(const MuroHttpConfig *cfg) {

@@ -1973,6 +1973,183 @@ static void test_pull_head(void) {
   CHECK(pst.ends == 1, "free ended again");
 }
 
+static int pull_open_handle(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)req;
+  (void)user;
+  resp->status = 200;
+  resp->headers = "content-type: text/plain\r\n";
+  resp->headers_len = strlen(resp->headers);
+  resp->pull = test_pull;
+  resp->pull_user = &pst;
+  resp->pull_end = test_end;
+  resp->has_length = 0;
+  resp->content_length = 0;
+  return 0;
+}
+
+static void scan_head_sid(const uint8_t *p, size_t n, uint32_t sid, int *hdr_seen, int *hdr_es,
+                          size_t *data_frames, size_t *data_bytes, int *rst, int *goaway) {
+  size_t i = 0;
+  while (p && i + 9 <= n) {
+    size_t len = ((size_t)p[i] << 16) | ((size_t)p[i + 1] << 8) | (size_t)p[i + 2];
+    uint8_t ty = p[i + 3];
+    uint8_t fl = p[i + 4];
+    uint32_t id;
+    if (i + 9 + len > n) return;
+    id = (((uint32_t)p[i + 5] << 24) | ((uint32_t)p[i + 6] << 16) | ((uint32_t)p[i + 7] << 8) |
+          (uint32_t)p[i + 8]) &
+         0x7fffffffu;
+    if (ty == 7) *goaway = 1;
+    if (id == sid) {
+      if (ty == 1) {
+        *hdr_seen = 1;
+        if (fl & 0x01) *hdr_es = 1;
+      } else if (ty == 0) {
+        (*data_frames)++;
+        *data_bytes += len;
+      } else if (ty == 3 && len >= 4) {
+        const uint8_t *c = p + i + 9;
+        *rst = (int)(((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) | ((uint32_t)c[2] << 8) |
+                     c[3]);
+      }
+    }
+    i += 9 + len;
+  }
+}
+
+/* Repeated HEAD requests hitting the unchanged-table rq_h1 memo must
+   never emit DATA frames on either pull routes or buffered slow-path
+   routes (RFC 9110 9.3.2 / RFC 9113 8.1). */
+static void test_head_rq_memo_no_data(void) {
+  uint8_t body[300];
+  uint8_t b[256];
+  size_t n;
+  HostH2 *c;
+  TDec td;
+  TFld f[16];
+  int nf = 0;
+  uint32_t sid;
+  memset(body, 'p', sizeof body);
+
+  /* 1. Sequential HEAD on pull route with known length (streams 1, 3, 5). */
+  pst_reset(body, sizeof body, 0);
+  c = host_h2_new(pull_handle, NULL, 1024, 8);
+  CHECK(c != NULL, "head pull alloc");
+  if (c) {
+    const uint8_t *p;
+    size_t pn = 0;
+    t_init(&td);
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "head pull preface");
+    (void)host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int k = 0; k < 3; k++) {
+      int hdr_seen = 0, hdr_es = 0, rst = -1, ga = 0;
+      size_t df = 0, db = 0, hn = 0;
+      const uint8_t *h;
+      sid = (uint32_t)(1 + 2 * k);
+      n = put_frame(b, sizeof b, 1, 0x05, sid, HEAD_BLOCK, sizeof HEAD_BLOCK);
+      CHECK(host_h2_input(c, b, n) == 0, "head pull s%u input", (unsigned)sid);
+      p = host_h2_pending(c, &pn);
+      scan_head_sid(p, pn, sid, &hdr_seen, &hdr_es, &df, &db, &rst, &ga);
+      h = resp_block(p, pn, sid, &hn);
+      CHECK(hdr_seen && hdr_es, "head pull s%u missing HEADERS END_STREAM", (unsigned)sid);
+      CHECK(df == 0 && db == 0, "head pull s%u emitted %lu DATA frames (%lu bytes)", (unsigned)sid,
+            (unsigned long)df, (unsigned long)db);
+      CHECK(rst < 0 && !ga, "head pull s%u rst=%d goaway=%d", (unsigned)sid, rst, ga);
+      CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+                t_find(f, nf, "content-length", "300"),
+            "head pull s%u headers", (unsigned)sid);
+      CHECK(pst.calls == 0 && pst.ends == k + 1, "head pull s%u calls=%d ends=%d", (unsigned)sid,
+            pst.calls, pst.ends);
+      host_h2_consume(c, pn);
+    }
+    host_h2_free(c);
+  }
+
+  /* 2. Sequential HEAD on pull route with unknown length (streams 1, 3). */
+  pst_reset(body, sizeof body, 0);
+  c = host_h2_new(pull_open_handle, NULL, 1024, 8);
+  CHECK(c != NULL, "head pull open alloc");
+  if (c) {
+    const uint8_t *p;
+    size_t pn = 0;
+    t_init(&td);
+    n = preface_settings(b, sizeof b);
+    CHECK(host_h2_input(c, b, n) == 0, "head pull open preface");
+    (void)host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int k = 0; k < 2; k++) {
+      int hdr_seen = 0, hdr_es = 0, rst = -1, ga = 0;
+      size_t df = 0, db = 0, hn = 0;
+      const uint8_t *h;
+      sid = (uint32_t)(1 + 2 * k);
+      n = put_frame(b, sizeof b, 1, 0x05, sid, HEAD_BLOCK, sizeof HEAD_BLOCK);
+      CHECK(host_h2_input(c, b, n) == 0, "head pull open s%u input", (unsigned)sid);
+      p = host_h2_pending(c, &pn);
+      scan_head_sid(p, pn, sid, &hdr_seen, &hdr_es, &df, &db, &rst, &ga);
+      h = resp_block(p, pn, sid, &hn);
+      CHECK(hdr_seen && hdr_es, "head pull open s%u missing HEADERS END_STREAM", (unsigned)sid);
+      CHECK(df == 0 && db == 0, "head pull open s%u emitted %lu DATA frames (%lu bytes)",
+            (unsigned)sid, (unsigned long)df, (unsigned long)db);
+      CHECK(rst < 0 && !ga, "head pull open s%u rst=%d goaway=%d", (unsigned)sid, rst, ga);
+      CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+                !t_find(f, nf, "content-length", NULL),
+            "head pull open s%u headers", (unsigned)sid);
+      CHECK(pst.calls == 0 && pst.ends == k + 1, "head pull open s%u calls=%d ends=%d",
+            (unsigned)sid, pst.calls, pst.ends);
+      host_h2_consume(c, pn);
+    }
+    host_h2_free(c);
+  }
+
+  /* 3. Concurrent buffered HEAD on slow path (stream 1 stays open so
+     nbusy > 1 skips direct emit; streams 3, 5, 7 repeat HEAD). */
+  c = host_h2_new(handle, NULL, 1024, 8);
+  CHECK(c != NULL, "head slow buffered alloc");
+  if (c) {
+    const uint8_t *p;
+    size_t pn = 0;
+    int hdr1 = 0, es1 = 0, rst1 = -1, ga1 = 0;
+    size_t df1 = 0, db1 = 0;
+    t_init(&td);
+    n = preface_settings(b, sizeof b);
+    n += put_frame(b + n, sizeof b - n, 1, 0x04, 1, POST_BLOCK, sizeof POST_BLOCK);
+    CHECK(host_h2_input(c, b, n) == 0, "head slow open s1");
+    (void)host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    for (int k = 0; k < 3; k++) {
+      int hdr_seen = 0, hdr_es = 0, rst = -1, ga = 0;
+      size_t df = 0, db = 0, hn = 0;
+      const uint8_t *h;
+      sid = (uint32_t)(3 + 2 * k);
+      n = put_frame(b, sizeof b, 1, 0x05, sid, HEAD_BLOCK, sizeof HEAD_BLOCK);
+      CHECK(host_h2_input(c, b, n) == 0, "head slow s%u input", (unsigned)sid);
+      p = host_h2_pending(c, &pn);
+      scan_head_sid(p, pn, sid, &hdr_seen, &hdr_es, &df, &db, &rst, &ga);
+      h = resp_block(p, pn, sid, &hn);
+      CHECK(hdr_seen && hdr_es, "head slow s%u missing HEADERS END_STREAM", (unsigned)sid);
+      CHECK(df == 0 && db == 0, "head slow s%u emitted %lu DATA frames (%lu bytes)", (unsigned)sid,
+            (unsigned long)df, (unsigned long)db);
+      CHECK(rst < 0 && !ga, "head slow s%u rst=%d goaway=%d", (unsigned)sid, rst, ga);
+      CHECK(h && t_decode(&td, h, hn, f, 16, &nf) == 0 && t_find(f, nf, ":status", "200") &&
+                t_find(f, nf, "content-length", "6"),
+            "head slow s%u headers", (unsigned)sid);
+      host_h2_consume(c, pn);
+    }
+    /* Close stream 1 and confirm it responds with its normal body. */
+    n = put_frame(b, sizeof b, 0, 0x01, 1, NULL, 0);
+    CHECK(host_h2_input(c, b, n) == 0, "head slow close s1");
+    p = host_h2_pending(c, &pn);
+    scan_head_sid(p, pn, 1, &hdr1, &es1, &df1, &db1, &rst1, &ga1);
+    CHECK(hdr1 && !es1 && df1 == 1 && db1 == 6 && rst1 < 0 && !ga1,
+          "head slow s1 finish hdr=%d es=%d df=%lu db=%lu rst=%d ga=%d", hdr1, es1,
+          (unsigned long)df1, (unsigned long)db1, rst1, ga1);
+    host_h2_consume(c, pn);
+    host_h2_free(c);
+  }
+}
+
 static void test_pull_free_mid(void) {
   uint8_t body[4000];
   uint8_t set[6];
@@ -3943,6 +4120,7 @@ int main(void) {
   test_pull_window();
   test_pull_max_frame();
   test_pull_head();
+  test_head_rq_memo_no_data();
   test_pull_free_mid();
   test_pull_short(1, "short");
   test_pull_short(2, "pull -1");

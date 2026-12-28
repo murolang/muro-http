@@ -191,8 +191,10 @@ def req_block(method_idx, path, authority=b"127.0.0.1", path_incremental=False):
     return block
 
 
-def head_block():
-    return enc_lit(2, b"HEAD") + enc_indexed(7) + enc_indexed(4)
+def head_block(path=b"/"):
+    if path == b"/":
+        return enc_lit(2, b"HEAD") + enc_indexed(7) + enc_indexed(4)
+    return enc_lit(2, b"HEAD") + enc_indexed(7) + enc_lit(1, b"127.0.0.1") + enc_lit(4, path)
 
 
 class Dyn:
@@ -296,7 +298,7 @@ def parse_block(block, dyn):
 
 
 def new_stream():
-    return {"hdr": b"", "headers": None, "data": b"", "end": False, "rst": None}
+    return {"hdr": b"", "headers": None, "hdr_es": False, "data": b"", "data_frames": 0, "end": False, "rst": None}
 
 
 class H2:
@@ -384,6 +386,7 @@ class H2:
             if flags & 0x04 and st["headers"] is None:
                 st["headers"] = parse_block(st["hdr"], self.dyn)
             if flags & 0x01:
+                st["hdr_es"] = True
                 st["end"] = True
             return
         if ty == 0:
@@ -393,6 +396,7 @@ class H2:
                     raise Fail("padded data")
                 pad = body[0]
                 body = body[1 : len(body) - pad]
+            st["data_frames"] += 1
             st["data"] += body
             if flags & 0x01:
                 st["end"] = True
@@ -562,6 +566,51 @@ def test_head(port):
         st = expect_response(conn, 1, 405, b"")
         if field(st["headers"], b"content-length") != b"7":
             raise Fail("content-length %r" % field(st["headers"], b"content-length"))
+        if st["data_frames"] != 0 or not st["hdr_es"]:
+            raise Fail("head data_frames=%d hdr_es=%s" % (st["data_frames"], st["hdr_es"]))
+    finally:
+        conn.s.close()
+
+
+def test_head_pull_repeat(port):
+    """Repeated HEAD on a pull route (unchanged HPACK table hitting rq_h1)
+    must send HEADERS(END_STREAM) and zero DATA frames."""
+    blk = head_block(b"/gz/100?pull=len")
+    conn = open_h2(port, headers(1, blk, end_stream=True))
+    try:
+        for sid in (1, 3, 5):
+            if sid > 1:
+                conn.send(headers(sid, blk, end_stream=True))
+            st = expect_response(conn, sid, 200, b"")
+            if field(st["headers"], b"content-length") != b"300":
+                raise Fail("sid %d content-length %r" % (sid, field(st["headers"], b"content-length")))
+            if st["data_frames"] != 0 or not st["hdr_es"]:
+                raise Fail("sid %d data_frames=%d hdr_es=%s" % (sid, st["data_frames"], st["hdr_es"]))
+            if st["rst"] is not None or conn.goaway is not None:
+                raise Fail("sid %d rst=%s goaway=%s" % (sid, st["rst"], conn.goaway))
+    finally:
+        conn.s.close()
+
+
+def test_head_buffered_slow_path(port):
+    """Repeated buffered HEAD while another stream is busy (skipping direct
+    emit) must send HEADERS(END_STREAM) and zero DATA frames."""
+    blk = head_block(b"/gz/16")
+    conn = open_h2(port, headers(1, req_block(3, b"/echo"), end_stream=False))
+    try:
+        for sid in (3, 5):
+            conn.send(headers(sid, blk, end_stream=True))
+            st = expect_response(conn, sid, 200, b"")
+            if field(st["headers"], b"content-length") != b"16":
+                raise Fail("sid %d content-length %r" % (sid, field(st["headers"], b"content-length")))
+            if st["data_frames"] != 0 or not st["hdr_es"]:
+                raise Fail("sid %d data_frames=%d hdr_es=%s" % (sid, st["data_frames"], st["hdr_es"]))
+            if st["rst"] is not None or conn.goaway is not None:
+                raise Fail("sid %d rst=%s goaway=%s" % (sid, st["rst"], conn.goaway))
+        conn.send(data_frame(1, b"done", end_stream=True))
+        expect_response(conn, 1, 200, b"done")
+        if conn.goaway is not None:
+            raise Fail("goaway %s" % (conn.goaway,))
     finally:
         conn.s.close()
 
@@ -1246,6 +1295,8 @@ def main():
         check("h2-get", lambda: test_get(port))
         check("h2-post", lambda: test_post(port))
         check("h2-head", lambda: test_head(port))
+        check("h2-head-pull-repeat", lambda: test_head_pull_repeat(port))
+        check("h2-head-buffered-slow-path", lambda: test_head_buffered_slow_path(port))
         check("h2-multiplex", lambda: test_multiplex(port))
         check("h2-hpack-dynamic", lambda: test_hpack_reuse(port))
         check("h2-flow-control", lambda: test_flow(port))

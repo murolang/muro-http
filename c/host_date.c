@@ -18,21 +18,38 @@ int host_date_format(time_t sec, char out[30]) {
   return 0;
 }
 
+static const char k_epoch[] = "Thu, 01 Jan 1970 00:00:00 GMT";
+static time_t g_date_cached = (time_t)-1;
+static char g_date_buf[30];
+
+const char *host_date_cached(time_t *sec_out) {
+  time_t now = time(NULL);
+  if (g_date_cached == (time_t)-1 || now != g_date_cached || g_date_buf[0] == 0) {
+    if (host_date_format(now, g_date_buf) < 0) {
+      if (sec_out) *sec_out = 0;
+      return k_epoch;
+    }
+    g_date_cached = now;
+  }
+  if (sec_out) *sec_out = g_date_cached;
+  return g_date_buf;
+}
+
 int host_date_now(char out[30]) {
-  static time_t cached = (time_t)-1;
-  static char buf[30];
   time_t now;
   if (!out) return -1;
   now = time(NULL);
-  if (cached == (time_t)-1 || now != cached || buf[0] == 0) {
-    if (host_date_format(now, buf) < 0) return -1;
-    cached = now;
+  if (g_date_cached == (time_t)-1 || now != g_date_cached || g_date_buf[0] == 0) {
+    if (host_date_format(now, g_date_buf) < 0) return -1;
+    g_date_cached = now;
   }
-  memcpy(out, buf, 30);
+  memcpy(out, g_date_buf, 30);
   return 0;
 }
 
 void host_date_fill(char out[30]) {
+  const char *p;
   if (!out) return;
-  if (host_date_now(out) != 0) memcpy(out, "Thu, 01 Jan 1970 00:00:00 GMT", 30);
+  p = host_date_cached(NULL);
+  memcpy(out, p, 30);
 }

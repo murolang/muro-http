@@ -188,6 +188,10 @@ typedef struct Slot {
      after those writes finish; delivering it with the bytes would
      set keep 1 and drop the pipelined tail. */
   int peer_eof;
+  uint64_t armed_slot_dl; /* deadline currently registered in sv->deadlines */
+  uint8_t in_tls_pend;    /* 1 while idx is queued in sv->tls_pend */
+  uint8_t probe_len;      /* buffered preface prefix on h2-only cleartext */
+  uint8_t probe[24];
 } Slot;
 
 typedef struct Server {
@@ -212,6 +216,14 @@ typedef struct Server {
   const char *write_log;
   size_t in_cap;
   uint64_t armed_deadline;
+  uint64_t now_ms; /* monotonic ms sampled once per event batch (0 if stale) */
+  /* Min-heap of slot_soonest_deadline(s) so arm_soonest is O(1). */
+  HostTimers *deadlines;
+  int deadlines_dirty;
+  /* Slots that may still hold unread TLS read-ahead bytes. */
+  int *tls_pend;
+  int tls_pend_n;
+  int tls_pend_cap;
   char name[32];
   char bind_host[16];
   MuroHttpHandler handler;
@@ -273,13 +285,13 @@ int muro_http_watch_fd(int fd, void (*fn)(void *), void *user) {
 }
 
 /* Drain the extra fd before sockets in this batch. The wait returns
-   at most 32 events, so a full batch can hide the fd. A level
+   at most 256 events, so a full batch can hide the fd. A level
    triggered watch would then keep missing a queued event. A full
    batch drains too. */
 static void take_extra_watch(const HostEv *evs, int n) {
   int i;
   if (watch_extra_fd < 0 || !watch_extra_fn || n <= 0) return;
-  if (n >= 32) {
+  if (n >= 256) {
     watch_extra_fn(watch_extra_user);
     return;
   }
@@ -299,12 +311,12 @@ static void clear_extra_watch(Server *sv) {
 }
 
 static int slice_in(const MuroHttpRequest *req, const uint8_t *p) {
-  size_t i;
+  uintptr_t a;
+  uintptr_t lo;
   if (!req || !req->buf || !p) return 0;
-  for (i = 0; i <= req->buf_n; i++) {
-    if (p == req->buf + i) return 1;
-  }
-  return 0;
+  a = (uintptr_t)p;
+  lo = (uintptr_t)req->buf;
+  return a >= lo && (size_t)(a - lo) <= req->buf_n;
 }
 
 /* A miss is the out-of-range empty. The C emitter turns that into the
@@ -346,13 +358,110 @@ int muro_http_header_at(const MuroHttpRequest *req, size_t index, MuroHttpSlice 
   return 1;
 }
 
+/* Pure-function memo for findHeader(buf, name). Exact byte-for-byte
+   key on (buf, name); stores the result offset inside buf (or miss).
+   One process serves with one thread. */
+enum { HF_MEMO_SLOTS = 16, HF_MEMO_BUF_MAX = 512, HF_MEMO_NAME_MAX = 64 };
+
+typedef struct HfMemo {
+  uint8_t used;
+  uint8_t found;
+  uint16_t bn;
+  uint8_t nn;
+  uint16_t voff;
+  uint16_t vlen;
+  uint8_t name[HF_MEMO_NAME_MAX];
+  uint8_t buf[HF_MEMO_BUF_MAX];
+} HfMemo;
+
+static HfMemo g_hf_memo[HF_MEMO_SLOTS];
+
+static unsigned hf_hash(const uint8_t *b, size_t bn, const uint8_t *nm, size_t nn) {
+  uint32_t h = (uint32_t)bn * 2654435761u ^ (uint32_t)nn * 2246822519u;
+  if (nn > 0)
+    h ^= (uint32_t)nm[0] * 3266489917u ^ (uint32_t)nm[nn >> 1] * 668265263u ^
+         (uint32_t)nm[nn - 1] * 374761393u;
+  if (bn > 0)
+    h ^= (uint32_t)b[0] * 16777619u ^ (uint32_t)b[bn >> 1] * 2654435761u ^
+         (uint32_t)b[bn - 1] * 2246822519u;
+  h ^= h >> 16;
+  return h & (HF_MEMO_SLOTS - 1);
+}
+
+static inline int host_bytes_eq(const void *a, const void *b, size_t n) {
+  const uint8_t *x = (const uint8_t *)a;
+  const uint8_t *y = (const uint8_t *)b;
+  while (n >= 8) {
+    uint64_t u, v;
+    memcpy(&u, x, 8);
+    memcpy(&v, y, 8);
+    if (u != v) return 0;
+    x += 8;
+    y += 8;
+    n -= 8;
+  }
+  if (n >= 4) {
+    uint32_t u, v;
+    memcpy(&u, x, 4);
+    memcpy(&v, y, 4);
+    if (u != v) return 0;
+    x += 4;
+    y += 4;
+    n -= 4;
+  }
+  while (n--) {
+    if (*x++ != *y++) return 0;
+  }
+  return 1;
+}
+
 int muro_http_header_find(const MuroHttpRequest *req, const char *name, MuroHttpSlice *value) {
   muro__slice buf;
   muro__slice v;
+  size_t nn;
   if (!req || !req->buf || !name) return 0;
+  nn = strlen(name);
+  if (req->buf_n <= HF_MEMO_BUF_MAX && nn <= HF_MEMO_NAME_MAX) {
+    unsigned ix = hf_hash(req->buf, req->buf_n, (const uint8_t *)name, nn);
+    HfMemo *m = &g_hf_memo[ix];
+    if (m->used && m->bn == req->buf_n && m->nn == nn &&
+        (nn == 0 || host_bytes_eq(m->name, name, nn)) &&
+        (req->buf_n == 0 || host_bytes_eq(m->buf, req->buf, req->buf_n))) {
+      if (!m->found) return 0;
+      if (value) {
+        value->p = req->buf + m->voff;
+        value->n = m->vlen;
+      }
+      return 1;
+    }
+    buf.p = req->buf;
+    buf.n = req->buf_n;
+    v = findHeader(buf, muro__slice_of((const uint8_t *)name, nn));
+    if (!header_present(req, v)) {
+      m->used = 1;
+      m->found = 0;
+      m->bn = (uint16_t)req->buf_n;
+      m->nn = (uint8_t)nn;
+      if (nn) memcpy(m->name, name, nn);
+      if (req->buf_n) memcpy(m->buf, req->buf, req->buf_n);
+      return 0;
+    }
+    if (slice_in(req, v.p) && v.n <= req->buf_n) {
+      m->used = 1;
+      m->found = 1;
+      m->bn = (uint16_t)req->buf_n;
+      m->nn = (uint8_t)nn;
+      m->voff = (uint16_t)(v.p - req->buf);
+      m->vlen = (uint16_t)v.n;
+      if (nn) memcpy(m->name, name, nn);
+      if (req->buf_n) memcpy(m->buf, req->buf, req->buf_n);
+    }
+    if (value) *value = to_pub(v);
+    return 1;
+  }
   buf.p = req->buf;
   buf.n = req->buf_n;
-  v = findHeader(buf, muro__slice_of((const uint8_t *)name, strlen(name)));
+  v = findHeader(buf, muro__slice_of((const uint8_t *)name, nn));
   if (!header_present(req, v)) return 0;
   if (value) *value = to_pub(v);
   return 1;
@@ -526,6 +635,12 @@ static int sync_listen(Server *sv) {
 static void close_slot(Server *sv, Slot *s);
 static void status_before_close(Server *sv, Slot *s);
 static void flush_peer_eof(Server *sv, Slot *s);
+static void sync_slot_deadline(Server *sv, Slot *s);
+static void tls_note_pending(Server *sv, Slot *s);
+
+static uint64_t sv_now_ms(const Server *sv) {
+  return (sv && sv->now_ms) ? sv->now_ms : host_poll_now_ms();
+}
 
 static void sync_watch(Server *sv, Slot *s) {
   int err;
@@ -556,6 +671,7 @@ static void sync_watch(Server *sv, Slot *s) {
    connection enters HTTP/2 (which uses s->h2 exclusively) and again
    from close_slot. */
 static void release_h1_step(Slot *s) {
+  if (!s->step.in && !s->step.out) return;
   muro_http_step_shutdown(&s->step);
   host_in_close(&s->hin);
   free(s->step.in);
@@ -612,6 +728,10 @@ static void close_slot(Server *sv, Slot *s) {
   /* A held response must not leave before its time, so a held slot
      closes without a status. Its deadline is dropped. */
   if (s->hold_at) host_timers_drop(sv->holds, s->idx);
+  if (s->armed_slot_dl && sv->deadlines) {
+    host_timers_drop(sv->deadlines, s->idx);
+    s->armed_slot_dl = 0;
+  }
   /* An HTTP/2 or WebSocket socket must not receive an HTTP/1.1 status line. */
   if (s->app != 2 && s->app != APP_WS && !s->hold_at) status_before_close(sv, s);
   free(s->hold_close);
@@ -710,7 +830,7 @@ static void status_before_close(Server *sv, Slot *s) {
   size_t n = 0;
   int log500 = 0;
   char date[30];
-  if (s->fd < 0) return;
+  if (s->fd < 0 || !s->step.in) return;
   host_date_fill(date);
   muro_http_step_close_status(&s->step, (const uint8_t *)date, 29, &msg, &n, &log500);
   if (log500) fprintf(stderr, "%s: committed write has no status; sending 500\n", sv->name);
@@ -956,15 +1076,16 @@ static void update_hdr_deadline(Server *sv, Slot *s) {
   if (!s->used || s->hold_at) return;
   if (s->app == 2) {
     if (s->h2 && host_h2_in_partial(s->h2)) {
-      if (s->hdr_deadline == 0) s->hdr_deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+      if (s->hdr_deadline == 0) s->hdr_deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
     } else {
       s->hdr_deadline = 0;
     }
     return;
   }
   if (s->app == APP_PROBE) {
-    if (muro_http_step_in_len(&s->step) > 0) {
-      if (s->hdr_deadline == 0) s->hdr_deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+    size_t plen = s->step.in ? muro_http_step_in_len(&s->step) : (size_t)s->probe_len;
+    if (plen > 0) {
+      if (s->hdr_deadline == 0) s->hdr_deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
     } else {
       s->hdr_deadline = 0;
     }
@@ -1366,7 +1487,7 @@ static void h2_flush(Server *sv, Slot *s) {
     }
     host_h2_consume(s->h2, wrote);
     if (!host_h2_closing(s->h2))
-      s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+      s->deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
   }
 }
 
@@ -1376,6 +1497,7 @@ static void h2_flush(Server *sv, Slot *s) {
 static int answer_star(Server *sv, const MuroHttpRequest *req, MuroHttpResponse *resp) {
   muro__slice allow;
   if (!req || !resp || !sv) return 0;
+  if (req->target.n != 1 || !req->target.p || req->target.p[0] != '*') return 0;
   /* starAsk is the book's predicate: OPTIONS and a target of exactly *. */
   if (!rr_starAsk(muro__slice_of(req->method.p, req->method.n),
                   muro__slice_of(req->target.p, req->target.n)))
@@ -1459,12 +1581,38 @@ static int h2_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *
   return rc;
 }
 
+/* Allocate and bind the HTTP/1.1 step buffers on demand so TLS ALPN h2
+   and h2c prior-knowledge connections never allocate 136 KiB of H1 buffers. */
+static int init_h1_step(Server *sv, Slot *s) {
+  uint8_t *inb;
+  uint8_t *outb;
+  StepIn in;
+  if (s->step.in) return 0;
+  inb = malloc(sv->in_cap);
+  outb = malloc((size_t)OUT_CAP);
+  if (!inb || !outb) {
+    free(inb);
+    free(outb);
+    fprintf(stderr, "%s: connection setup failed\n", sv->name);
+    return -1;
+  }
+  muro_http_step_bind(&s->step, inb, sv->in_cap, outb, (size_t)OUT_CAP, &s->hin, &s->want_read,
+                      &s->want_write, h1_handler, s, sv->max_body, sv->idle_ms);
+  host_in_init(&s->hin, s->fd, sv->max_body);
+  host_in_set_transport(&s->hin, sv->xt, s->xc);
+  memset(&in, 0, sizeof in);
+  in.kind = MURO_STEP_ACCEPTED;
+  drive(sv, s, &in);
+  return s->used ? 0 : -1;
+}
+
 /* 1 HTTP/1.1, 2 HTTP/2, 0 handshake still waiting, -1 failed. */
 static int ensure_app(Server *sv, Slot *s) {
   int rc;
   if (s->app == 1 || s->app == 2 || s->app == APP_WS) return s->app;
   if (!s->xc || !sv->xt || !sv->xt->handshake) {
     s->app = 1;
+    if (init_h1_step(sv, s) < 0) return -1;
     return 1;
   }
   rc = sv->xt->handshake(s->xc);
@@ -1479,25 +1627,27 @@ static int ensure_app(Server *sv, Slot *s) {
     if (!s->h2) return -1;
     s->app = 2;
     release_h1_step(s);
-    s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+    s->deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
     s->want_read = 1;
     return 2;
   }
   s->app = 1;
+  if (init_h1_step(sv, s) < 0) return -1;
   return 1;
 }
 
 static void h2_readable(Server *sv, Slot *s, int hangup) {
-  uint8_t buf[16384];
+  uint8_t buf[32768];
+  uint64_t now = sv_now_ms(sv);
   int got = 0;
   int hit_eof = 0;
   h2_flush(sv, s);
   if (!s->used) return;
+  host_h2_set_now(s->h2, now);
   while (host_h2_want_read(s->h2)) {
     ssize_t n = slot_read(sv, s, buf, sizeof buf);
     if (n > 0) {
       got = 1;
-      host_h2_set_now(s->h2, host_poll_now_ms());
       if (host_h2_input(s->h2, buf, (size_t)n) < 0) {
         /* GOAWAY is queued. Stop reading and let h2_flush write it. */
         s->want_read = 0;
@@ -1522,7 +1672,7 @@ static void h2_readable(Server *sv, Slot *s, int hangup) {
   if (s->xc) s->rd_blocked = sv->xt->read_wants_write(s->xc);
   if (hit_eof || hangup) host_h2_peer_closed(s->h2);
   if (got && !host_h2_closing(s->h2))
-    s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+    s->deadline = now + (uint64_t)sv->idle_ms;
   h2_flush(sv, s);
   if (s->used) {
     update_hdr_deadline(sv, s);
@@ -1846,6 +1996,7 @@ static void resume_write(Server *sv, Slot *s) {
    The step does not see those bytes. */
 static void promote_h2c(Server *sv, Slot *s, const uint8_t *buf, size_t len, int got, int hit_eof,
                         int hangup) {
+  uint64_t now = sv_now_ms(sv);
   s->h2 = host_h2_new(h2_handler, sv, sv->max_body, sv->h2_streams);
   if (!s->h2) {
     close_slot(sv, s);
@@ -1853,16 +2004,16 @@ static void promote_h2c(Server *sv, Slot *s, const uint8_t *buf, size_t len, int
   }
   s->app = 2;
   s->hdr_deadline = 0;
-  s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+  s->deadline = now + (uint64_t)sv->idle_ms;
   s->want_read = 1;
-  host_h2_set_now(s->h2, host_poll_now_ms());
+  host_h2_set_now(s->h2, now);
   if (len > 0 && host_h2_input(s->h2, buf, len) < 0) s->want_read = 0;
-  /* host_h2_input copied buf into its own buffer; drop the HTTP/1.1 buffers. */
+  /* host_h2_input consumed buf; drop the HTTP/1.1 buffers if any. */
   release_h1_step(s);
   if (hit_eof || hangup) {
     host_h2_peer_closed(s->h2);
     if (got && !host_h2_closing(s->h2))
-      s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+      s->deadline = now + (uint64_t)sv->idle_ms;
     h2_flush(sv, s);
     if (s->used) sync_watch(sv, s);
     return;
@@ -1917,6 +2068,52 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
   }
   if (s->app == 2) {
     h2_readable(sv, s, hangup);
+    return;
+  }
+  if (s->app == APP_PROBE && !s->step.in) {
+    uint8_t pbuf[32768];
+    size_t plen = s->probe_len;
+    int dec;
+    if (plen) memcpy(pbuf, s->probe, plen);
+    while (plen < sizeof pbuf) {
+      size_t want = sizeof pbuf - plen;
+      ssize_t n = slot_read(sv, s, pbuf + plen, want);
+      if (n > 0) {
+        plen += (size_t)n;
+        got = 1;
+        if ((size_t)n < want) break;
+        continue;
+      }
+      if (n == 0) {
+        hit_eof = 1;
+        break;
+      }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      close_slot(sv, s);
+      return;
+    }
+    if (!got && !hit_eof && !hangup) return;
+    dec = h2c_decide(pbuf, plen, hit_eof || hangup, 0, sv->h2_prior_only);
+    if (dec == H2C_HTTP2) {
+      s->probe_len = 0;
+      promote_h2c(sv, s, pbuf, plen, got, hit_eof, hangup);
+      return;
+    }
+    if (dec == H2C_ERR) {
+      s->probe_len = 0;
+      probe_goaway(sv, s);
+      return;
+    }
+    if (dec == H2C_NEED && !hit_eof && !hangup && plen <= sizeof s->probe) {
+      if (plen) memcpy(s->probe, pbuf, plen);
+      s->probe_len = (uint8_t)plen;
+      if (got) s->deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
+      update_hdr_deadline(sv, s);
+      if (s->used) sync_watch(sv, s);
+      return;
+    }
+    probe_goaway(sv, s);
     return;
   }
   muro_http_step_recv(&s->step, &p, &len, &cap);
@@ -2039,6 +2236,7 @@ static void slot_event(Server *sv, Slot *s, const HostEv *ev) {
       s->wr_blocked = 0;
       resume_write(sv, s);
     }
+    if (s->used) sync_slot_deadline(sv, s);
     return;
   }
   if (s->used && s->wr_blocked) {
@@ -2054,6 +2252,10 @@ static void slot_event(Server *sv, Slot *s, const HostEv *ev) {
   if (s->used && ev->readable && s->want_read) on_readable(sv, s, ev->hangup);
   else if (s->used && ev->hangup && s->want_read) on_readable(sv, s, 1);
   else if (s->used && ev->hangup && !ev->writable) close_slot(sv, s);
+  if (s->used) {
+    sync_slot_deadline(sv, s);
+    tls_note_pending(sv, s);
+  }
 }
 
 
@@ -2079,7 +2281,11 @@ static void release_hold(Server *sv, Slot *s) {
       s->hold_close_len = 0;
       s->tail_close = 1;
       resume_write(sv, s);
-      if (s->used) sync_watch(sv, s);
+      if (s->used) {
+        sync_watch(sv, s);
+        sync_slot_deadline(sv, s);
+        tls_note_pending(sv, s);
+      }
       return;
     }
     if (s->hold_close_len) write_status(sv, s, s->hold_close, s->hold_close_len);
@@ -2088,7 +2294,11 @@ static void release_hold(Server *sv, Slot *s) {
   }
   s->want_write = 1;
   resume_write(sv, s);
-  if (s->used) sync_watch(sv, s);
+  if (s->used) {
+    sync_watch(sv, s);
+    sync_slot_deadline(sv, s);
+    tls_note_pending(sv, s);
+  }
 }
 
 /* Every hold whose time has come. A handler that runs from here and
@@ -2195,6 +2405,23 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
     host_h2_idle(s->h2);
     h2_flush(sv, s);
     if (s->used) sync_watch(sv, s);
+    return;
+  }
+  if (s->app == 0) {
+    close_slot(sv, s);
+    return;
+  }
+  if (s->app == APP_PROBE && !s->step.in) {
+    int dec = h2c_decide(s->probe, s->probe_len, 0, 1, sv->h2_prior_only);
+    if (dec == H2C_HTTP2) {
+      uint8_t tmp[24];
+      size_t pn = s->probe_len;
+      if (pn) memcpy(tmp, s->probe, pn);
+      s->probe_len = 0;
+      promote_h2c(sv, s, tmp, pn, 0, 0, 0);
+      return;
+    }
+    probe_goaway(sv, s);
     return;
   }
   phase = muro_http_step_phase(&s->step);
@@ -2328,9 +2555,6 @@ static int take_conn(int lfd, struct sockaddr_in *peer, socklen_t *len) {
 static int adopt_fd(Server *sv, int fd) {
   Slot *s = NULL;
   int i;
-  uint8_t *inb;
-  uint8_t *outb;
-  StepIn in;
   if (set_nb_cloexec(fd) < 0) {
     close(fd);
     return 1;
@@ -2375,35 +2599,33 @@ static int adopt_fd(Server *sv, int fd) {
       return 1;
     }
   }
-  inb = malloc(sv->in_cap);
-  outb = malloc((size_t)OUT_CAP);
-  if (!inb || !outb) {
-    free(inb);
-    free(outb);
-    if (s->xc) sv->xt->close(s->xc);
-    close(fd);
-    slot_reset(s);
-    fprintf(stderr, "%s: connection setup failed\n", sv->name);
-    return -1;
-  }
   s->owner = sv;
-  muro_http_step_bind(&s->step, inb, sv->in_cap, outb, (size_t)OUT_CAP, &s->hin, &s->want_read,
-                      &s->want_write, h1_handler, s, sv->max_body, sv->idle_ms);
-  host_in_init(&s->hin, fd, sv->max_body);
-  host_in_set_transport(&s->hin, sv->xt, s->xc);
-  /* TLS waits for ALPN. A connection with no handshake looks at the
-     preface once, before the first request. */
-  s->app = (sv->xt && sv->xt->handshake) ? 0 : APP_PROBE;
   s->used = 1;
   sv->nconn += 1;
   fd_slot_set(sv, fd, s);
-  memset(&in, 0, sizeof in);
-  in.kind = MURO_STEP_ACCEPTED;
-  drive(sv, s, &in);
-  if (!s->used) return -1;
-  ws_consider(sv, s);
-  if (!s->used) return -1;
+  /* TLS waits for ALPN before allocating HTTP/1.1 buffers; h2-only
+     cleartext probes the 24-byte preface in Slot.probe and never
+     allocates HTTP/1.1 buffers. */
+  if (sv->xt && sv->xt->handshake) {
+    s->app = 0;
+    s->want_read = 1;
+    s->deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
+  } else if (sv->h2_prior_only) {
+    s->app = APP_PROBE;
+    s->probe_len = 0;
+    s->want_read = 1;
+    s->deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
+  } else {
+    s->app = APP_PROBE;
+    if (init_h1_step(sv, s) < 0) {
+      close_slot(sv, s);
+      return -1;
+    }
+    ws_consider(sv, s);
+    if (!s->used) return -1;
+  }
   sync_watch(sv, s);
+  sync_slot_deadline(sv, s);
   if (sv->fatal) return -1;
   return 0;
 }
@@ -2564,18 +2786,49 @@ static uint64_t slot_soonest_deadline(const Slot *s) {
   return d;
 }
 
+static void sync_slot_deadline(Server *sv, Slot *s) {
+  uint64_t d;
+  if (!sv || !sv->deadlines || !s) return;
+  if (!s->used) {
+    if (s->armed_slot_dl) {
+      host_timers_drop(sv->deadlines, s->idx);
+      s->armed_slot_dl = 0;
+    }
+    return;
+  }
+  d = slot_soonest_deadline(s);
+  if (d == s->armed_slot_dl) return;
+  if (d == 0) {
+    host_timers_drop(sv->deadlines, s->idx);
+    s->armed_slot_dl = 0;
+    return;
+  }
+  if (host_timers_push(sv->deadlines, s->idx, d) < 0) {
+    sv->deadlines_dirty = 1;
+    return;
+  }
+  s->armed_slot_dl = d;
+}
+
 static void arm_soonest(Server *sv) {
   uint64_t soon = 0;
   uint64_t now;
   unsigned ms;
-  int i;
   int any = 0;
-  for (i = 0; i < sv->slot_cap; i++) {
-    uint64_t d = slot_soonest_deadline(slot_at(sv, i));
-    if (d == 0) continue;
-    if (!any || d < soon) {
-      soon = d;
+  if (io_depth == 0 && sv->deadlines && !sv->deadlines_dirty) {
+    if (host_timers_count(sv->deadlines) > 0) {
+      soon = host_timers_min(sv->deadlines);
       any = 1;
+    }
+  } else {
+    int i;
+    for (i = 0; i < sv->slot_cap; i++) {
+      uint64_t d = slot_soonest_deadline(slot_at(sv, i));
+      if (d == 0) continue;
+      if (!any || d < soon) {
+        soon = d;
+        any = 1;
+      }
     }
   }
   if (host_timers_count(sv->holds) > 0) {
@@ -3027,6 +3280,7 @@ static int slot_idle(Slot *s) {
   }
   /* The step is past bytes the socket has not taken yet. */
   if (tail_owed(s)) return 0;
+  if (!s->step.in) return s->probe_len == 0 ? 1 : 0;
   phase = muro_http_step_phase(&s->step);
   if (phase == MURO_STEP_PH_IDLE) return 1;
   if (phase == MURO_STEP_PH_READ && muro_http_step_in_len(&s->step) == 0) return 1;
@@ -3080,26 +3334,57 @@ static int fd_skipped(int fd) {
    closes the slot (a full buffer the step did not consume). A slot
    whose last read was WANT_WRITE or WANT_READ is not pending, so
    this ends. Plain TCP never calls this. */
+static void tls_note_pending(Server *sv, Slot *s) {
+  if (!sv || !sv->xt || !s || !s->used || !s->xc || !s->want_read || s->hold_at || s->in_tls_pend)
+    return;
+  if (s->rd_blocked || sv->xt->read_wants_write(s->xc)) return;
+  if (!sv->xt->pending(s->xc)) return;
+  if (sv->tls_pend_n >= sv->tls_pend_cap) {
+    int nc = sv->tls_pend_cap ? sv->tls_pend_cap * 2 : 32;
+    int *np;
+    if (nc > sv->max_conn) nc = sv->max_conn;
+    if (sv->tls_pend_n >= nc) return;
+    np = realloc(sv->tls_pend, (size_t)nc * sizeof *np);
+    if (!np) return;
+    sv->tls_pend = np;
+    sv->tls_pend_cap = nc;
+  }
+  s->in_tls_pend = 1;
+  sv->tls_pend[sv->tls_pend_n++] = s->idx;
+}
+
 static void read_pending(Server *sv) {
-  for (;;) {
-    int again = 0;
-    int cap = sv->slot_cap;
-    int i;
-    for (i = 0; i < cap && !sv->fatal; i++) {
-      Slot *s = slot_at(sv, i);
-      if (!s->used || !s->xc || !s->want_read || s->hold_at || fd_skipped(s->fd)) continue;
-      /* A WANT_WRITE read must wait for the socket. Skipping it
-         here is defense if pending is wrong and would otherwise
-         spin. */
-      if (s->rd_blocked || sv->xt->read_wants_write(s->xc)) continue;
-      if (!sv->xt->pending(s->xc)) continue;
-      on_readable(sv, s, 0);
-      if (s->used && s->xc && s->want_read && !s->rd_blocked &&
-          !sv->xt->read_wants_write(s->xc) && sv->xt->pending(s->xc))
-        again = 1;
+  int skipped[8];
+  int nskip = 0;
+  while (sv->tls_pend_n > 0 && !sv->fatal) {
+    int idx = sv->tls_pend[--sv->tls_pend_n];
+    Slot *s;
+    if (idx < 0 || idx >= sv->slot_cap) continue;
+    s = slot_at(sv, idx);
+    if (!s->used || !s->xc || !s->want_read || s->hold_at) {
+      s->in_tls_pend = 0;
+      continue;
     }
-    if (!sv->fatal && sv->slot_cap > cap) again = 1;
-    if (!again) return;
+    if (fd_skipped(s->fd)) {
+      if (nskip < 8) skipped[nskip++] = idx;
+      else s->in_tls_pend = 0;
+      continue;
+    }
+    s->in_tls_pend = 0;
+    if (s->rd_blocked || sv->xt->read_wants_write(s->xc)) continue;
+    if (!sv->xt->pending(s->xc)) continue;
+    on_readable(sv, s, 0);
+    if (s->used) {
+      sync_slot_deadline(sv, s);
+      tls_note_pending(sv, s);
+    }
+  }
+  while (nskip > 0 && sv->tls_pend_n < sv->tls_pend_cap) {
+    sv->tls_pend[sv->tls_pend_n++] = skipped[--nskip];
+  }
+  while (nskip > 0) {
+    Slot *s = slot_at(sv, skipped[--nskip]);
+    s->in_tls_pend = 0;
   }
 }
 
@@ -3133,7 +3418,7 @@ static int poll_one(int fd, int ms, int want_out) {
    SIGTERM arms the drain here, because the main loop is not polling. */
 int host_io_once(int watch_fd) {
   Server *sv = live_sv;
-  HostEv evs[32];
+  HostEv evs[256];
   Slot *body = NULL;
   int saved_rd = 0;
   int saved_wr = 0;
@@ -3207,7 +3492,9 @@ int host_io_once(int watch_fd) {
   io_skip[io_depth] = watch_fd;
   io_depth += 1;
   arm_soonest(sv);
-  n = host_poll_wait(sv->pq, evs, 32);
+  sv->now_ms = 0;
+  n = host_poll_wait(sv->pq, evs, 256);
+  sv->now_ms = host_poll_now_ms();
   if (body && body->used && body->fd == watch_fd) {
     body->want_read = saved_rd;
     body->want_write = saved_wr;
@@ -3215,7 +3502,9 @@ int host_io_once(int watch_fd) {
     sync_watch(sv, body);
   }
   if (n < 0) {
+    sv->now_ms = 0;
     io_depth -= 1;
+    if (body && body->used && body->fd == watch_fd) sync_slot_deadline(sv, body);
     return -1;
   }
   note_drain(sv);
@@ -3226,7 +3515,7 @@ int host_io_once(int watch_fd) {
         (evs[i].readable || evs[i].hangup || (body_out && evs[i].writable)))
       saw_body = 1;
     if (evs[i].timer) {
-      uint64_t now = host_poll_now_ms();
+      uint64_t now = sv->now_ms;
       int cap;
       int k;
       host_timer_ticks += 1;
@@ -3234,7 +3523,11 @@ int host_io_once(int watch_fd) {
       release_due(sv, now);
       /* Any slot added during on_tick has a fresh deadline past now. */
       cap = sv->slot_cap;
-      for (k = 0; k < cap; k++) on_tick(sv, slot_at(sv, k), now);
+      for (k = 0; k < cap; k++) {
+        Slot *tk = slot_at(sv, k);
+        on_tick(sv, tk, now);
+        if (tk->used) sync_slot_deadline(sv, tk);
+      }
       continue;
     }
     if (fd_skipped(evs[i].fd)) continue;
@@ -3255,7 +3548,12 @@ int host_io_once(int watch_fd) {
     slot_event(sv, s, &evs[i]);
   }
   if (sv->xt) read_pending(sv);
+  sv->now_ms = 0;
   io_depth -= 1;
+  if (body && body->used && body->fd == watch_fd) {
+    sync_slot_deadline(sv, body);
+    tls_note_pending(sv, body);
+  }
   if (body && body->used && body->fd == watch_fd && body->body_idle && !saw_body) return -1;
   if (sv->draining && (sv->nconn == 0 || host_poll_now_ms() >= sv->drain_deadline)) return -1;
   return 0;
@@ -3269,6 +3567,7 @@ void host_io_progress(int fd) {
   if (!s || !s->used) return;
   s->deadline = 0;
   s->body_idle = 0;
+  sync_slot_deadline(live_sv, s);
 }
 
 static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *user,
@@ -3344,8 +3643,9 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   sv.slot_chunks = calloc((size_t)sv.nchunks, sizeof(Slot *));
   sv.slot_cap = 0;
   sv.holds = host_timers_open(cfg->max_conn);
+  sv.deadlines = host_timers_open(cfg->max_conn);
   sv.pq = host_poll_open();
-  if (!sv.slot_chunks || !sv.pq || !sv.holds) {
+  if (!sv.slot_chunks || !sv.pq || !sv.holds || !sv.deadlines) {
     fprintf(stderr, "%s: setup failed\n", sv.name);
     rc = -1;
     goto out;
@@ -3416,7 +3716,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   }
   live_sv = &sv;
   while (!sv.fatal) {
-    HostEv evs[32];
+    HostEv evs[256];
     int n;
     int i;
     if (stop_flag) begin_drain(&sv);
@@ -3425,20 +3725,22 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
       if (sv.nconn == 0 || host_poll_now_ms() >= sv.drain_deadline) break;
     }
     arm_soonest(&sv);
-    n = host_poll_wait(sv.pq, evs, 32);
+    sv.now_ms = 0;
+    n = host_poll_wait(sv.pq, evs, 256);
     if (n < 0) {
       fprintf(stderr, "%s: wait: %s\n", sv.name, strerror(errno));
       rc = -1;
       break;
     }
     if (sv.fatal) break;
+    sv.now_ms = host_poll_now_ms();
     if (stop_flag) begin_drain(&sv);
     take_extra_watch(evs, n);
     for (i = 0; i < n; i++) {
       Slot *s;
       if (sv.fatal) break;
       if (evs[i].timer) {
-        uint64_t now = host_poll_now_ms();
+        uint64_t now = sv.now_ms;
         int cap;
         int k;
         host_timer_ticks += 1;
@@ -3446,7 +3748,11 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
         release_due(&sv, now);
         /* Any slot added during on_tick has a fresh deadline past now. */
         cap = sv.slot_cap;
-        for (k = 0; k < cap; k++) on_tick(&sv, slot_at(&sv, k), now);
+        for (k = 0; k < cap; k++) {
+          Slot *tk = slot_at(&sv, k);
+          on_tick(&sv, tk, now);
+          if (tk->used) sync_slot_deadline(&sv, tk);
+        }
         continue;
       }
       if (evs[i].fd == sv.wake_r) {
@@ -3466,6 +3772,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
       slot_event(&sv, s, &evs[i]);
     }
     if (sv.xt && !sv.fatal) read_pending(&sv);
+    sv.now_ms = 0;
     if (sv.draining) {
       close_idles(&sv);
       if (sv.nconn == 0 || host_poll_now_ms() >= sv.drain_deadline) break;
@@ -3506,6 +3813,8 @@ out:
   }
   host_poll_close(sv.pq);
   host_timers_close(sv.holds);
+  host_timers_close(sv.deadlines);
+  free(sv.tls_pend);
   free(sv.fd_slot);
   if (sv.slot_chunks) {
     int c;

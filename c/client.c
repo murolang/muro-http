@@ -20,6 +20,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
@@ -121,7 +122,9 @@ static void io_init(Io *io, int64_t deadline) {
 static void io_close(Io *io) {
   if (!io) return;
   if (io->ssl) {
+    ERR_clear_error();
     SSL_shutdown(io->ssl);
+    ERR_clear_error();
     SSL_free(io->ssl);
     io->ssl = NULL;
   }
@@ -166,7 +169,11 @@ static int io_read_some(Io *io, uint8_t *p, size_t n, size_t *got) {
         if (wait_fd(io, 1) < 0) return -1;
         continue;
       }
-      if (e == SSL_ERROR_ZERO_RETURN || r == 0) return 0;
+      if (e == SSL_ERROR_ZERO_RETURN || r == 0) {
+        ERR_clear_error();
+        return 0;
+      }
+      ERR_clear_error();
       io->err = MURO_CLIENT_ERR_TLS;
       return -1;
     }
@@ -222,6 +229,7 @@ static int io_write(Io *io, const uint8_t *p, size_t n, size_t *wrote) {
         if (wait_fd(io, 1) < 0) return -1;
         continue;
       }
+      ERR_clear_error();
       io->err = MURO_CLIENT_ERR_TLS;
       return -1;
     }
@@ -1342,6 +1350,7 @@ static int tls_handshake(Io *io, const MuroClientConfig *cfg, const char *host, 
   *verified = 0;
   io->ctx = SSL_CTX_new(TLS_client_method());
   if (!io->ctx) {
+    ERR_clear_error();
     io->err = MURO_CLIENT_ERR_TLS;
     return -1;
   }
@@ -1349,15 +1358,18 @@ static int tls_handshake(Io *io, const MuroClientConfig *cfg, const char *host, 
   SSL_CTX_set_verify(io->ctx, SSL_VERIFY_PEER, NULL);
   if (cfg->ca_file || cfg->ca_path) {
     if (SSL_CTX_load_verify_locations(io->ctx, cfg->ca_file, cfg->ca_path) != 1) {
+      ERR_clear_error();
       io->err = MURO_CLIENT_ERR_TLS;
       return -1;
     }
   } else if (SSL_CTX_set_default_verify_paths(io->ctx) != 1) {
+    ERR_clear_error();
     io->err = MURO_CLIENT_ERR_TLS;
     return -1;
   }
   ssl = SSL_new(io->ctx);
   if (!ssl) {
+    ERR_clear_error();
     io->err = MURO_CLIENT_ERR_TLS;
     return -1;
   }
@@ -1375,6 +1387,7 @@ static int tls_handshake(Io *io, const MuroClientConfig *cfg, const char *host, 
     if (L && sni[L - 1] == '.') sni[L - 1] = 0;
     SSL_set_tlsext_host_name(ssl, sni);
   }
+  ERR_clear_error();
   for (;;) {
     int r = SSL_connect(ssl);
     int e;
@@ -1388,13 +1401,16 @@ static int tls_handshake(Io *io, const MuroClientConfig *cfg, const char *host, 
       if (wait_fd(io, 1) < 0) return -1;
       continue;
     }
+    ERR_clear_error();
     io->err = MURO_CLIENT_ERR_TLS;
     return -1;
   }
   if (!tls_names_ok(ssl, host, v6, sch)) {
+    ERR_clear_error();
     io->err = SSL_get_verify_result(ssl) == X509_V_OK ? MURO_CLIENT_ERR_UNVERIFIED : MURO_CLIENT_ERR_TLS;
     return -1;
   }
+  ERR_clear_error();
   *verified = 1;
   (void)v6;
   return 0;
@@ -1573,8 +1589,11 @@ static int io_pending(Io *io) {
   ssize_t n;
   if (io->push && io->push_off < io->push_n) return 1;
   if (io->ssl) {
+    int pr;
     if (SSL_pending(io->ssl) > 0) return 1;
-    return SSL_peek(io->ssl, &b, 1) > 0;
+    pr = SSL_peek(io->ssl, &b, 1);
+    if (pr <= 0) ERR_clear_error();
+    return pr > 0;
   }
   do n = recv(io->fd, &b, 1, MSG_PEEK);
   while (n < 0 && errno == EINTR);
