@@ -47,6 +47,26 @@ typedef struct Route {
   int nw;
 } Route;
 
+/* Per-router pure-function memo for route resolution: maps exact
+   (method, path) bytes to the checked rr_* verdict (status, winning
+   route, 405 pix/allow, and param packs). Cleared whenever routes are
+   added. */
+enum { RT_MEMO_SLOTS = 32, RT_MEMO_METH_MAX = 16, RT_MEMO_PATH_MAX = 128 };
+
+typedef struct RtMemo {
+  uint8_t used;
+  uint8_t st;
+  uint8_t mn;
+  uint8_t pn;
+  uint8_t npar;
+  int16_t win;
+  int16_t pix;
+  uint64_t allow;
+  uint64_t pack[4];
+  uint8_t meth[RT_MEMO_METH_MAX];
+  uint8_t path[RT_MEMO_PATH_MAX];
+} RtMemo;
+
 struct MuroHttpRouter {
   Route routes[ROUTE_MAX];
   int n;
@@ -56,6 +76,7 @@ struct MuroHttpRouter {
   const char *nf_reason;
   const char *nf_headers;
   const char *nf_body;
+  RtMemo memo[RT_MEMO_SLOTS];
 };
 
 typedef struct Ctx {
@@ -394,15 +415,55 @@ static void write_405(Ctx *ctx, int pix, uint64_t allow) {
   format_allow(ctx->resp, allow);
 }
 
+static unsigned rt_memo_idx(const uint8_t *m, size_t mn, const uint8_t *p, size_t pn) {
+  uint32_t h = (uint32_t)mn * 2654435761u ^ (uint32_t)pn * 2246822519u;
+  if (mn) h ^= (uint32_t)m[0] * 3266489917u ^ (uint32_t)m[mn - 1] * 668265263u;
+  if (pn)
+    h ^= (uint32_t)p[0] * 374761393u ^ (uint32_t)p[pn >> 1] * 16777619u ^
+         (uint32_t)p[pn - 1] * 2654435761u;
+  h ^= h >> 16;
+  return h & (RT_MEMO_SLOTS - 1);
+}
+
 static int route_phase(Ctx *ctx) {
   MuroHttpRouter *r = ctx->r;
-  muro__slice path = muro__slice_of(ctx->view.path.p, ctx->view.path.n);
-  uint64_t bit = rr_methodBit(muro__slice_of(ctx->view.method.p, ctx->view.method.n));
-  rr_Dec d = rr_decBlank();
+  const uint8_t *mp = ctx->view.method.p;
+  size_t mn = ctx->view.method.n;
+  const uint8_t *pp = ctx->view.path.p;
+  size_t pn = ctx->view.path.n;
+  RtMemo *rm = NULL;
+  muro__slice path;
+  uint64_t bit;
+  rr_Dec d;
   uint64_t pack[4];
   int npar = 0;
   int i;
   uint64_t st;
+  int win = 0;
+  int pix = 0;
+  uint64_t allow = 0;
+  if (mn <= RT_MEMO_METH_MAX && pn <= RT_MEMO_PATH_MAX && (mn == 0 || mp) && (pn == 0 || pp)) {
+    rm = &r->memo[rt_memo_idx(mp, mn, pp, pn)];
+    if (rm->used && rm->mn == mn && rm->pn == pn &&
+        (mn == 0 || memcmp(rm->meth, mp, mn) == 0) &&
+        (pn == 0 || memcmp(rm->path, pp, pn) == 0)) {
+      if (rm->st == 1) {
+        write_404(ctx);
+        return 0;
+      }
+      if (rm->st == 2) {
+        write_405(ctx, (int)rm->pix, rm->allow);
+        return 0;
+      }
+      ctx->win = (int)rm->win;
+      fill_match(ctx, &r->routes[ctx->win], rm->pack, (int)rm->npar);
+      if (r->routes[ctx->win].nw == 0) return call_handler(ctx);
+      return run_list(r->routes[ctx->win].mw, r->routes[ctx->win].nw, call_handler, ctx);
+    }
+  }
+  path = muro__slice_of(pp, pn);
+  bit = rr_methodBit(muro__slice_of(mp, mn));
+  d = rr_decBlank();
   memset(pack, 0, sizeof pack);
   for (i = 0; i < r->n; i++) {
     uint64_t one[4];
@@ -422,15 +483,34 @@ static int route_phase(Ctx *ctx) {
     if (rr_decStop(d)) break;
   }
   st = rr_status(rr_decSawP(d), rr_decSawM(d));
+  if (st == 2) {
+    pix = (int)rr_decPix(d);
+    allow = rr_decAllow(d);
+  } else if (st == 0) {
+    win = (int)rr_decWin(d);
+  }
+  if (rm) {
+    rm->st = (uint8_t)st;
+    rm->mn = (uint8_t)mn;
+    rm->pn = (uint8_t)pn;
+    rm->npar = (uint8_t)npar;
+    rm->win = (int16_t)win;
+    rm->pix = (int16_t)pix;
+    rm->allow = allow;
+    memcpy(rm->pack, pack, sizeof pack);
+    if (mn) memcpy(rm->meth, mp, mn);
+    if (pn) memcpy(rm->path, pp, pn);
+    rm->used = 1;
+  }
   if (st == 1) {
     write_404(ctx);
     return 0;
   }
   if (st == 2) {
-    write_405(ctx, (int)rr_decPix(d), rr_decAllow(d));
+    write_405(ctx, pix, allow);
     return 0;
   }
-  ctx->win = (int)rr_decWin(d);
+  ctx->win = win;
   fill_match(ctx, &r->routes[ctx->win], pack, npar);
   if (r->routes[ctx->win].nw == 0) return call_handler(ctx);
   return run_list(r->routes[ctx->win].mw, r->routes[ctx->win].nw, call_handler, ctx);
@@ -474,6 +554,7 @@ int muro_http_route(MuroHttpRouter *r, unsigned methods, int imply_head, const c
     return -1;
   }
   r->n++;
+  memset(r->memo, 0, sizeof r->memo);
   return 0;
 }
 
@@ -581,59 +662,36 @@ int muro_http_pct_decode(const uint8_t *src, size_t n, uint8_t *dst, size_t cap,
   return decode_span(src, n, dst, cap, out_n);
 }
 
-/* Pure-function memo for qy_find(src, key). qy_Found holds only words
-   (offsets and flags), so an exact byte-for-byte match on (src, key)
-   reuses the checked book's verdict directly. One process serves with
-   one thread. */
+/* Pure-function memo for qy_find(src, key) and its unpacked word
+   verdict. An exact byte-for-byte match on (src, key) reuses the
+   checked book's unpacked result directly without repeating the six
+   accessor calls. One process serves with one thread. */
 enum { QY_MEMO_SLOTS = 32, QY_MEMO_SRC_MAX = 256, QY_MEMO_KEY_MAX = 64 };
 
 typedef struct QyMemo {
   uint8_t used;
-  uint16_t sn;
+  uint8_t ok;
+  uint8_t dup;
+  uint8_t bad;
+  uint8_t enc;
   uint8_t kn;
+  uint16_t sn;
+  uint16_t off;
+  uint16_t len;
   uint8_t src[QY_MEMO_SRC_MAX];
   uint8_t key[QY_MEMO_KEY_MAX];
-  qy_Found out;
 } QyMemo;
 
 static QyMemo g_qy_memo[QY_MEMO_SLOTS];
 
 static unsigned qy_memo_hash(const uint8_t *s, size_t sn, const uint8_t *k, size_t kn) {
-  uint32_t h = 2166136261u;
-  size_t i;
-  h ^= (uint32_t)sn;
-  h *= 16777619u;
-  for (i = 0; i < sn; i++) {
-    h ^= s[i];
-    h *= 16777619u;
-  }
-  h ^= (uint32_t)kn;
-  h *= 16777619u;
-  for (i = 0; i < kn; i++) {
-    h ^= k[i];
-    h *= 16777619u;
-  }
+  uint32_t h = (uint32_t)sn * 2654435761u ^ (uint32_t)kn * 2246822519u;
+  if (sn)
+    h ^= (uint32_t)s[0] * 3266489917u ^ (uint32_t)s[sn >> 1] * 668265263u ^
+         (uint32_t)s[sn - 1] * 374761393u;
+  if (kn) h ^= (uint32_t)k[0] * 16777619u ^ (uint32_t)k[kn - 1] * 2654435761u;
+  h ^= h >> 16;
   return h & (QY_MEMO_SLOTS - 1);
-}
-
-static qy_Found qy_find_cached(muro__slice src, const char *key, size_t kn) {
-  if (src.n <= QY_MEMO_SRC_MAX && kn <= QY_MEMO_KEY_MAX && src.p) {
-    unsigned ix = qy_memo_hash(src.p, src.n, (const uint8_t *)key, kn);
-    QyMemo *m = &g_qy_memo[ix];
-    if (m->used && m->sn == src.n && m->kn == kn &&
-        (kn == 0 || memcmp(m->key, key, kn) == 0) &&
-        (src.n == 0 || memcmp(m->src, src.p, src.n) == 0)) {
-      return m->out;
-    }
-    m->out = qy_find(src, muro__slice_of((const uint8_t *)key, kn));
-    m->sn = (uint16_t)src.n;
-    m->kn = (uint8_t)kn;
-    if (src.n) memcpy(m->src, src.p, src.n);
-    if (kn) memcpy(m->key, key, kn);
-    m->used = 1;
-    return m->out;
-  }
-  return qy_find(src, muro__slice_of((const uint8_t *)key, kn));
 }
 
 static int pair_get(muro__slice src, const char *key, uint8_t *dst, size_t cap, MuroHttpSlice *out,
@@ -641,13 +699,81 @@ static int pair_get(muro__slice src, const char *key, uint8_t *dst, size_t cap, 
   qy_Found f;
   uint64_t off;
   uint64_t len;
+  int ok, is_dup, is_bad, is_enc;
   size_t decoded = 0;
   size_t kn;
   int rc;
   if (dup) *dup = 0;
   if (!key || src.n == 0) return 0;
-  kn = strlen(key);
-  f = qy_find_cached(src, key, kn);
+  kn = (key[0] && !key[1]) ? 1 : strlen(key);
+  if (src.n <= QY_MEMO_SRC_MAX && kn <= QY_MEMO_KEY_MAX && src.p) {
+    unsigned ix = qy_memo_hash(src.p, src.n, (const uint8_t *)key, kn);
+    QyMemo *m = &g_qy_memo[ix];
+    if (m->used && m->sn == src.n && m->kn == kn &&
+        (kn == 1 ? m->key[0] == (uint8_t)key[0] : (kn == 0 || memcmp(m->key, key, kn) == 0)) &&
+        memcmp(m->src, src.p, src.n) == 0) {
+      if (!m->ok) return 0;
+      if (dup) *dup = m->dup;
+      if (m->bad) return -1;
+      off = m->off;
+      len = m->len;
+      if (!m->enc) {
+        if (out) {
+          out->p = src.p + (size_t)off;
+          out->n = (size_t)len;
+        }
+        return 1;
+      }
+      rc = decode_span(src.p + (size_t)off, (size_t)len, dst, cap, &decoded);
+      if (rc < 0) return rc;
+      if (out) {
+        out->p = dst;
+        out->n = decoded;
+      }
+      return 1;
+    }
+    f = qy_find(src, muro__slice_of((const uint8_t *)key, kn));
+    ok = qy_qOk(f) ? 1 : 0;
+    is_dup = ok && qy_qDup(f) ? 1 : 0;
+    is_bad = ok && qy_qBad(f) ? 1 : 0;
+    off = (ok && !is_bad) ? qy_qOff(f) : 0;
+    len = (ok && !is_bad) ? qy_qLen(f) : 0;
+    is_enc = (ok && !is_bad && qy_qEnc(f)) ? 1 : 0;
+    if (ok && !is_bad && (off > src.n || len > src.n - off)) {
+      is_bad = 1;
+      off = 0;
+      len = 0;
+    }
+    m->ok = (uint8_t)ok;
+    m->dup = (uint8_t)is_dup;
+    m->bad = (uint8_t)is_bad;
+    m->enc = (uint8_t)is_enc;
+    m->kn = (uint8_t)kn;
+    m->sn = (uint16_t)src.n;
+    m->off = (uint16_t)off;
+    m->len = (uint16_t)len;
+    memcpy(m->src, src.p, src.n);
+    if (kn) memcpy(m->key, key, kn);
+    m->used = 1;
+    if (!ok) return 0;
+    if (dup) *dup = is_dup;
+    if (is_bad) return -1;
+    if (!is_enc) {
+      if (out) {
+        out->p = src.p + (size_t)off;
+        out->n = (size_t)len;
+      }
+      return 1;
+    }
+    rc = decode_span(src.p + (size_t)off, (size_t)len, dst, cap, &decoded);
+    if (rc < 0) return rc;
+    if (out) {
+      out->p = dst;
+      out->n = decoded;
+    }
+    return 1;
+  }
+  f = qy_find(src, muro__slice_of((const uint8_t *)key, kn));
   if (!qy_qOk(f)) return 0;
   if (dup) *dup = qy_qDup(f) ? 1 : 0;
   if (qy_qBad(f)) return -1;

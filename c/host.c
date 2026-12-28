@@ -190,6 +190,8 @@ typedef struct Slot {
   int peer_eof;
   uint64_t armed_slot_dl; /* deadline currently registered in sv->deadlines */
   uint8_t in_tls_pend;    /* 1 while idx is queued in sv->tls_pend */
+  uint8_t probe_len;      /* buffered preface prefix on h2-only cleartext */
+  uint8_t probe[24];
 } Slot;
 
 typedef struct Server {
@@ -359,7 +361,7 @@ int muro_http_header_at(const MuroHttpRequest *req, size_t index, MuroHttpSlice 
 /* Pure-function memo for findHeader(buf, name). Exact byte-for-byte
    key on (buf, name); stores the result offset inside buf (or miss).
    One process serves with one thread. */
-enum { HF_MEMO_SLOTS = 16, HF_MEMO_BUF_MAX = 4096, HF_MEMO_NAME_MAX = 64 };
+enum { HF_MEMO_SLOTS = 16, HF_MEMO_BUF_MAX = 512, HF_MEMO_NAME_MAX = 64 };
 
 typedef struct HfMemo {
   uint8_t used;
@@ -375,24 +377,14 @@ typedef struct HfMemo {
 static HfMemo g_hf_memo[HF_MEMO_SLOTS];
 
 static unsigned hf_hash(const uint8_t *b, size_t bn, const uint8_t *nm, size_t nn) {
-  uint32_t h = 2166136261u;
-  size_t i;
-  h ^= (uint32_t)bn;
-  h *= 16777619u;
-  for (i = 0; i < nn; i++) {
-    h ^= nm[i];
-    h *= 16777619u;
-  }
-  /* Sample start, middle, end, and length so hashing stays O(1) while
-     the hit check still compares every byte with memcmp. */
-  if (bn > 0) {
-    h ^= b[0];
-    h *= 16777619u;
-    h ^= b[bn >> 1];
-    h *= 16777619u;
-    h ^= b[bn - 1];
-    h *= 16777619u;
-  }
+  uint32_t h = (uint32_t)bn * 2654435761u ^ (uint32_t)nn * 2246822519u;
+  if (nn > 0)
+    h ^= (uint32_t)nm[0] * 3266489917u ^ (uint32_t)nm[nn >> 1] * 668265263u ^
+         (uint32_t)nm[nn - 1] * 374761393u;
+  if (bn > 0)
+    h ^= (uint32_t)b[0] * 16777619u ^ (uint32_t)b[bn >> 1] * 2654435761u ^
+         (uint32_t)b[bn - 1] * 2246822519u;
+  h ^= h >> 16;
   return h & (HF_MEMO_SLOTS - 1);
 }
 
@@ -652,6 +644,7 @@ static void sync_watch(Server *sv, Slot *s) {
    connection enters HTTP/2 (which uses s->h2 exclusively) and again
    from close_slot. */
 static void release_h1_step(Slot *s) {
+  if (!s->step.in && !s->step.out) return;
   muro_http_step_shutdown(&s->step);
   host_in_close(&s->hin);
   free(s->step.in);
@@ -810,7 +803,7 @@ static void status_before_close(Server *sv, Slot *s) {
   size_t n = 0;
   int log500 = 0;
   char date[30];
-  if (s->fd < 0) return;
+  if (s->fd < 0 || !s->step.in) return;
   host_date_fill(date);
   muro_http_step_close_status(&s->step, (const uint8_t *)date, 29, &msg, &n, &log500);
   if (log500) fprintf(stderr, "%s: committed write has no status; sending 500\n", sv->name);
@@ -1056,15 +1049,16 @@ static void update_hdr_deadline(Server *sv, Slot *s) {
   if (!s->used || s->hold_at) return;
   if (s->app == 2) {
     if (s->h2 && host_h2_in_partial(s->h2)) {
-      if (s->hdr_deadline == 0) s->hdr_deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+      if (s->hdr_deadline == 0) s->hdr_deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
     } else {
       s->hdr_deadline = 0;
     }
     return;
   }
   if (s->app == APP_PROBE) {
-    if (muro_http_step_in_len(&s->step) > 0) {
-      if (s->hdr_deadline == 0) s->hdr_deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+    size_t plen = s->step.in ? muro_http_step_in_len(&s->step) : (size_t)s->probe_len;
+    if (plen > 0) {
+      if (s->hdr_deadline == 0) s->hdr_deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
     } else {
       s->hdr_deadline = 0;
     }
@@ -1560,12 +1554,38 @@ static int h2_handler(const MuroHttpRequest *req, MuroHttpResponse *resp, void *
   return rc;
 }
 
+/* Allocate and bind the HTTP/1.1 step buffers on demand so TLS ALPN h2
+   and h2c prior-knowledge connections never allocate 136 KiB of H1 buffers. */
+static int init_h1_step(Server *sv, Slot *s) {
+  uint8_t *inb;
+  uint8_t *outb;
+  StepIn in;
+  if (s->step.in) return 0;
+  inb = malloc(sv->in_cap);
+  outb = malloc((size_t)OUT_CAP);
+  if (!inb || !outb) {
+    free(inb);
+    free(outb);
+    fprintf(stderr, "%s: connection setup failed\n", sv->name);
+    return -1;
+  }
+  muro_http_step_bind(&s->step, inb, sv->in_cap, outb, (size_t)OUT_CAP, &s->hin, &s->want_read,
+                      &s->want_write, h1_handler, s, sv->max_body, sv->idle_ms);
+  host_in_init(&s->hin, s->fd, sv->max_body);
+  host_in_set_transport(&s->hin, sv->xt, s->xc);
+  memset(&in, 0, sizeof in);
+  in.kind = MURO_STEP_ACCEPTED;
+  drive(sv, s, &in);
+  return s->used ? 0 : -1;
+}
+
 /* 1 HTTP/1.1, 2 HTTP/2, 0 handshake still waiting, -1 failed. */
 static int ensure_app(Server *sv, Slot *s) {
   int rc;
   if (s->app == 1 || s->app == 2 || s->app == APP_WS) return s->app;
   if (!s->xc || !sv->xt || !sv->xt->handshake) {
     s->app = 1;
+    if (init_h1_step(sv, s) < 0) return -1;
     return 1;
   }
   rc = sv->xt->handshake(s->xc);
@@ -1580,26 +1600,27 @@ static int ensure_app(Server *sv, Slot *s) {
     if (!s->h2) return -1;
     s->app = 2;
     release_h1_step(s);
-    s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+    s->deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
     s->want_read = 1;
     return 2;
   }
   s->app = 1;
+  if (init_h1_step(sv, s) < 0) return -1;
   return 1;
 }
 
 static void h2_readable(Server *sv, Slot *s, int hangup) {
-  uint8_t buf[16384];
+  uint8_t buf[32768];
   uint64_t now = sv_now_ms(sv);
   int got = 0;
   int hit_eof = 0;
   h2_flush(sv, s);
   if (!s->used) return;
+  host_h2_set_now(s->h2, now);
   while (host_h2_want_read(s->h2)) {
     ssize_t n = slot_read(sv, s, buf, sizeof buf);
     if (n > 0) {
       got = 1;
-      host_h2_set_now(s->h2, now);
       if (host_h2_input(s->h2, buf, (size_t)n) < 0) {
         /* GOAWAY is queued. Stop reading and let h2_flush write it. */
         s->want_read = 0;
@@ -1948,6 +1969,7 @@ static void resume_write(Server *sv, Slot *s) {
    The step does not see those bytes. */
 static void promote_h2c(Server *sv, Slot *s, const uint8_t *buf, size_t len, int got, int hit_eof,
                         int hangup) {
+  uint64_t now = sv_now_ms(sv);
   s->h2 = host_h2_new(h2_handler, sv, sv->max_body, sv->h2_streams);
   if (!s->h2) {
     close_slot(sv, s);
@@ -1955,16 +1977,16 @@ static void promote_h2c(Server *sv, Slot *s, const uint8_t *buf, size_t len, int
   }
   s->app = 2;
   s->hdr_deadline = 0;
-  s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+  s->deadline = now + (uint64_t)sv->idle_ms;
   s->want_read = 1;
-  host_h2_set_now(s->h2, host_poll_now_ms());
+  host_h2_set_now(s->h2, now);
   if (len > 0 && host_h2_input(s->h2, buf, len) < 0) s->want_read = 0;
-  /* host_h2_input copied buf into its own buffer; drop the HTTP/1.1 buffers. */
+  /* host_h2_input consumed buf; drop the HTTP/1.1 buffers if any. */
   release_h1_step(s);
   if (hit_eof || hangup) {
     host_h2_peer_closed(s->h2);
     if (got && !host_h2_closing(s->h2))
-      s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+      s->deadline = now + (uint64_t)sv->idle_ms;
     h2_flush(sv, s);
     if (s->used) sync_watch(sv, s);
     return;
@@ -2019,6 +2041,52 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
   }
   if (s->app == 2) {
     h2_readable(sv, s, hangup);
+    return;
+  }
+  if (s->app == APP_PROBE && !s->step.in) {
+    uint8_t pbuf[32768];
+    size_t plen = s->probe_len;
+    int dec;
+    if (plen) memcpy(pbuf, s->probe, plen);
+    while (plen < sizeof pbuf) {
+      size_t want = sizeof pbuf - plen;
+      ssize_t n = slot_read(sv, s, pbuf + plen, want);
+      if (n > 0) {
+        plen += (size_t)n;
+        got = 1;
+        if ((size_t)n < want) break;
+        continue;
+      }
+      if (n == 0) {
+        hit_eof = 1;
+        break;
+      }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      close_slot(sv, s);
+      return;
+    }
+    if (!got && !hit_eof && !hangup) return;
+    dec = h2c_decide(pbuf, plen, hit_eof || hangup, 0, sv->h2_prior_only);
+    if (dec == H2C_HTTP2) {
+      s->probe_len = 0;
+      promote_h2c(sv, s, pbuf, plen, got, hit_eof, hangup);
+      return;
+    }
+    if (dec == H2C_ERR) {
+      s->probe_len = 0;
+      probe_goaway(sv, s);
+      return;
+    }
+    if (dec == H2C_NEED && !hit_eof && !hangup && plen <= sizeof s->probe) {
+      if (plen) memcpy(s->probe, pbuf, plen);
+      s->probe_len = (uint8_t)plen;
+      if (got) s->deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
+      update_hdr_deadline(sv, s);
+      if (s->used) sync_watch(sv, s);
+      return;
+    }
+    probe_goaway(sv, s);
     return;
   }
   muro_http_step_recv(&s->step, &p, &len, &cap);
@@ -2311,6 +2379,23 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
     if (s->used) sync_watch(sv, s);
     return;
   }
+  if (s->app == 0) {
+    close_slot(sv, s);
+    return;
+  }
+  if (s->app == APP_PROBE && !s->step.in) {
+    int dec = h2c_decide(s->probe, s->probe_len, 0, 1, sv->h2_prior_only);
+    if (dec == H2C_HTTP2) {
+      uint8_t tmp[24];
+      size_t pn = s->probe_len;
+      if (pn) memcpy(tmp, s->probe, pn);
+      s->probe_len = 0;
+      promote_h2c(sv, s, tmp, pn, 0, 0, 0);
+      return;
+    }
+    probe_goaway(sv, s);
+    return;
+  }
   phase = muro_http_step_phase(&s->step);
   if (phase != MURO_STEP_PH_READ && phase != MURO_STEP_PH_IDLE) {
     s->deadline = 0;
@@ -2442,9 +2527,6 @@ static int take_conn(int lfd, struct sockaddr_in *peer, socklen_t *len) {
 static int adopt_fd(Server *sv, int fd) {
   Slot *s = NULL;
   int i;
-  uint8_t *inb;
-  uint8_t *outb;
-  StepIn in;
   if (set_nb_cloexec(fd) < 0) {
     close(fd);
     return 1;
@@ -2489,34 +2571,31 @@ static int adopt_fd(Server *sv, int fd) {
       return 1;
     }
   }
-  inb = malloc(sv->in_cap);
-  outb = malloc((size_t)OUT_CAP);
-  if (!inb || !outb) {
-    free(inb);
-    free(outb);
-    if (s->xc) sv->xt->close(s->xc);
-    close(fd);
-    slot_reset(s);
-    fprintf(stderr, "%s: connection setup failed\n", sv->name);
-    return -1;
-  }
   s->owner = sv;
-  muro_http_step_bind(&s->step, inb, sv->in_cap, outb, (size_t)OUT_CAP, &s->hin, &s->want_read,
-                      &s->want_write, h1_handler, s, sv->max_body, sv->idle_ms);
-  host_in_init(&s->hin, fd, sv->max_body);
-  host_in_set_transport(&s->hin, sv->xt, s->xc);
-  /* TLS waits for ALPN. A connection with no handshake looks at the
-     preface once, before the first request. */
-  s->app = (sv->xt && sv->xt->handshake) ? 0 : APP_PROBE;
   s->used = 1;
   sv->nconn += 1;
   fd_slot_set(sv, fd, s);
-  memset(&in, 0, sizeof in);
-  in.kind = MURO_STEP_ACCEPTED;
-  drive(sv, s, &in);
-  if (!s->used) return -1;
-  ws_consider(sv, s);
-  if (!s->used) return -1;
+  /* TLS waits for ALPN before allocating HTTP/1.1 buffers; h2-only
+     cleartext probes the 24-byte preface in Slot.probe and never
+     allocates HTTP/1.1 buffers. */
+  if (sv->xt && sv->xt->handshake) {
+    s->app = 0;
+    s->want_read = 1;
+    s->deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
+  } else if (sv->h2_prior_only) {
+    s->app = APP_PROBE;
+    s->probe_len = 0;
+    s->want_read = 1;
+    s->deadline = sv_now_ms(sv) + (uint64_t)sv->idle_ms;
+  } else {
+    s->app = APP_PROBE;
+    if (init_h1_step(sv, s) < 0) {
+      close_slot(sv, s);
+      return -1;
+    }
+    ws_consider(sv, s);
+    if (!s->used) return -1;
+  }
   sync_watch(sv, s);
   sync_slot_deadline(sv, s);
   if (sv->fatal) return -1;
@@ -3173,6 +3252,7 @@ static int slot_idle(Slot *s) {
   }
   /* The step is past bytes the socket has not taken yet. */
   if (tail_owed(s)) return 0;
+  if (!s->step.in) return s->probe_len == 0 ? 1 : 0;
   phase = muro_http_step_phase(&s->step);
   if (phase == MURO_STEP_PH_IDLE) return 1;
   if (phase == MURO_STEP_PH_READ && muro_http_step_in_len(&s->step) == 0) return 1;
