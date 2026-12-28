@@ -415,6 +415,33 @@ static void write_405(Ctx *ctx, int pix, uint64_t allow) {
   format_allow(ctx->resp, allow);
 }
 
+static inline int bytes_eq(const void *a, const void *b, size_t n) {
+  const uint8_t *x = (const uint8_t *)a;
+  const uint8_t *y = (const uint8_t *)b;
+  while (n >= 8) {
+    uint64_t u, v;
+    memcpy(&u, x, 8);
+    memcpy(&v, y, 8);
+    if (u != v) return 0;
+    x += 8;
+    y += 8;
+    n -= 8;
+  }
+  if (n >= 4) {
+    uint32_t u, v;
+    memcpy(&u, x, 4);
+    memcpy(&v, y, 4);
+    if (u != v) return 0;
+    x += 4;
+    y += 4;
+    n -= 4;
+  }
+  while (n--) {
+    if (*x++ != *y++) return 0;
+  }
+  return 1;
+}
+
 static unsigned rt_memo_idx(const uint8_t *m, size_t mn, const uint8_t *p, size_t pn) {
   uint32_t h = (uint32_t)mn * 2654435761u ^ (uint32_t)pn * 2246822519u;
   if (mn) h ^= (uint32_t)m[0] * 3266489917u ^ (uint32_t)m[mn - 1] * 668265263u;
@@ -445,8 +472,8 @@ static int route_phase(Ctx *ctx) {
   if (mn <= RT_MEMO_METH_MAX && pn <= RT_MEMO_PATH_MAX && (mn == 0 || mp) && (pn == 0 || pp)) {
     rm = &r->memo[rt_memo_idx(mp, mn, pp, pn)];
     if (rm->used && rm->mn == mn && rm->pn == pn &&
-        (mn == 0 || memcmp(rm->meth, mp, mn) == 0) &&
-        (pn == 0 || memcmp(rm->path, pp, pn) == 0)) {
+        (mn == 0 || bytes_eq(rm->meth, mp, mn)) &&
+        (pn == 0 || bytes_eq(rm->path, pp, pn))) {
       if (rm->st == 1) {
         write_404(ctx);
         return 0;
@@ -710,8 +737,8 @@ static int pair_get(muro__slice src, const char *key, uint8_t *dst, size_t cap, 
     unsigned ix = qy_memo_hash(src.p, src.n, (const uint8_t *)key, kn);
     QyMemo *m = &g_qy_memo[ix];
     if (m->used && m->sn == src.n && m->kn == kn &&
-        (kn == 1 ? m->key[0] == (uint8_t)key[0] : (kn == 0 || memcmp(m->key, key, kn) == 0)) &&
-        memcmp(m->src, src.p, src.n) == 0) {
+        (kn == 1 ? m->key[0] == (uint8_t)key[0] : (kn == 0 || bytes_eq(m->key, key, kn))) &&
+        bytes_eq(m->src, src.p, src.n)) {
       if (!m->ok) return 0;
       if (dup) *dup = m->dup;
       if (m->bad) return -1;

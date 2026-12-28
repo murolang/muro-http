@@ -99,53 +99,48 @@ typedef struct H2Stream {
   h2_StreamState st;
   int64_t send_win, recv_win;
   uint64_t recv_held;
-  int used;
-  int headers_done;
-  int hdr_es;
-  int end_recv;
-  int responded;
-  int discard;
-  int rst_sent;
+  uint64_t has_len, length, got;
+  uint8_t *req_body;
+  size_t req_len, req_cap;
+  size_t hdr_len;
+  size_t h1_n;
+  size_t method_off, method_n, target_off, target_n;
+  size_t path_off, path_n, query_off, query_n, ver_off, ver_n;
+  size_t resp_block_len, resp_block_off;
+  size_t resp_body_len, resp_body_off;
+  size_t resp_clen, resp_extra_len;
+  size_t resp_trail_len;
+  MuroHttpPull pull;
+  void *pull_user;
+  MuroHttpPullEnd pull_end;
+  uint64_t pull_left;
+  uint64_t rq_tag;
+  int nfields;
+  int resp_status;
+  uint8_t used;
+  uint8_t headers_done;
+  uint8_t hdr_es;
+  uint8_t end_recv;
+  uint8_t responded;
+  uint8_t discard;
+  uint8_t rst_sent;
   /* 1 once this side has written RST_STREAM for the stream. rst_sent
      means the stream is reset by either side (a peer RST sets it and
      writes nothing). A stream error after a peer RST still needs one
      RST_STREAM from this side, so stream_rst decides on rst_out. */
-  int rst_out;
-  int block_drop;
-  int len_fault;
-  uint64_t has_len, length, got;
-  int hdr_open;
-  size_t hdr_len;
-  int nfields;
-  uint8_t *req_body;
-  size_t req_len, req_cap;
-  size_t h1_n;
-  size_t method_off, method_n, target_off, target_n;
-  size_t path_off, path_n, query_off, query_n, ver_off, ver_n;
-  int resp_ready, resp_hdr_sent, resp_no_body;
-  size_t resp_block_len, resp_block_off;
-  size_t resp_body_len, resp_body_off;
-  /* The queued response. Its header block is encoded when HEADERS is
-     written, so table inserts reach the wire in the order they were
-     made; resp_enc is 1 once resp_block holds the block. */
-  int resp_status, resp_send_len, resp_enc;
-  size_t resp_clen, resp_extra_len;
-  /* 1 when a trailer HEADERS block follows this response. The lines
-     live in resp_trail_raw. Cleared with the rest of the head. */
-  int resp_trail;
-  size_t resp_trail_len;
-  /* Response bytes still to be pulled. max_body limits the request
-     body only. pull_known means the handler set content_length and
-     pull_left is the remainder. drop_src runs pull_end once. These
-     sit in front of fstr so releasing the slot clears them. */
-  MuroHttpPull pull;
-  void *pull_user;
-  MuroHttpPullEnd pull_end;
-  int pull_live;
-  int pull_known;
-  uint64_t pull_left;
+  uint8_t rst_out;
+  uint8_t block_drop;
+  uint8_t len_fault;
+  uint8_t hdr_open;
+  uint8_t resp_ready;
+  uint8_t resp_hdr_sent;
+  uint8_t resp_no_body;
+  uint8_t resp_send_len;
+  uint8_t resp_enc;
+  uint8_t resp_trail;
+  uint8_t pull_live;
+  uint8_t pull_known;
   uint8_t use_rq_h1;
-  uint64_t rq_tag;
   /* Kept when the slot is reused (up to H2_KEEP_MAX), freed with the
      connection. fstr holds the decoded names and values fields[]
      points into; hdr the open header block; h1 the request image;
@@ -278,6 +273,8 @@ struct HostH2 {
   char date_cur[30];
   time_t date_sec;
   int date_sec_ok;
+  const char *batch_date;
+  time_t batch_date_sec;
   uint8_t date_rep[8];
   size_t date_rep_len;
   uint64_t date_gen;
@@ -298,6 +295,43 @@ struct HostH2 {
 
 static muro__slice S(const uint8_t *p, size_t n) {
   return muro__slice_of(p, n);
+}
+
+static inline int bytes_eq(const void *a, const void *b, size_t n) {
+  const uint8_t *x = (const uint8_t *)a;
+  const uint8_t *y = (const uint8_t *)b;
+  while (n >= 8) {
+    uint64_t u, v;
+    memcpy(&u, x, 8);
+    memcpy(&v, y, 8);
+    if (u != v) return 0;
+    x += 8;
+    y += 8;
+    n -= 8;
+  }
+  if (n >= 4) {
+    uint32_t u, v;
+    memcpy(&u, x, 4);
+    memcpy(&v, y, 4);
+    if (u != v) return 0;
+    x += 4;
+    y += 4;
+    n -= 4;
+  }
+  while (n--) {
+    if (*x++ != *y++) return 0;
+  }
+  return 1;
+}
+
+static inline const char *conn_date(HostH2 *c, time_t *sec_out) {
+  if (c->batch_date) {
+    *sec_out = c->batch_date_sec;
+    return c->batch_date;
+  }
+  c->batch_date = host_date_cached(&c->batch_date_sec);
+  *sec_out = c->batch_date_sec;
+  return c->batch_date;
 }
 
 #ifdef MURO_H2_TEST_HOOKS
@@ -567,8 +601,13 @@ static void drop_src(H2Stream *s) {
 }
 
 static void stream_release(H2Stream *s) {
-  drop_src(s);
-  free(s->req_body);
+  if (s->pull_live) drop_src(s);
+  if (s->req_body) {
+    free(s->req_body);
+    s->req_body = NULL;
+    s->req_len = 0;
+    s->req_cap = 0;
+  }
   keep_or_free(&s->fstr, &s->fstr_cap);
   keep_or_free(&s->hdr, &s->hdr_cap);
   keep_or_free(&s->h1, &s->h1_cap);
@@ -576,7 +615,7 @@ static void stream_release(H2Stream *s) {
   keep_or_free(&s->resp_body, &s->resp_body_cap);
   keep_or_free(&s->resp_extra, &s->resp_extra_cap);
   keep_or_free(&s->resp_trail_raw, &s->resp_trail_raw_cap);
-  memset(s, 0, H2_STREAM_HEAD);
+  s->used = 0;
 }
 
 static void stream_drop(H2Stream *s) {
@@ -686,10 +725,12 @@ static void release_req_body(HostH2 *c, H2Stream *s) {
   h2sem_RecvRel rel;
   uint64_t old_held;
   if (!s) return;
-  free(s->req_body);
-  s->req_body = NULL;
-  s->req_len = 0;
-  s->req_cap = 0;
+  if (s->req_body) {
+    free(s->req_body);
+    s->req_body = NULL;
+    s->req_len = 0;
+    s->req_cap = 0;
+  }
   old_held = s->recv_held;
   if (!old_held) return;
   if (c->goaway) {
@@ -728,7 +769,7 @@ static void stream_rst(HostH2 *c, H2Stream *s, uint64_t code) {
   if (s->rst_out || c->goaway) return;
   f = h2_faultSid(s->st, h2_muro__tag_Event_evSendRst, h2_muro__tag_Role_roleServer, s->id);
   if (f == h2_muro__tag_Fault_fNone)
-    s->st = h2_nextSid(s->st, h2_muro__tag_Event_evSendRst, h2_muro__tag_Role_roleServer, s->id);
+    s->st = h2_next(s->st, h2_muro__tag_Event_evSendRst);
   else if (f == h2_muro__tag_Fault_fSend && s->st == h2_muro__tag_StreamState_ssIdle)
     s->st = h2_muro__tag_StreamState_ssClosed;
   s->rst_sent = 1;
@@ -741,7 +782,7 @@ static int apply_event(H2Stream *s, h2_Event ev) {
   h2_Fault f = h2_faultSid(s->st, ev, h2_muro__tag_Role_roleServer, s->id);
   h2_Class cls;
   if (f == h2_muro__tag_Fault_fNone) {
-    s->st = h2_nextSid(s->st, ev, h2_muro__tag_Role_roleServer, s->id);
+    s->st = h2_next(s->st, ev);
     return 0;
   }
   cls = h2_faultClass(f);
@@ -979,9 +1020,7 @@ static int state_recv(HostH2 *c, uint64_t ty, uint64_t flags, uint64_t sid, H2St
   active = h2_opensConcurrent(st, ev) ? (uint64_t)count_active(c) : 0;
   f = h2_faultOpen(st, ev, h2_muro__tag_Role_roleServer, sid, active, (uint64_t)c->max_streams);
   if (f == h2_muro__tag_Fault_fNone) {
-    if (s)
-      s->st = h2_nextOpen(s->st, ev, h2_muro__tag_Role_roleServer, sid, active,
-                          (uint64_t)c->max_streams);
+    if (s) s->st = h2_next(s->st, ev);
     return 0;
   }
   if (code) *code = (uint64_t)h2_faultCode(f);
@@ -1227,7 +1266,7 @@ static void rq_store(HostH2 *c, const uint8_t *blk, size_t n, const H2Span *sp, 
 
 static int rq_hit(const HostH2 *c, const uint8_t *blk, size_t n) {
   return c->rq_ok && c->rq_gen == c->dec.gen && c->rq_blk_len == n &&
-         (n == 0 || memcmp(c->rq_blk, blk, n) == 0);
+         (n == 0 || bytes_eq(c->rq_blk, blk, n));
 }
 
 /* keep is 0 when the block is discarded (reset, refused, or a stream
@@ -1631,7 +1670,9 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     req.body_in = NULL;
     req.match = NULL;
   }
-  memset(&resp, 0, sizeof resp);
+  memset(&resp, 0, offsetof(MuroHttpResponse, allow_buf));
+  resp.trailers = NULL;
+  resp.trailers_len = 0;
   rc = c->handler(&req, &resp, c->user);
   owe = resp.owe_status;
   status = resp.status;
@@ -1666,10 +1707,10 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     size_t d_clen = (resp.body && resp.body_len) ? resp.body_len : 0;
     size_t d_blen = d_no_body ? 0 : d_clen;
     time_t d_sec = 0;
-    const char *d_date = host_date_cached(&d_sec);
+    const char *d_date = conn_date(c, &d_sec);
     H2Rs *hit = NULL;
     if (c->date_rep_len && c->date_gen == c->enc.gen &&
-        ((c->date_sec_ok && c->date_sec == d_sec) || memcmp(c->date_cur, d_date, 29) == 0)) {
+        ((c->date_sec_ok && c->date_sec == d_sec) || bytes_eq(c->date_cur, d_date, 29))) {
       hit = rs_hit_fast(c, d_status, d_send_len, d_clen, resp.headers, resp.headers_len);
     }
     if (hit && hit->raw) {
@@ -1684,7 +1725,7 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
             h2_muro__tag_Fault_fNone)
           can_direct = 0;
         if (can_direct) {
-          st1 = h2_nextSid(s->st, hev, h2_muro__tag_Role_roleServer, s->id);
+          st1 = h2_next(s->st, hev);
           if (!d_no_body) {
             uint64_t room = h2sem_sendable(c->send_conn, s->send_win, c->peer_max_frame);
             if ((uint64_t)d_blen > room) can_direct = 0;
@@ -1718,8 +1759,7 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
               memcpy(w, resp.body, d_blen);
               c->send_conn = h2sem_acctConn(da);
               s->send_win = h2sem_acctStream(da);
-              s->st = h2_nextSid(st1, h2_muro__tag_Event_evSendDataEnd,
-                                 h2_muro__tag_Role_roleServer, s->id);
+              s->st = h2_next(st1, h2_muro__tag_Event_evSendDataEnd);
             } else {
               s->st = st1;
             }
@@ -2137,7 +2177,7 @@ static int rs_shape_fast(const H2Rs *s, int status, int send_len, size_t clen, c
                          size_t extra_len) {
   return s->ok && s->status == status && s->send_len == send_len &&
          (!send_len || s->clen == clen) && s->extra_len == extra_len &&
-         (extra_len == 0 || memcmp(s->extra, extra, extra_len) == 0);
+         (extra_len == 0 || bytes_eq(s->extra, extra, extra_len));
 }
 
 static H2Rs *rs_hit_fast(HostH2 *c, int status, int send_len, size_t clen, const char *extra,
@@ -2351,7 +2391,7 @@ static int encode_response(HostH2 *c, H2Stream *s) {
   char status_txt[8];
   char len_txt[32];
   time_t date_sec = 0;
-  const char *date = host_date_cached(&date_sec);
+  const char *date = conn_date(c, &date_sec);
   int len_n = 0;
   int status = s->resp_status;
   int send_len = s->resp_send_len;
@@ -3327,8 +3367,7 @@ static int on_headers_ok(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t 
       return -1;
     }
     if (sid > c->last_sid) c->last_sid = sid;
-    s->st =
-        h2_nextOpen(ist, ev, h2_muro__tag_Role_roleServer, sid, active, (uint64_t)c->max_streams);
+    s->st = h2_next(ist, ev);
     if (c->peer_goaway) {
       stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_refusedStream);
       if (c->goaway) return -1;
@@ -3661,10 +3700,13 @@ static int process_in(HostH2 *c) {
 }
 
 static int drive(HostH2 *c) {
-  int rc = process_in(c);
+  int rc;
+  c->batch_date = host_date_cached(&c->batch_date_sec);
+  rc = process_in(c);
   if (rc < 0 && !c->goaway) goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
   if (!c->goaway) pump(c);
   if (!c->goaway && in_have(c) == 0) c->burst_closed = 0;
+  c->batch_date = NULL;
   return c->goaway ? -1 : rc;
 }
 
@@ -3770,16 +3812,20 @@ int host_h2_input(HostH2 *c, const uint8_t *p, size_t n) {
   if (c->goaway) return -1;
   if (in_have(c) == 0 && !c->skip && n <= H2_IN_MAX) {
     size_t used = 0;
-    int rc = process_buf(c, p ? p : (const uint8_t *)"", n, &used);
+    int rc;
+    c->batch_date = host_date_cached(&c->batch_date_sec);
+    rc = process_buf(c, p ? p : (const uint8_t *)"", n, &used);
     if (rc < 0 && !c->goaway) goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     if (!c->goaway && used < n) {
       if (grow(&c->inb, &c->in_len, &c->in_cap, p + used, n - used) < 0) {
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+        c->batch_date = NULL;
         return -1;
       }
     }
     if (!c->goaway) pump(c);
     if (!c->goaway && in_have(c) == 0) c->burst_closed = 0;
+    c->batch_date = NULL;
     return c->goaway ? -1 : rc;
   }
   if (n && c->in_off && c->in_cap >= c->in_len && n > c->in_cap - c->in_len) in_compact(c);

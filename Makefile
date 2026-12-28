@@ -1,12 +1,28 @@
 # Host objects and the emitted books. -include supplies muro__ALLOC.
 CC ?= cc
 OPT ?= -O2
+# Link-time optimization lets the compiler inline the emitted Muro
+# books across translation units on -O3 release builds while keeping
+# default -O2 dev and test builds fast to link. LTO=0 disables it;
+# LTO=1 forces it.
+ifndef LTO
+  ifneq ($(filter -O3,$(OPT)),)
+    LTO := 1
+  else
+    LTO := 0
+  endif
+endif
+ifeq ($(LTO),1)
+  LTO_FLAGS ?= $(shell $(CC) -flto=auto -x c -c /dev/null -o /dev/null 2>/dev/null && echo -flto=auto || ($(CC) -flto -x c -c /dev/null -o /dev/null 2>/dev/null && echo -flto))
+else
+  LTO_FLAGS :=
+endif
 DEPFLAGS = -MMD -MP
-CFLAGS ?= -Wall -Wextra -Werror -std=c11 $(OPT) -D_GNU_SOURCE -I c -I c/generated -include c/shim.h
+CFLAGS ?= -Wall -Wextra -Werror -std=c11 $(OPT) $(LTO_FLAGS) -D_GNU_SOURCE -I c -I c/generated -include c/shim.h
 # Appended in every compile recipe so a command-line CFLAGS= override
 # still writes .d files.
 ALL_CFLAGS = $(CFLAGS) $(DEPFLAGS)
-LDFLAGS ?=
+LDFLAGS ?= $(if $(LTO_FLAGS),$(OPT) $(LTO_FLAGS))
 CHALLENGE_INC = -I examples/challenge
 
 .PHONY: all c-check c-response-check c-client-check c-ws-check c-ws-sanitize c-ws-autobahn c-ws-autobahn-main c-sanitize c-conformance c-conformance-ref c-security-audit c-sanitize-security-audit clean fuzz fuzz-ref fuzz-response fuzz-hpack-client fuzz-hpack-client-smoke fuzz-smoke fuzz-response-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec c-gzip-zlib c-gzip-libdeflate c-grpc-check

@@ -388,6 +388,33 @@ static unsigned hf_hash(const uint8_t *b, size_t bn, const uint8_t *nm, size_t n
   return h & (HF_MEMO_SLOTS - 1);
 }
 
+static inline int host_bytes_eq(const void *a, const void *b, size_t n) {
+  const uint8_t *x = (const uint8_t *)a;
+  const uint8_t *y = (const uint8_t *)b;
+  while (n >= 8) {
+    uint64_t u, v;
+    memcpy(&u, x, 8);
+    memcpy(&v, y, 8);
+    if (u != v) return 0;
+    x += 8;
+    y += 8;
+    n -= 8;
+  }
+  if (n >= 4) {
+    uint32_t u, v;
+    memcpy(&u, x, 4);
+    memcpy(&v, y, 4);
+    if (u != v) return 0;
+    x += 4;
+    y += 4;
+    n -= 4;
+  }
+  while (n--) {
+    if (*x++ != *y++) return 0;
+  }
+  return 1;
+}
+
 int muro_http_header_find(const MuroHttpRequest *req, const char *name, MuroHttpSlice *value) {
   muro__slice buf;
   muro__slice v;
@@ -398,8 +425,8 @@ int muro_http_header_find(const MuroHttpRequest *req, const char *name, MuroHttp
     unsigned ix = hf_hash(req->buf, req->buf_n, (const uint8_t *)name, nn);
     HfMemo *m = &g_hf_memo[ix];
     if (m->used && m->bn == req->buf_n && m->nn == nn &&
-        (nn == 0 || memcmp(m->name, name, nn) == 0) &&
-        (req->buf_n == 0 || memcmp(m->buf, req->buf, req->buf_n) == 0)) {
+        (nn == 0 || host_bytes_eq(m->name, name, nn)) &&
+        (req->buf_n == 0 || host_bytes_eq(m->buf, req->buf, req->buf_n))) {
       if (!m->found) return 0;
       if (value) {
         value->p = req->buf + m->voff;
